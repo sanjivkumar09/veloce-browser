@@ -1,0 +1,17 @@
+Veloce Browser - Third-Party Open Source Notices
+===================================================
+
+Veloce Browser (MIT License)
+Copyright (c) Veloce Browser Contributors
+
+Key Third-Party Components:
+- adblock-rust (MPL-2.0): https://github.com/brave/adblock-rust
+  Built-in network/cosmetic content filtering engine.
+- rusqlite (MIT): https://github.com/rusqlite/rusqlite
+  Bundled SQLite storage engine (SQLite is Public Domain).
+- windows-rs / windows-core (MIT OR Apache-2.0): https://github.com/microsoft/windows-rs
+- webview2-com (MIT): https://github.com/wravery/webview2-rs
+- serde / serde_json (MIT OR Apache-2.0)
+- url (MIT OR Apache-2.0)
+- Microsoft Edge WebView2 Evergreen Runtime:
+  Subject to Microsoft Edge WebView2 Runtime license terms.

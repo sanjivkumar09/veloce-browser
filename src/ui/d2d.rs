@@ -885,6 +885,7 @@ impl D2dRenderer {
         self.draw_bgra_bitmap_cropped(0x5645_4C03, *w, *h, bgra, src, dest, alpha);
     }
 
+    #[allow(dead_code)]
     pub unsafe fn draw_google_g_icon(&self, r: RECT, alpha: f32, dpi_scale: f32) {
         let cx = (r.left + r.right) as f32 * 0.5;
         let cy = (r.top + r.bottom) as f32 * 0.5;

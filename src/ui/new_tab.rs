@@ -2,10 +2,11 @@ use std::sync::OnceLock;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkColor,
-    SetBkMode, SetTextColor, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC,
-    HFONT, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP,
+    HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -308,7 +309,7 @@ impl NtpSearchInput {
             last_visible: None,
         };
         s.update_theme(0x002A_2523);
-        s.set_placeholder("Search Google or type a URL");
+        s.set_placeholder("Search the web or enter address...");
         Ok(s)
     }
 
@@ -432,9 +433,11 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_SETFOCUS => {
+            let _ = InvalidateRect(hwnd, None, false);
             let _ = PostMessageW(parent, WM_APP_NTP_FOCUS, WPARAM(1), LPARAM(0));
         }
         WM_KILLFOCUS => {
+            let _ = InvalidateRect(hwnd, None, false);
             let _ = PostMessageW(parent, WM_APP_NTP_FOCUS, WPARAM(0), LPARAM(0));
         }
         WM_KEYDOWN => {
@@ -461,10 +464,15 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
             return LRESULT(0);
         }
         WM_PAINT => {
-            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
-            if GetWindowTextLengthW(hwnd) == 0 {
-                let hdc = GetDC(hwnd);
+            if GetWindowTextLengthW(hwnd) == 0 && GetFocus() != hwnd {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
                 if !hdc.is_invalid() {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let fill = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x002A_2523));
+                    let _ = FillRect(hdc, &rc, fill);
+                    let _ = DeleteObject(fill);
                     let font = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
                     let old_font = if font != 0 {
                         Some(SelectObject(
@@ -474,12 +482,12 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
                     } else {
                         None
                     };
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut rc);
                     rc.left += 2;
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x009D_A1A6));
-                    let mut text: Vec<u16> = "Search Google or type a URL".encode_utf16().collect();
+                    let mut text: Vec<u16> = "Search the web or enter address..."
+                        .encode_utf16()
+                        .collect();
                     let _ = DrawTextW(
                         hdc,
                         &mut text,
@@ -489,10 +497,11 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
                     if let Some(prev) = old_font {
                         let _ = SelectObject(hdc, prev);
                     }
-                    let _ = ReleaseDC(hwnd, hdc);
+                    let _ = EndPaint(hwnd, &ps);
+                    return LRESULT(0);
                 }
             }
-            return res;
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         _ => {}
     }
@@ -894,9 +903,9 @@ impl NewTabLayout {
         let g_sz = to_px(22.0 * l.scale);
         let search_edit_rect = RECT {
             left: search_box.left + g_pad + g_sz + to_px(14.0 * l.scale),
-            top: search_box.top + ((search_box.bottom - search_box.top) - to_px(24.0)) / 2,
+            top: search_box.top + ((search_box.bottom - search_box.top) - to_px(28.0)) / 2,
             right: (go_rect.left - to_px(12.0 * l.scale)).max(search_box.left + 80),
-            bottom: search_box.top + ((search_box.bottom - search_box.top) + to_px(24.0)) / 2,
+            bottom: search_box.top + ((search_box.bottom - search_box.top) + to_px(28.0)) / 2,
         };
 
         let mut shortcut_cards = Vec::new();
@@ -1467,7 +1476,13 @@ pub unsafe fn paint_new_tab_d2d(
         right: sb.left + scale_px((18.0 * layout.spec_scale) as i32, dpi) + g_sz,
         bottom: sb.top + ((sb.bottom - sb.top) + g_sz) / 2,
     };
-    d2d.draw_google_g_icon(g_r, sb_alpha, dpi_s * layout.spec_scale);
+    d2d.draw_icon(
+        VectorIcon::Search,
+        g_r,
+        champagne,
+        0.92 * sb_alpha,
+        dpi_s * layout.spec_scale,
+    );
 
     let go = RECT {
         left: layout.go_rect.left,

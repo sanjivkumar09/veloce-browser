@@ -131,6 +131,13 @@ pub struct ProfilePaths {
 
 impl ProfilePaths {
     pub fn profiles_base_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("portable.flag").exists() {
+                    return dir.join("UserData").join("Profiles");
+                }
+            }
+        }
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));

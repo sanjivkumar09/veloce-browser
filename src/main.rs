@@ -5,6 +5,7 @@ mod engine;
 mod storage;
 mod ui;
 
+#[cfg(any(debug_assertions, feature = "bench"))]
 use std::path::PathBuf;
 
 use crate::core::diagnostics::CrashRecoveryGuard;
@@ -33,6 +34,7 @@ fn main() {
     let mut is_guest = false;
     let mut profile_name = "default".to_string();
     let mut initial_urls: Vec<String> = Vec::new();
+    #[cfg_attr(not(any(debug_assertions, feature = "bench")), allow(unused_mut))]
     let mut bench = BenchConfig::default();
 
     while let Some(arg) = args.next() {
@@ -49,28 +51,35 @@ fn main() {
                     initial_urls.push(u);
                 }
             }
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--test-bench-output" => {
                 if let Some(p) = args.next() {
                     bench.output_path = Some(PathBuf::from(p));
                 }
             }
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-tabs" => {
                 if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     bench.target_tabs = Some(n);
                 }
             }
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-switch" => bench.switch_tabs = true,
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-suspend-after-ms" => {
                 if let Some(ms) = args.next().and_then(|s| s.parse::<u64>().ok()) {
                     bench.suspend_wait_ms = Some(ms);
                 }
             }
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-close-cycle" => {
                 if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
                     bench.close_cycles = n;
                 }
             }
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-exit" => bench.exit_after_load = true,
+            #[cfg(any(debug_assertions, feature = "bench"))]
             "--bench-shield" => {
                 if let Some(m) = args.next() {
                     bench.shield_mode = match m.to_ascii_lowercase().as_str() {

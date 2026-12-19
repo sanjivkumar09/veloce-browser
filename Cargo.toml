@@ -6,6 +6,9 @@ authors = ["Veloce Browser Contributors"]
 description = "Performance-first, resource-efficient native Windows desktop browser built with Rust, Win32, WebView2, and SQLite."
 license = "MIT"
 
+[features]
+bench = []
+
 [dependencies]
 adblock = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }

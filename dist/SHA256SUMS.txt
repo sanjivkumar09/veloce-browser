@@ -1,0 +1,3 @@
+b6035a33e908bed980a961065be37bc351a83029a2af8c607af0ef967c3eef00  Veloce-Setup-x64.exe
+a0a6d246438202f95680fedd43fa3f49189c92e0b292db64de6a6d4a1903832a  Veloce-Portable-x64.zip
+f07be46ed0ab21d11ccfe4161b7cbce0089e625b32f42fc169a81baf1842b1d9  veloce-browser.exe
