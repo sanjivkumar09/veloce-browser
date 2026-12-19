@@ -480,8 +480,8 @@ impl ChromeLayout {
         };
 
         layout.menu_rect = alloc_right_w(true, btn_w);
-        layout.settings_rect = alloc_right_w(true, btn_w);
-        layout.fullscreen_rect = alloc_right_w(true, btn_w);
+        layout.settings_rect = RECT::default();
+        layout.fullscreen_rect = RECT::default();
         layout.profile_rect = if is_private {
             alloc_right_w(true, scale_px(76, dpi))
         } else {
@@ -492,8 +492,8 @@ impl ChromeLayout {
         layout.downloads_rect = alloc_right_w(settings.show_downloads_btn, btn_w);
         layout.bookmark_rect = alloc_right_w(settings.show_bookmark_btn, btn_w);
 
-        let omni_left = layout.reload_rect.right + scale_px(8, dpi);
-        let omni_right = (rx - scale_px(4, dpi)).max(omni_left + scale_px(80, dpi));
+        let omni_left = layout.reload_rect.right + scale_px(10, dpi);
+        let omni_right = (rx - scale_px(8, dpi)).max(omni_left + scale_px(80, dpi));
         layout.omnibox_outer_rect = RECT {
             left: omni_left,
             top: btn_top,
@@ -836,7 +836,7 @@ pub unsafe fn paint_chrome(
     let compact_icons =
         layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons;
 
-    for &(tab_idx, tr, cr) in &layout.tab_entries {
+    for (entry_pos, &(tab_idx, tr, cr)) in layout.tab_entries.iter().enumerate() {
         let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
             continue;
         };
@@ -1755,7 +1755,7 @@ pub unsafe fn paint_chrome_d2d(
     let tab_hover_t = motion.tab_hover_t.value_at(now);
     let press_t = motion.press_t.value_at(now);
 
-    for &(tab_idx, tr, cr) in &layout.tab_entries {
+    for (entry_pos, &(tab_idx, tr, cr)) in layout.tab_entries.iter().enumerate() {
         let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
             continue;
         };
@@ -1924,6 +1924,26 @@ pub unsafe fn paint_chrome_d2d(
                 dpi_s * 0.78,
             );
         }
+
+        // Subtle vertical divider between adjacent inactive horizontal tabs
+        if layout.tab_strip_height > 0 && !is_active {
+            let next_active = layout
+                .tab_entries
+                .get(entry_pos + 1)
+                .is_some_and(|&(nidx, _, _)| Some(nidx) == active_idx);
+            if !next_active && entry_pos + 1 < layout.tab_entries.len() {
+                let dx = draw_tr.right as f32 + 1.0;
+                d2d.draw_line(
+                    dx,
+                    (draw_tr.top + scale_px(8, layout.dpi)) as f32,
+                    dx,
+                    (draw_tr.bottom - scale_px(8, layout.dpi)) as f32,
+                    palette.separator,
+                    0.55,
+                    1.0,
+                );
+            }
+        }
     }
 
     // New Tab + Scroll buttons
@@ -1969,25 +1989,7 @@ pub unsafe fn paint_chrome_d2d(
         );
     }
 
-    // Smooth animated tab selection underline in horizontal tab strip
-    if layout.tab_strip_height > 0 && motion.active_tab_w.value_at(now) > 8.0 {
-        let ind_x = motion.active_tab_x.value_at(now) as i32;
-        let ind_w = motion.active_tab_w.value_at(now) as i32;
-        let pad_x = scale_px(12, layout.dpi).min(ind_w / 4);
-        if ind_w > pad_x * 2 + 4 {
-            d2d.fill_rounded_rect(
-                RECT {
-                    left: ind_x + pad_x,
-                    top: layout.tab_strip_height - scale_px(3, layout.dpi),
-                    right: ind_x + ind_w - pad_x,
-                    bottom: layout.tab_strip_height - scale_px(1, layout.dpi),
-                },
-                1.0 * dpi_s,
-                palette.accent,
-                0.75,
-            );
-        }
-    }
+    // (Horizontal active tab merges cleanly into toolbar_bg without a floating underline)
 
     // 6. Toolbar buttons
     let active_tab = tab_mgr.active_tab();
@@ -2049,15 +2051,15 @@ pub unsafe fn paint_chrome_d2d(
 
     // 7. Capsule omnibox with restrained focus border
     let focus_t = motion.omnibox_focus_t.value_at(now);
-    let omni_border = lerp_colorref(palette.omnibox_border, palette.focus_ring, focus_t);
+    let omni_border = lerp_colorref(palette.omnibox_border, palette.focus_ring, focus_t * 0.75);
     let omni_r = ((layout.omnibox_outer_rect.bottom - layout.omnibox_outer_rect.top) as f32) * 0.5;
     d2d.fill_rounded_rect(layout.omnibox_outer_rect, omni_r, palette.omnibox_bg, 1.0);
     d2d.stroke_rounded_rect(
         layout.omnibox_outer_rect,
         omni_r,
         omni_border,
-        1.0,
-        1.0 + focus_t * 0.4,
+        0.9,
+        1.0 + focus_t * 0.3,
     );
 
     let is_https = active_tab
@@ -2232,6 +2234,20 @@ pub unsafe fn paint_chrome_d2d(
         ChromeHit::CaptionClose,
         true,
     );
+
+    // Subtle bottom hairline separating chrome from page content
+    if layout.top_chrome_height > 0 {
+        let line_y = (layout.top_chrome_height - 1) as f32;
+        d2d.draw_line(
+            layout.sidebar_width as f32,
+            line_y,
+            layout.width as f32,
+            line_y,
+            palette.separator,
+            0.55,
+            1.0,
+        );
+    }
 
     // 9. Optional Bookmarks Bar
     if layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top {
