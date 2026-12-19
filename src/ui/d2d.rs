@@ -83,7 +83,9 @@ pub enum VectorIcon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrandImage {
     AppIcon,
+    #[allow(dead_code)]
     Symbol,
+    #[allow(dead_code)]
     SymbolLight,
     WordmarkDark,
     WordmarkLight,

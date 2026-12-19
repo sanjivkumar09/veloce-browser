@@ -842,7 +842,7 @@ pub unsafe fn paint_chrome(
     let compact_icons =
         layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons;
 
-    for (entry_pos, &(tab_idx, tr, cr)) in layout.tab_entries.iter().enumerate() {
+    for &(tab_idx, tr, cr) in layout.tab_entries.iter() {
         let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
             continue;
         };

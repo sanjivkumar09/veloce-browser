@@ -3,15 +3,17 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HBITMAP, HBRUSH, HDC, HFONT,
+    CreateSolidBrush, DeleteObject, DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC,
+    HFONT, TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, SendMessageW,
-    SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOP, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_SETFOCUS,
-    WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, GetClientRect, GetWindowTextLengthW, GetWindowTextW, PostMessageW,
+    SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 
 use crate::core::favicon_cache::FaviconCache;
@@ -39,6 +41,7 @@ pub mod layout {
     }
 
     impl Rect {
+        #[allow(dead_code)]
         pub fn contains(self, x: f32, y: f32) -> bool {
             x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
         }
@@ -304,7 +307,7 @@ impl NtpSearchInput {
             last_rect: None,
             last_visible: None,
         };
-        s.update_theme(0x0026_2220);
+        s.update_theme(0x002A_2523);
         s.set_placeholder("Search Google or type a URL");
         Ok(s)
     }
@@ -313,6 +316,7 @@ impl NtpSearchInput {
         self.hwnd
     }
 
+    #[allow(dead_code)]
     pub fn is_focused(&self) -> bool {
         unsafe { GetFocus() == self.hwnd }
     }
@@ -361,7 +365,7 @@ impl NtpSearchInput {
 
     pub unsafe fn handle_ctlcolor(&self, hdc: HDC) -> LRESULT {
         SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F2_F6F8));
-        SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x0026_2220));
+        SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x002A_2523));
         if let Some(b) = self.bg_brush {
             LRESULT(b.0 as isize)
         } else {
@@ -455,6 +459,40 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
         }
         WM_CHAR if wparam.0 == '\r' as usize || wparam.0 == 0x1B => {
             return LRESULT(0);
+        }
+        WM_PAINT => {
+            let res = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if GetWindowTextLengthW(hwnd) == 0 {
+                let hdc = GetDC(hwnd);
+                if !hdc.is_invalid() {
+                    let font = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
+                    let old_font = if font != 0 {
+                        Some(SelectObject(
+                            hdc,
+                            windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut _),
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    rc.left += 2;
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x009D_A1A6));
+                    let mut text: Vec<u16> = "Search Google or type a URL".encode_utf16().collect();
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut text,
+                        &mut rc,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    if let Some(prev) = old_font {
+                        let _ = SelectObject(hdc, prev);
+                    }
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+            return res;
         }
         _ => {}
     }
@@ -1405,10 +1443,10 @@ pub unsafe fn paint_new_tab_d2d(
     let sb_rad = (sb.bottom - sb.top) as f32 * 0.5;
     d2d.fill_linear_gradient_rect_alpha(
         sb,
-        rgb_to_colorref(0x282A30),
-        0.92 * sb_alpha,
-        rgb_to_colorref(0x1D1F24),
-        0.92 * sb_alpha,
+        rgb_to_colorref(0x25272C),
+        0.96 * sb_alpha,
+        rgb_to_colorref(0x212328),
+        0.96 * sb_alpha,
         sb_rad,
     );
     d2d.stroke_rounded_rect(

@@ -1273,7 +1273,7 @@ impl WebView2Host {
 
         // BytesReceivedChanged
         {
-            let ev_p = Arc::clone(&events);
+            let ev_p = Arc::clone(events);
             let mut t_bytes = EventRegistrationToken::default();
             let bh = BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(dl) = sender {
@@ -1302,7 +1302,7 @@ impl WebView2Host {
 
         // StateChanged
         {
-            let ev_s = Arc::clone(&events);
+            let ev_s = Arc::clone(events);
             let mut t_state = EventRegistrationToken::default();
             let sh = StateChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(dl) = sender {
@@ -1347,7 +1347,7 @@ impl WebView2Host {
         }
 
         push_event(
-            &events,
+            events,
             hwnd,
             BrowserEvent::DownloadStarted {
                 tab_id,

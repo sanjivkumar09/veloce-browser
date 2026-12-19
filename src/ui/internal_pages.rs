@@ -11,8 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
     RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow, TranslateMessage, ES_AUTOHSCROLL,
     GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::core::bookmarks::{BookmarkFolder, BookmarkItem};
@@ -100,6 +100,7 @@ pub enum InternalHitAction {
     ToggleShowWorkspaceSwitcher,
     SetLightVariant(LightThemeVariant),
     ChooseWallpaper,
+    #[allow(dead_code)]
     ClearWallpaper,
     ToggleAskWhereToSave,
     ChooseDownloadFolder,

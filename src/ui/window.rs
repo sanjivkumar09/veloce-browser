@@ -3738,7 +3738,7 @@ unsafe extern "system" fn wnd_proc(
                     .map(|host| !app.settings.current.shield.is_site_disabled(&host))
                     .unwrap_or(true);
             let st_time = windows::Win32::System::SystemInformation::GetLocalTime();
-            let clock_str = format!("{:02}:{:02}", st_time.wHour, st_time.wMinute);
+            let _clock_str = format!("{:02}:{:02}", st_time.wHour, st_time.wMinute);
 
             let active_internal = app.active_internal_page();
             if let Some(ref mut d2d) = app.d2d {

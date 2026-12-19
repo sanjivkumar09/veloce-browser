@@ -10,7 +10,7 @@ use crate::core::theme::{
     ACCENT_PRESETS,
 };
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -281,6 +281,10 @@ impl BrowserSettings {
     }
 
     pub fn migrate(mut self) -> Self {
+        if self.schema_version < 3 && self.new_tab.wallpaper_path.is_none() {
+            self.new_tab.wallpaper_path = Some("builtin:champagne".to_string());
+            self.new_tab.wallpaper_dim = 0.0;
+        }
         if self.schema_version < SETTINGS_SCHEMA_VERSION {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
         }
