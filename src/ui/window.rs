@@ -3440,7 +3440,7 @@ pub fn run_browser(
 
         let mut find_bar = FindBar::create(hwnd, font)?;
         find_bar.update_theme(&palette);
-        let ntp_search = NtpSearchInput::create(hwnd, font)?;
+        let ntp_search = NtpSearchInput::create(hwnd, dpi)?;
 
         let mut tabs = TabManager::new();
         let now = now_ms();
@@ -4714,7 +4714,7 @@ unsafe extern "system" fn wnd_proc(
             app.font =
                 BrowserApp::create_font(app.dpi, app.settings.current.density.font_size_dp());
             app.omnibox.set_font(app.font);
-            app.ntp_search.set_font(app.font);
+            app.ntp_search.update_dpi(app.dpi);
             app.find_bar.set_font(app.font);
             let _ = DeleteObject(old_font);
             if let Some(ref mut d2d) = app.d2d {

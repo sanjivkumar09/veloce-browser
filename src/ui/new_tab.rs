@@ -2,11 +2,12 @@ use std::sync::OnceLock;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP,
-    HBRUSH, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+    InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, FF_SWISS, FW_NORMAL, HBITMAP, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -277,13 +278,33 @@ pub mod layout {
 /// Native Win32 EDIT control embedded inside the New-Tab capsule search bar.
 pub struct NtpSearchInput {
     hwnd: HWND,
+    font: Option<HFONT>,
     bg_brush: Option<HBRUSH>,
     last_rect: Option<RECT>,
     last_visible: Option<bool>,
 }
 
 impl NtpSearchInput {
-    pub unsafe fn create(parent: HWND, font: HFONT) -> windows::core::Result<Self> {
+    unsafe fn make_font(dpi: u32) -> HFONT {
+        CreateFontW(
+            -scale_px(16, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        )
+    }
+
+    pub unsafe fn create(parent: HWND, dpi: u32) -> windows::core::Result<Self> {
         let hwnd = CreateWindowExW(
             Default::default(),
             w!("EDIT"),
@@ -300,10 +321,12 @@ impl NtpSearchInput {
             None,
             None,
         )?;
+        let font = Self::make_font(dpi);
         SendMessageW(hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         let _ = SetWindowSubclass(hwnd, Some(ntp_edit_subclass_proc), 3, parent.0 as usize);
         let mut s = Self {
             hwnd,
+            font: Some(font),
             bg_brush: None,
             last_rect: None,
             last_visible: None,
@@ -326,8 +349,17 @@ impl NtpSearchInput {
         let _ = SetFocus(self.hwnd);
     }
 
-    pub unsafe fn set_font(&self, font: HFONT) {
-        SendMessageW(self.hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    pub unsafe fn update_dpi(&mut self, dpi: u32) {
+        let new_font = Self::make_font(dpi);
+        SendMessageW(
+            self.hwnd,
+            WM_SETFONT,
+            WPARAM(new_font.0 as usize),
+            LPARAM(1),
+        );
+        if let Some(old) = self.font.replace(new_font) {
+            let _ = DeleteObject(old);
+        }
     }
 
     pub unsafe fn set_placeholder(&self, text: &str) {
@@ -410,8 +442,11 @@ impl NtpSearchInput {
 
 impl Drop for NtpSearchInput {
     fn drop(&mut self) {
-        if let Some(b) = self.bg_brush.take() {
-            unsafe {
+        unsafe {
+            if let Some(f) = self.font.take() {
+                let _ = DeleteObject(f);
+            }
+            if let Some(b) = self.bg_brush.take() {
                 let _ = DeleteObject(b);
             }
         }
@@ -901,11 +936,12 @@ impl NewTabLayout {
         let go_rect = dp_rect(l.go);
         let g_pad = to_px(18.0 * l.scale);
         let g_sz = to_px(22.0 * l.scale);
+        let edit_h = to_px(21.0);
         let search_edit_rect = RECT {
             left: search_box.left + g_pad + g_sz + to_px(14.0 * l.scale),
-            top: search_box.top + ((search_box.bottom - search_box.top) - to_px(28.0)) / 2,
+            top: search_box.top + ((search_box.bottom - search_box.top) - edit_h) / 2,
             right: (go_rect.left - to_px(12.0 * l.scale)).max(search_box.left + 80),
-            bottom: search_box.top + ((search_box.bottom - search_box.top) + to_px(28.0)) / 2,
+            bottom: search_box.top + ((search_box.bottom - search_box.top) + edit_h) / 2,
         };
 
         let mut shortcut_cards = Vec::new();
@@ -1450,14 +1486,7 @@ pub unsafe fn paint_new_tab_d2d(
         bottom: layout.search_box.bottom + s_dy,
     };
     let sb_rad = (sb.bottom - sb.top) as f32 * 0.5;
-    d2d.fill_linear_gradient_rect_alpha(
-        sb,
-        rgb_to_colorref(0x25272C),
-        0.96 * sb_alpha,
-        rgb_to_colorref(0x212328),
-        0.96 * sb_alpha,
-        sb_rad,
-    );
+    d2d.fill_rounded_rect(sb, sb_rad, rgb_to_colorref(0x23252A), sb_alpha);
     d2d.stroke_rounded_rect(
         sb,
         sb_rad,

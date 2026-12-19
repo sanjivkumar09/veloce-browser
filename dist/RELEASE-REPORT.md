@@ -8,9 +8,9 @@
 - **Release Binary:** `target\x86_64-pc-windows-msvc\release\veloce-browser.exe` (`7,966,720` bytes)
 - **Digital Signature Status:** **Unsigned** (no commercial Authenticode certificate configured on this build machine).
 - **SHA-256 Checksums (`dist\SHA256SUMS.txt`):**
-  - `Veloce-Setup-x64.exe`: `b6035a33e908bed980a961065be37bc351a83029a2af8c607af0ef967c3eef00`
-  - `Veloce-Portable-x64.zip`: `a0a6d246438202f95680fedd43fa3f49189c92e0b292db64de6a6d4a1903832a`
-  - `veloce-browser.exe`: `f07be46ed0ab21d11ccfe4161b7cbce0089e625b32f42fc169a81baf1842b1d9`
+  - `Veloce-Setup-x64.exe`: `7c4aec149c93942451cdc36622cb85c0c14bda8b008ac11c611cb89210d6f8d9`
+  - `Veloce-Portable-x64.zip`: `40d16c9b2834c572d5eadd2d50953cc65e4af40b7029c0b7df8f55b1fbacdb1b`
+  - `veloce-browser.exe`: `a66f9218df188ea908212dcb896dd4337cf69e0136be30dd4ee3a5bfccdb164d`
 
 ## 2. Verification & Automated Tests
 - `cargo fmt --check`: **Passed**
