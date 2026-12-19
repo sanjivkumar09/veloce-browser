@@ -1,9 +1,9 @@
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    FillRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
-    AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    HDC, HFONT, PS_SOLID, TRANSPARENT,
+    Ellipse, FillRect, GetStockObject, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, NULL_BRUSH, PS_SOLID, TRANSPARENT,
 };
 
 use crate::core::favicon_cache::FaviconCache;
@@ -869,42 +869,49 @@ pub unsafe fn paint_chrome(
         );
     }
 
-    // 6. Toolbar buttons
+    // 6. Toolbar buttons with crisp GDI line icons
     let active_tab = tab_mgr.active_tab();
     let can_back = active_tab.map(|t| t.can_go_back).unwrap_or(false);
     let can_fwd = active_tab.map(|t| t.can_go_forward).unwrap_or(false);
     let is_loading = active_tab.map(|t| t.is_loading).unwrap_or(false);
 
-    draw_toolbar_btn(
+    draw_icon_btn(
         hdc,
         layout.back_rect,
-        "←",
+        ChromeHit::Back,
         can_back,
         hover == ChromeHit::Back,
-        false,
         palette,
         layout.dpi,
     );
-    draw_toolbar_btn(
+    draw_icon_btn(
         hdc,
         layout.forward_rect,
-        "→",
+        ChromeHit::Forward,
         can_fwd,
         hover == ChromeHit::Forward,
-        false,
         palette,
         layout.dpi,
     );
-    draw_toolbar_btn(
+    draw_icon_btn(
         hdc,
         layout.reload_rect,
-        if is_loading { "✕" } else { "↻" },
+        ChromeHit::ReloadOrStop,
         active_tab.is_some(),
         hover == ChromeHit::ReloadOrStop,
-        false,
         palette,
         layout.dpi,
     );
+    let reload_fg = if active_tab.is_some() {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    if is_loading {
+        draw_line_x(hdc, layout.reload_rect, reload_fg, layout.dpi);
+    } else {
+        draw_line_reload(hdc, layout.reload_rect, reload_fg, layout.dpi);
+    }
 
     // Omnibox + Site Info button
     draw_round_box(
@@ -914,42 +921,29 @@ pub unsafe fn paint_chrome(
         palette.omnibox_bg,
         palette.omnibox_border,
     );
-    let site_icon = if active_tab
+    let is_https = active_tab
         .map(|t| t.url.starts_with("https://"))
-        .unwrap_or(false)
-    {
-        "🔒"
-    } else {
-        "◎"
-    };
-    draw_text_aligned(
-        hdc,
-        site_icon,
-        layout.site_info_rect,
-        palette.text_muted,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
+        .unwrap_or(false);
+    draw_site_info_icon(hdc, layout.site_info_rect, is_https, palette, layout.dpi);
 
     if settings.show_bookmark_btn {
-        draw_toolbar_btn(
+        draw_icon_btn(
             hdc,
             layout.bookmark_rect,
-            "☆",
+            ChromeHit::Bookmark,
             active_tab.is_some(),
             hover == ChromeHit::Bookmark,
-            false,
             palette,
             layout.dpi,
         );
     }
     if settings.show_downloads_btn {
-        draw_toolbar_btn(
+        draw_icon_btn(
             hdc,
             layout.downloads_rect,
-            "↓",
+            ChromeHit::Downloads,
             true,
             hover == ChromeHit::Downloads,
-            false,
             palette,
             layout.dpi,
         );
@@ -967,46 +961,42 @@ pub unsafe fn paint_chrome(
         );
     }
     if settings.show_task_manager_btn {
-        draw_toolbar_btn(
+        draw_icon_btn(
             hdc,
             layout.task_manager_rect,
-            "TM",
+            ChromeHit::TaskManager,
             true,
             hover == ChromeHit::TaskManager,
-            false,
             palette,
             layout.dpi,
         );
     }
     if settings.show_profile_btn {
-        draw_toolbar_btn(
+        draw_icon_btn(
             hdc,
             layout.profile_rect,
-            "P",
+            ChromeHit::Profile,
             true,
             hover == ChromeHit::Profile,
-            false,
             palette,
             layout.dpi,
         );
     }
-    draw_toolbar_btn(
+    draw_icon_btn(
         hdc,
         layout.fullscreen_rect,
-        "⛶",
+        ChromeHit::Fullscreen,
         true,
         hover == ChromeHit::Fullscreen,
-        false,
         palette,
         layout.dpi,
     );
-    draw_toolbar_btn(
+    draw_icon_btn(
         hdc,
         layout.settings_rect,
-        "⚙",
+        ChromeHit::Settings,
         true,
         hover == ChromeHit::Settings,
-        false,
         palette,
         layout.dpi,
     );
@@ -1063,6 +1053,194 @@ pub unsafe fn paint_chrome(
     }
 
     SelectObject(hdc, prev_font);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_icon_btn(
+    hdc: HDC,
+    rect: RECT,
+    kind: ChromeHit,
+    enabled: bool,
+    hovered: bool,
+    palette: &ThemePalette,
+    dpi: u32,
+) {
+    if rect.right <= rect.left {
+        return;
+    }
+    if hovered && enabled {
+        draw_round_box(
+            hdc,
+            rect,
+            scale_px(6, dpi),
+            palette.tab_hover_bg,
+            palette.omnibox_border,
+        );
+    }
+    let fg = if enabled {
+        palette.text_primary
+    } else {
+        palette.text_muted
+    };
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let r = scale_px(5, dpi);
+    let pen = CreatePen(PS_SOLID, scale_px(1, dpi).max(1), COLORREF(fg));
+    let old = SelectObject(hdc, pen);
+
+    match kind {
+        ChromeHit::Back => {
+            let _ = MoveToEx(hdc, cx + r, cy, None);
+            let _ = LineTo(hdc, cx - r, cy);
+            let _ = MoveToEx(hdc, cx - r + scale_px(4, dpi), cy - scale_px(4, dpi), None);
+            let _ = LineTo(hdc, cx - r, cy);
+            let _ = LineTo(hdc, cx - r + scale_px(4, dpi), cy + scale_px(4, dpi));
+        }
+        ChromeHit::Forward => {
+            let _ = MoveToEx(hdc, cx - r, cy, None);
+            let _ = LineTo(hdc, cx + r, cy);
+            let _ = MoveToEx(hdc, cx + r - scale_px(4, dpi), cy - scale_px(4, dpi), None);
+            let _ = LineTo(hdc, cx + r, cy);
+            let _ = LineTo(hdc, cx + r - scale_px(4, dpi), cy + scale_px(4, dpi));
+        }
+        ChromeHit::Bookmark => {
+            let _ = MoveToEx(hdc, cx, cy - r, None);
+            let _ = LineTo(hdc, cx + scale_px(3, dpi), cy + r);
+            let _ = LineTo(hdc, cx - r, cy - scale_px(1, dpi));
+            let _ = LineTo(hdc, cx + r, cy - scale_px(1, dpi));
+            let _ = LineTo(hdc, cx - scale_px(3, dpi), cy + r);
+            let _ = LineTo(hdc, cx, cy - r);
+        }
+        ChromeHit::Downloads => {
+            let _ = MoveToEx(hdc, cx, cy - r, None);
+            let _ = LineTo(hdc, cx, cy + scale_px(2, dpi));
+            let _ = MoveToEx(hdc, cx - scale_px(3, dpi), cy - scale_px(1, dpi), None);
+            let _ = LineTo(hdc, cx, cy + scale_px(2, dpi));
+            let _ = LineTo(hdc, cx + scale_px(3, dpi), cy - scale_px(1, dpi));
+            let _ = MoveToEx(hdc, cx - r, cy + r, None);
+            let _ = LineTo(hdc, cx + r, cy + r);
+        }
+        ChromeHit::TaskManager => {
+            let _ = MoveToEx(hdc, cx - r, cy, None);
+            let _ = LineTo(hdc, cx - scale_px(2, dpi), cy);
+            let _ = LineTo(hdc, cx, cy - r);
+            let _ = LineTo(hdc, cx + scale_px(2, dpi), cy + r - scale_px(1, dpi));
+            let _ = LineTo(hdc, cx + scale_px(4, dpi), cy);
+            let _ = LineTo(hdc, cx + r, cy);
+        }
+        ChromeHit::Profile => {
+            let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let _ = Ellipse(
+                hdc,
+                cx - scale_px(3, dpi),
+                cy - r,
+                cx + scale_px(3, dpi),
+                cy + scale_px(1, dpi),
+            );
+            SelectObject(hdc, old_b);
+            let _ = MoveToEx(hdc, cx - r, cy + r, None);
+            let _ = LineTo(hdc, cx + r, cy + r);
+        }
+        ChromeHit::Fullscreen => {
+            let c = scale_px(2, dpi);
+            let _ = MoveToEx(hdc, cx - r, cy - c, None);
+            let _ = LineTo(hdc, cx - r, cy - r);
+            let _ = LineTo(hdc, cx - c, cy - r);
+            let _ = MoveToEx(hdc, cx + c, cy - r, None);
+            let _ = LineTo(hdc, cx + r, cy - r);
+            let _ = LineTo(hdc, cx + r, cy - c);
+            let _ = MoveToEx(hdc, cx - r, cy + c, None);
+            let _ = LineTo(hdc, cx - r, cy + r);
+            let _ = LineTo(hdc, cx - c, cy + r);
+            let _ = MoveToEx(hdc, cx + c, cy + r, None);
+            let _ = LineTo(hdc, cx + r, cy + r);
+            let _ = LineTo(hdc, cx + r, cy + c);
+        }
+        ChromeHit::Settings => {
+            let dy = scale_px(4, dpi);
+            for offset in [-dy, 0, dy] {
+                let _ = MoveToEx(hdc, cx - r, cy + offset, None);
+                let _ = LineTo(hdc, cx + r, cy + offset);
+            }
+        }
+        _ => {}
+    }
+
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_line_x(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let r = scale_px(4, dpi);
+    let pen = CreatePen(PS_SOLID, scale_px(1, dpi).max(1), COLORREF(fg));
+    let old = SelectObject(hdc, pen);
+    let _ = MoveToEx(hdc, cx - r, cy - r, None);
+    let _ = LineTo(hdc, cx + r, cy + r);
+    let _ = MoveToEx(hdc, cx + r, cy - r, None);
+    let _ = LineTo(hdc, cx - r, cy + r);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_line_reload(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let r = scale_px(5, dpi);
+    let pen = CreatePen(PS_SOLID, scale_px(1, dpi).max(1), COLORREF(fg));
+    let old = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(hdc, old_b);
+    let _ = MoveToEx(hdc, cx + r - scale_px(2, dpi), cy - scale_px(3, dpi), None);
+    let _ = LineTo(hdc, cx + r, cy);
+    let _ = LineTo(hdc, cx + r - scale_px(3, dpi), cy);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_site_info_icon(
+    hdc: HDC,
+    rect: RECT,
+    is_https: bool,
+    palette: &ThemePalette,
+    dpi: u32,
+) {
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let fg = if is_https {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(fg));
+    let old = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    if is_https {
+        let _ = RoundRect(
+            hdc,
+            cx - scale_px(4, dpi),
+            cy - scale_px(1, dpi),
+            cx + scale_px(4, dpi),
+            cy + scale_px(5, dpi),
+            2,
+            2,
+        );
+        let _ = Ellipse(
+            hdc,
+            cx - scale_px(2, dpi),
+            cy - scale_px(5, dpi),
+            cx + scale_px(2, dpi),
+            cy,
+        );
+    } else {
+        let r = scale_px(4, dpi);
+        let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    }
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen);
 }
 
 #[allow(clippy::too_many_arguments)]

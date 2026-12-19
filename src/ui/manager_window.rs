@@ -62,7 +62,9 @@ pub enum ManagerAction {
     SwitchTab(ManagerTab),
     SearchChanged(String),
     OpenUrl(String),
+    OpenAllBookmarks,
     BookmarkCurrentPage,
+    CreateBookmarkFolder,
     DeleteBookmark(i64),
     ExportBookmarksHtml,
     ImportBookmarksHtml,
@@ -305,6 +307,8 @@ impl ManagerWinState {
                     }
                 }
                 add_btn(ManagerAction::BookmarkCurrentPage, "+ Bookmark Page");
+                add_btn(ManagerAction::CreateBookmarkFolder, "+ New Folder");
+                add_btn(ManagerAction::OpenAllBookmarks, "Open All");
                 add_btn(ManagerAction::ExportBookmarksHtml, "Export HTML");
                 add_btn(ManagerAction::ImportBookmarksHtml, "Import HTML");
             }

@@ -63,6 +63,7 @@ use crate::ui::task_manager::{
 };
 
 const TIMER_LIFECYCLE: usize = 1;
+const WM_APP_POST_INIT: u32 = 0x8040;
 pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
 
 pub struct BrowserApp {
@@ -1236,6 +1237,23 @@ impl BrowserApp {
                     }
                 }
             }
+            ManagerAction::CreateBookmarkFolder => {
+                let count = self.storage.list_bookmark_folders().len() + 1;
+                let name = format!("Folder {count}");
+                if self.storage.create_bookmark_folder(&name, None) {
+                    self.manager_status = format!("Created folder '{name}'.");
+                }
+            }
+            ManagerAction::OpenAllBookmarks => {
+                let all = self
+                    .storage
+                    .query_bookmarks(&self.manager_query, None, 20, 0);
+                let count = all.len();
+                for bm in all {
+                    self.open_new_tab(bm.url, false);
+                }
+                self.manager_status = format!("Opened {count} bookmarks in new tabs.");
+            }
             ManagerAction::DeleteBookmark(id) => {
                 self.storage.delete_bookmark_by_id(id);
                 self.manager_status = "Bookmark deleted.".into();
@@ -1430,6 +1448,7 @@ pub fn run_browser(
     initial_settings: BrowserSettings,
     initial_session: SessionSnapshot,
     startup_metrics: StartupMetrics,
+    initial_urls: Vec<String>,
 ) -> windows::core::Result<()> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -1469,7 +1488,12 @@ pub fn run_browser(
         let mut tabs = TabManager::new();
         let now = now_ms();
 
-        if !profile.is_private {
+        if !initial_urls.is_empty() {
+            for (i, u) in initial_urls.iter().enumerate() {
+                let activate = i == 0;
+                tabs.open_tab(u.clone(), activate, now);
+            }
+        } else if !profile.is_private {
             match initial_settings.startup_behavior {
                 StartupBehavior::RestoreSession if !initial_session.tabs.is_empty() => {
                     tabs.restore_workspaces_and_groups(
@@ -1507,22 +1531,14 @@ pub fn run_browser(
             }
         }
 
-        let bookmarks_cache = if initial_settings.show_bookmarks_bar {
-            storage.list_bookmarks(10)
-        } else {
-            Vec::new()
-        };
-        let frequent_cache = if !profile.is_private && initial_settings.new_tab.show_frequent {
-            storage.frequent_sites(4)
-        } else {
-            Vec::new()
-        };
+        let bookmarks_cache = Vec::new();
+        let frequent_cache = Vec::new();
 
         let dl_dir = initial_settings.download_dir.as_ref().map(PathBuf::from);
         let webview = WebView2Host::new(hwnd, profile.is_private, dl_dir);
         let _ = webview.init_environment(&profile.webview_user_data_dir);
 
-        let profile_registry = ProfileRegistry::load_or_default(&profile.profiles_root);
+        let profile_registry = ProfileRegistry::default();
 
         let chrome_layout = ChromeLayout::compute(
             1280,
@@ -1587,6 +1603,12 @@ pub fn run_browser(
 
         let _ = SetTimer(hwnd, TIMER_LIFECYCLE, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            hwnd,
+            WM_APP_POST_INIT,
+            WPARAM(0),
+            LPARAM(0),
+        );
 
         if !ptr.is_null() {
             (*ptr).startup_metrics.first_visible_window_ms =
@@ -1992,6 +2014,17 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TM_CLOSED => {
             app.task_manager = None;
+            LRESULT(0)
+        }
+        WM_APP_POST_INIT => {
+            app.profile_registry = ProfileRegistry::load_or_default(&app.profile.profiles_root);
+            if app.settings.current.show_bookmarks_bar {
+                app.bookmarks_cache = app.storage.list_bookmarks(10);
+            }
+            if !app.profile.is_private && app.settings.current.new_tab.show_frequent {
+                app.frequent_cache = app.storage.frequent_sites(4);
+            }
+            app.relayout();
             LRESULT(0)
         }
         WM_CLOSE => {

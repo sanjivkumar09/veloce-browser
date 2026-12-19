@@ -365,6 +365,12 @@ fn open_configured_connection(db_path: &Path) -> rusqlite::Result<Connection> {
 }
 
 fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap_or(0);
+    if ver >= 2 {
+        return Ok(());
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS kv_store (
             key TEXT PRIMARY KEY,
@@ -393,6 +399,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // Safe migration for v1 DBs that lacked `folder_id` on `bookmarks`.
     let _ = conn.execute("ALTER TABLE bookmarks ADD COLUMN folder_id INTEGER", []);
+    let _ = conn.execute_batch("PRAGMA user_version = 2;");
     Ok(())
 }
 

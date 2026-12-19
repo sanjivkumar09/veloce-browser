@@ -179,6 +179,49 @@ impl ProfilePaths {
             let _ = std::fs::remove_dir_all(&self.root_dir);
         }
     }
+
+    /// Sweeps abandoned `veloce_private_<pid>_*` temp directories whose owning PID has exited.
+    pub fn sweep_abandoned_private_dirs() {
+        let tmp = std::env::temp_dir();
+        let Ok(entries) = std::fs::read_dir(&tmp) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if let Some(rest) = s.strip_prefix("veloce_private_") {
+                if let Some((pid_str, _)) = rest.split_once('_') {
+                    if let Ok(pid) = pid_str.parse::<u32>() {
+                        if pid != std::process::id() && !is_process_alive(pid) {
+                            let _ = std::fs::remove_dir_all(entry.path());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        alive
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
 }
 
 #[cfg(test)]

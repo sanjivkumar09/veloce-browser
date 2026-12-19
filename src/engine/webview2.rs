@@ -61,8 +61,19 @@ impl EventQueue {
     pub fn push(&mut self, event: BrowserEvent) {
         if event.is_critical() {
             if self.critical.len() >= MAX_CRITICAL_EVENTS {
-                self.critical.pop_front();
-                self.critical_overflow_count += 1;
+                // Never drop EnvironmentReady, ControllerReady, ProcessFailed, or Download events.
+                // Evict only the oldest redundant NavigationStarting/NavigationCompleted/SuspendResult if over high-water mark.
+                if let Some(pos) = self.critical.iter().position(|e| {
+                    matches!(
+                        e,
+                        BrowserEvent::NavigationStarting { .. }
+                            | BrowserEvent::NavigationCompleted { .. }
+                            | BrowserEvent::SuspendResult { .. }
+                    )
+                }) {
+                    self.critical.remove(pos);
+                    self.critical_overflow_count += 1;
+                }
             }
             self.critical.push_back(event);
             return;
@@ -1249,5 +1260,23 @@ mod tests {
         });
         let drained = q.drain_all();
         assert_eq!(drained.len(), 2);
+    }
+
+    #[test]
+    fn critical_queue_never_drops_process_failed_under_overflow_stress() {
+        let mut q = EventQueue::default();
+        q.push(BrowserEvent::ProcessFailed { tab_id: TabId(99) });
+        for i in 0..5000 {
+            q.push(BrowserEvent::NavigationStarting {
+                tab_id: TabId(1),
+                uri: format!("https://example.com/{i}"),
+            });
+        }
+        let drained = q.drain_all();
+        assert!(drained.len() <= MAX_CRITICAL_EVENTS + 1);
+        assert!(q.critical_overflow_count > 0);
+        assert!(drained
+            .iter()
+            .any(|e| matches!(e, BrowserEvent::ProcessFailed { tab_id } if *tab_id == TabId(99))));
     }
 }

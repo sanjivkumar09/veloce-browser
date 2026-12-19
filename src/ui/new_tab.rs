@@ -163,27 +163,29 @@ impl NewTabLayout {
         };
         y += search_h + scale_px(20, dpi);
 
-        // Workspace pills
-        let pill_w = scale_px(108, dpi);
-        let pill_h = scale_px(28, dpi);
-        let pill_gap = scale_px(8, dpi);
-        let total_ws_w = workspaces.len() as i32 * pill_w
-            + (workspaces.len().saturating_sub(1)) as i32 * pill_gap;
-        let mut wx = cx - total_ws_w / 2;
-        let mut ws_pills = Vec::with_capacity(workspaces.len());
-        for ws in workspaces {
-            ws_pills.push((
-                ws.id,
-                RECT {
-                    left: wx,
-                    top: y,
-                    right: wx + pill_w,
-                    bottom: y + pill_h,
-                },
-            ));
-            wx += pill_w + pill_gap;
+        // Workspace pills (only when multiple workspaces exist, avoiding duplication with tab strip)
+        let mut ws_pills = Vec::new();
+        if workspaces.len() > 1 {
+            let pill_w = scale_px(108, dpi);
+            let pill_h = scale_px(28, dpi);
+            let pill_gap = scale_px(8, dpi);
+            let total_ws_w = workspaces.len() as i32 * pill_w
+                + (workspaces.len().saturating_sub(1)) as i32 * pill_gap;
+            let mut wx = cx - total_ws_w / 2;
+            for ws in workspaces {
+                ws_pills.push((
+                    ws.id,
+                    RECT {
+                        left: wx,
+                        top: y,
+                        right: wx + pill_w,
+                        bottom: y + pill_h,
+                    },
+                ));
+                wx += pill_w + pill_gap;
+            }
+            y += pill_h + scale_px(28, dpi);
         }
-        y += pill_h + scale_px(28, dpi);
 
         // Shortcut cards
         let mut shortcut_cards = Vec::new();

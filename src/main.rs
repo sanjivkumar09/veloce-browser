@@ -26,6 +26,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut is_private = false;
     let mut profile_name = "default".to_string();
+    let mut initial_urls: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--private" {
             is_private = true;
@@ -33,8 +34,16 @@ fn main() {
             if let Some(name) = args.next() {
                 profile_name = name;
             }
+        } else if arg == "--url" {
+            if let Some(u) = args.next() {
+                initial_urls.push(u);
+            }
+        } else if !arg.starts_with('-') {
+            initial_urls.push(arg);
         }
     }
+
+    ProfilePaths::sweep_abandoned_private_dirs();
 
     let profile = if is_private {
         ProfilePaths::ephemeral_private()
@@ -61,7 +70,14 @@ fn main() {
     };
 
     let cleanup_profile = profile.clone();
-    if let Err(e) = ui::window::run_browser(profile, storage, settings, session, startup_metrics) {
+    if let Err(e) = ui::window::run_browser(
+        profile,
+        storage,
+        settings,
+        session,
+        startup_metrics,
+        initial_urls,
+    ) {
         eprintln!("Browser window error: {e:?}");
     }
     cleanup_profile.cleanup_private_dir();
