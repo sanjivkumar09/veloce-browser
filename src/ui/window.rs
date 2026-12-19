@@ -161,6 +161,11 @@ pub struct BrowserApp {
     bench_finished: bool,
     tab_scroll_offset: usize,
     dragging_tab: Option<usize>,
+    ntp_hover_shortcut: Option<usize>,
+    ntp_hover_frequent: Option<usize>,
+    ntp_drag_shortcut: Option<usize>,
+    ntp_drag_moved: bool,
+    ntp_last_removed: Option<(usize, crate::core::settings::NewTabShortcut)>,
     resizing_sidebar: bool,
     fullscreen: bool,
     saved_placement: WINDOWPLACEMENT,
@@ -789,6 +794,150 @@ impl BrowserApp {
     fn spawn_browser_process(&self, extra_args: &[&str]) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).args(extra_args).spawn();
+        }
+    }
+
+    unsafe fn add_ntp_shortcut(&mut self) {
+        if let Some((title, url)) = crate::ui::internal_pages::prompt_shortcut_dialog(
+            self.hwnd,
+            "Add Shortcut",
+            "",
+            "",
+            self.palette,
+            self.font,
+        ) {
+            let next_id = self
+                .settings
+                .current
+                .new_tab
+                .shortcuts
+                .iter()
+                .map(|s| s.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            self.settings
+                .current
+                .new_tab
+                .shortcuts
+                .push(crate::core::settings::NewTabShortcut {
+                    id: next_id,
+                    title,
+                    url,
+                });
+            if !self.profile.is_private {
+                self.apply_settings_change();
+            } else {
+                self.relayout();
+            }
+        }
+    }
+
+    unsafe fn edit_ntp_shortcut(&mut self, idx: usize) {
+        let Some(existing) = self.settings.current.new_tab.shortcuts.get(idx).cloned() else {
+            return;
+        };
+        if let Some((title, url)) = crate::ui::internal_pages::prompt_shortcut_dialog(
+            self.hwnd,
+            "Edit Shortcut",
+            &existing.title,
+            &existing.url,
+            self.palette,
+            self.font,
+        ) {
+            if let Some(sc) = self.settings.current.new_tab.shortcuts.get_mut(idx) {
+                sc.title = title;
+                sc.url = url;
+            }
+            if !self.profile.is_private {
+                self.apply_settings_change();
+            } else {
+                self.relayout();
+            }
+        }
+    }
+
+    unsafe fn remove_ntp_shortcut(&mut self, idx: usize) {
+        if idx < self.settings.current.new_tab.shortcuts.len() {
+            let removed = self.settings.current.new_tab.shortcuts.remove(idx);
+            self.ntp_last_removed = Some((idx, removed));
+            self.ntp_hover_shortcut = None;
+            if !self.profile.is_private {
+                self.apply_settings_change();
+            } else {
+                self.relayout();
+            }
+        }
+    }
+
+    unsafe fn undo_remove_ntp_shortcut(&mut self) {
+        if let Some((idx, sc)) = self.ntp_last_removed.take() {
+            let pos = idx.min(self.settings.current.new_tab.shortcuts.len());
+            self.settings.current.new_tab.shortcuts.insert(pos, sc);
+            if !self.profile.is_private {
+                self.apply_settings_change();
+            } else {
+                self.relayout();
+            }
+        }
+    }
+
+    unsafe fn hide_frequent_site(&mut self, url: &str) {
+        if !self
+            .settings
+            .current
+            .new_tab
+            .hidden_frequent
+            .iter()
+            .any(|u| u == url)
+        {
+            self.settings
+                .current
+                .new_tab
+                .hidden_frequent
+                .push(url.to_string());
+        }
+        self.frequent_cache.retain(|(u, _)| u != url);
+        self.ntp_hover_frequent = None;
+        if !self.profile.is_private {
+            self.apply_settings_change();
+        } else {
+            self.relayout();
+        }
+    }
+
+    unsafe fn show_ntp_shortcut_menu(&mut self, idx: usize, x: i32, y: i32) {
+        let Some(sc) = self.settings.current.new_tab.shortcuts.get(idx).cloned() else {
+            return;
+        };
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, 401, w!("Edit shortcut..."));
+        let _ = AppendMenuW(hmenu, MF_STRING, 402, w!("Remove shortcut"));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 403, w!("Open in new tab"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 404, w!("Open in new window"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 405, w!("Open in private window"));
+        let mut pt = POINT { x, y };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_RETURNCMD | windows::Win32::UI::WindowsAndMessaging::TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+        match cmd.0 as u32 {
+            401 => self.edit_ntp_shortcut(idx),
+            402 => self.remove_ntp_shortcut(idx),
+            403 => self.open_new_tab(sc.url, true),
+            404 => self.spawn_browser_process(&[&sc.url]),
+            405 => self.spawn_browser_process(&["--private", &sc.url]),
+            _ => {}
         }
     }
 
@@ -2335,7 +2484,14 @@ impl BrowserApp {
                     .clear_browsing_data(BrowsingDataSelection::default(), cutoff);
                 if !self.profile.is_private {
                     let _ = self.storage.clear_history_since(cutoff);
-                    self.frequent_cache = self.storage.frequent_sites(4);
+                    let hidden = &self.settings.current.new_tab.hidden_frequent;
+                    self.frequent_cache = self
+                        .storage
+                        .frequent_sites(8)
+                        .into_iter()
+                        .filter(|(u, _)| !hidden.iter().any(|h| h == u))
+                        .take(4)
+                        .collect();
                 }
                 self.refresh_manager_if_open();
             }
@@ -2978,6 +3134,11 @@ pub fn run_browser(
             bench_finished: false,
             tab_scroll_offset: 0,
             dragging_tab: None,
+            ntp_hover_shortcut: None,
+            ntp_hover_frequent: None,
+            ntp_drag_shortcut: None,
+            ntp_drag_moved: false,
+            ntp_last_removed: None,
             resizing_sidebar: false,
             fullscreen: false,
             saved_placement: WINDOWPLACEMENT {
@@ -3162,6 +3323,10 @@ unsafe extern "system" fn wnd_proc(
                         now,
                     );
                     if let Some(ref ntp) = app.new_tab_layout {
+                        let undo_msg = app
+                            .ntp_last_removed
+                            .as_ref()
+                            .map(|(_, s)| format!("Removed \"{}\"  |  Undo", s.title));
                         paint_new_tab_d2d(
                             d2d,
                             ntp,
@@ -3176,6 +3341,9 @@ unsafe extern "system" fn wnd_proc(
                             app.settings.current.search_engine.label(),
                             &app.motion,
                             now,
+                            app.ntp_hover_shortcut,
+                            app.ntp_hover_frequent,
+                            undo_msg.as_deref(),
                         );
                     } else if let Some(kind) = active_internal {
                         let area = RECT {
@@ -3319,7 +3487,34 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+            } else if let Some(from_idx) = app.ntp_drag_shortcut {
+                if let Some(to_idx) = app
+                    .new_tab_layout
+                    .as_ref()
+                    .and_then(|ntp| ntp.shortcut_index_at(x, y))
+                {
+                    if to_idx != from_idx
+                        && to_idx < app.settings.current.new_tab.shortcuts.len()
+                        && from_idx < app.settings.current.new_tab.shortcuts.len()
+                    {
+                        let item = app.settings.current.new_tab.shortcuts.remove(from_idx);
+                        app.settings.current.new_tab.shortcuts.insert(to_idx, item);
+                        app.ntp_drag_shortcut = Some(to_idx);
+                        app.ntp_drag_moved = true;
+                        app.relayout();
+                    }
+                }
             } else {
+                let (new_sc_hov, new_fq_hov) = app
+                    .new_tab_layout
+                    .as_ref()
+                    .map(|ntp| (ntp.shortcut_index_at(x, y), ntp.frequent_index_at(x, y)))
+                    .unwrap_or((None, None));
+                if new_sc_hov != app.ntp_hover_shortcut || new_fq_hov != app.ntp_hover_frequent {
+                    app.ntp_hover_shortcut = new_sc_hov;
+                    app.ntp_hover_frequent = new_fq_hov;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 let hit = app.chrome_layout.hit_test(x, y);
                 if hit != app.hover {
                     let was_tab = matches!(app.hover, ChromeHit::Tab(_) | ChromeHit::TabClose(_));
@@ -3346,6 +3541,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSELEAVE => {
             app.mouse_tracking = false;
+            if app.ntp_hover_shortcut.is_some() || app.ntp_hover_frequent.is_some() {
+                app.ntp_hover_shortcut = None;
+                app.ntp_hover_frequent = None;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             if app.hover != ChromeHit::None || app.pressed_hit.is_some() {
                 app.hover = ChromeHit::None;
                 app.pressed_hit = None;
@@ -3366,6 +3566,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             app.dragging_tab = None;
+            app.ntp_drag_shortcut = None;
+            app.ntp_drag_moved = false;
             app.resizing_sidebar = false;
             if app.pressed_hit.is_some() {
                 app.pressed_hit = None;
@@ -3430,7 +3632,27 @@ unsafe extern "system" fn wnd_proc(
                         app.omnibox.focus_and_select_all();
                         return LRESULT(0);
                     }
+                    NewTabHit::ShortcutMenu(idx) => {
+                        app.show_ntp_shortcut_menu(idx, x, y);
+                        return LRESULT(0);
+                    }
+                    NewTabHit::UndoRemove => {
+                        if app.ntp_last_removed.is_some() {
+                            app.undo_remove_ntp_shortcut();
+                            return LRESULT(0);
+                        }
+                    }
+                    NewTabHit::HideFrequent(url) => {
+                        app.hide_frequent_site(&url);
+                        return LRESULT(0);
+                    }
                     NewTabHit::OpenUrl(url) => {
+                        if let Some(sc_idx) = ntp.shortcut_index_at(x, y) {
+                            app.ntp_drag_shortcut = Some(sc_idx);
+                            app.ntp_drag_moved = false;
+                            SetCapture(hwnd);
+                            return LRESULT(0);
+                        }
                         app.navigate_active_tab(url);
                         return LRESULT(0);
                     }
@@ -3450,26 +3672,7 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     NewTabHit::AddShortcut => {
-                        if let Some(t) = app.tabs.active_tab() {
-                            if !t.url.is_empty() && t.url != VELOCE_NEWTAB_URL {
-                                app.settings.current.new_tab.shortcuts.push(
-                                    crate::core::settings::NewTabShortcut {
-                                        title: if t.title.is_empty() {
-                                            "Bookmark".to_string()
-                                        } else {
-                                            t.title.clone()
-                                        },
-                                        url: t.url.clone(),
-                                    },
-                                );
-                                app.apply_settings_change();
-                                return LRESULT(0);
-                            }
-                        }
-                        app.open_or_focus_settings();
-                        if let Some(ref sw) = app.settings_win {
-                            sw.set_category(SettingsCategory::General);
-                        }
+                        app.add_ntp_shortcut();
                         return LRESULT(0);
                     }
                     NewTabHit::None => {}
@@ -3646,6 +3849,14 @@ unsafe extern "system" fn wnd_proc(
                 }
                 FindHit::None => {}
             }
+            if let Some(sc_idx) = app
+                .new_tab_layout
+                .as_ref()
+                .and_then(|ntp| ntp.shortcut_index_at(x, y))
+            {
+                app.show_ntp_shortcut_menu(sc_idx, x, y);
+                return LRESULT(0);
+            }
             match app.chrome_layout.hit_test(x, y) {
                 ChromeHit::Tab(i) | ChromeHit::TabClose(i) => {
                     app.show_tab_context_menu(i, x, y);
@@ -3658,6 +3869,20 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if let Some(sc_idx) = app.ntp_drag_shortcut.take() {
+                let _ = ReleaseCapture();
+                let moved = app.ntp_drag_moved;
+                app.ntp_drag_moved = false;
+                if moved {
+                    if !app.profile.is_private {
+                        app.apply_settings_change();
+                    }
+                } else if let Some(sc) = app.settings.current.new_tab.shortcuts.get(sc_idx).cloned()
+                {
+                    app.navigate_active_tab(sc.url);
+                }
+                return LRESULT(0);
+            }
             if app.dragging_tab.is_some() || app.resizing_sidebar {
                 let _ = ReleaseCapture();
             }
@@ -4045,7 +4270,14 @@ unsafe extern "system" fn wnd_proc(
                 app.bookmarks_cache = app.storage.list_bookmarks(10);
             }
             if !app.profile.is_private && app.settings.current.new_tab.show_frequent {
-                app.frequent_cache = app.storage.frequent_sites(4);
+                let hidden = &app.settings.current.new_tab.hidden_frequent;
+                app.frequent_cache = app
+                    .storage
+                    .frequent_sites(8)
+                    .into_iter()
+                    .filter(|(u, _)| !hidden.iter().any(|h| h == u))
+                    .take(4)
+                    .collect();
             }
             if let Some(kind) = app.active_internal_page() {
                 if let InternalPageKind::Library(ltab) = kind {
@@ -4083,6 +4315,10 @@ unsafe extern "system" fn wnd_proc(
             }
             app.webview.close_all();
             app.storage.shutdown();
+            // Give WebView2's NetworkService a brief window to flush persistent cookies/storage on clean exit.
+            if !app.profile.is_private {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
             CrashRecoveryGuard::mark_clean_shutdown(&app.profile.crash_marker_path);
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
             LRESULT(0)

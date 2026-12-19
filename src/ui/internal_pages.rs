@@ -861,18 +861,16 @@ unsafe fn paint_settings_page(
             );
         }
         SettingsCategory::Search => {
-            section_hdr(d2d, &mut y, "Default Search Engine");
-            for engine in SearchEngine::ALL {
-                toggle_row(
-                    d2d,
-                    &mut y,
-                    hit_rects,
-                    engine.label(),
-                    &engine.search_url("query"),
-                    settings.search_engine == engine,
-                    InternalHitAction::Settings(SettingsCmd::SetSearchEngine(engine)),
-                );
-            }
+            section_hdr(d2d, &mut y, "Search Engine");
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Google (Permanent Default)",
+                "https://www.google.com/search?q=...",
+                true,
+                InternalHitAction::SelectSettingsCat(SettingsCategory::Search),
+            );
         }
         SettingsCategory::General => {
             section_hdr(d2d, &mut y, "On Startup");
@@ -2156,5 +2154,400 @@ unsafe extern "system" fn prompt_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Validates and normalizes shortcut Name + URL inputs.
+/// Supports `localhost:PORT`, IP addresses, and domain names missing a scheme,
+/// while rejecting unsafe schemes (`javascript:`, `file:`, etc.) and plain search queries.
+pub fn validate_shortcut_inputs(name: &str, raw_url: &str) -> Result<(String, String), String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Enter a shortcut name.".to_string());
+    }
+    let trimmed_url = raw_url.trim();
+    if trimmed_url.is_empty() {
+        return Err("Enter a website URL.".to_string());
+    }
+    match crate::core::navigation::resolve_omnibox_input(trimmed_url, SearchEngine::Google) {
+        crate::core::navigation::NavigationTarget::Url(u) => Ok((clean_name.to_string(), u)),
+        crate::core::navigation::NavigationTarget::Blocked { reason } => Err(reason),
+        crate::core::navigation::NavigationTarget::Search { .. } => {
+            Err("Enter a valid URL (e.g. https://example.com or localhost:3000).".to_string())
+        }
+    }
+}
+
+struct ShortcutDialogState {
+    name_hwnd: HWND,
+    url_hwnd: HWND,
+    err_hwnd: HWND,
+    done_hwnd: HWND,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
+    palette: ThemePalette,
+    result: Option<(String, String)>,
+    done: bool,
+}
+
+unsafe fn read_hwnd_text(hwnd: HWND) -> String {
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let copied = GetWindowTextW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+unsafe fn update_shortcut_dialog_validation(st: &ShortcutDialogState) -> Option<(String, String)> {
+    let name = read_hwnd_text(st.name_hwnd);
+    let url = read_hwnd_text(st.url_hwnd);
+    match validate_shortcut_inputs(&name, &url) {
+        Ok(pair) => {
+            let empty_w: Vec<u16> = vec![0];
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                st.err_hwnd,
+                windows::core::PCWSTR(empty_w.as_ptr()),
+            );
+            let _ = EnableWindow(st.done_hwnd, true);
+            Some(pair)
+        }
+        Err(msg) => {
+            let wmsg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                st.err_hwnd,
+                windows::core::PCWSTR(wmsg.as_ptr()),
+            );
+            let _ = EnableWindow(st.done_hwnd, false);
+            None
+        }
+    }
+}
+
+/// Shows a themed modal Win32 dialog for adding or editing a New Tab shortcut.
+pub unsafe fn prompt_shortcut_dialog(
+    parent: HWND,
+    title: &str,
+    initial_name: &str,
+    initial_url: &str,
+    palette: ThemePalette,
+    font: HFONT,
+) -> Option<(String, String)> {
+    let hinstance = GetModuleHandleW(None).ok()?;
+    let class_name = w!("VeloceShortcutDialog");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(shortcut_dlg_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: class_name,
+        hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+        hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let mut pr = RECT::default();
+    let _ = GetWindowRect(parent, &mut pr);
+    let dw = 420;
+    let dh = 238;
+    let dx = pr.left + ((pr.right - pr.left) - dw) / 2;
+    let dy = pr.top + ((pr.bottom - pr.top) - dh) / 2;
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = CreateWindowExW(
+        Default::default(),
+        class_name,
+        windows::core::PCWSTR(title_w.as_ptr()),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        dx,
+        dy,
+        dw,
+        dh,
+        parent,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+
+    let dark: i32 = if palette.is_dark { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const i32 as *const core::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    let lbl1 = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        w!("Name"),
+        WS_CHILD | WS_VISIBLE,
+        18,
+        14,
+        368,
+        18,
+        hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(lbl1, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let init_nw: Vec<u16> = initial_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        windows::core::PCWSTR(init_nw.as_ptr()),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        18,
+        34,
+        368,
+        26,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(101 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(name_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let lbl2 = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        w!("URL"),
+        WS_CHILD | WS_VISIBLE,
+        18,
+        70,
+        368,
+        18,
+        hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(lbl2, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let init_uw: Vec<u16> = initial_url
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let url_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        windows::core::PCWSTR(init_uw.as_ptr()),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        18,
+        90,
+        368,
+        26,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(102 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(url_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let err_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        w!(""),
+        WS_CHILD | WS_VISIBLE,
+        18,
+        122,
+        368,
+        20,
+        hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(err_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let done_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("Done"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        214,
+        154,
+        82,
+        30,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(done_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let cancel_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("Cancel"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        304,
+        154,
+        82,
+        30,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(2 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(cancel_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let st = Box::new(ShortcutDialogState {
+        name_hwnd,
+        url_hwnd,
+        err_hwnd,
+        done_hwnd,
+        bg_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
+        edit_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.input_bg)),
+        palette,
+        result: None,
+        done: false,
+    });
+    let st_ptr = Box::into_raw(st);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+    let _ = update_shortcut_dialog_validation(&*st_ptr);
+
+    let _ = EnableWindow(parent, false);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetFocus(name_hwnd);
+
+    let mut msg = MSG::default();
+    while !(*st_ptr).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            if msg.wParam.0 == 0x0D {
+                // Enter -> submit if valid
+                if let Some(pair) = update_shortcut_dialog_validation(&*st_ptr) {
+                    (*st_ptr).result = Some(pair);
+                    (*st_ptr).done = true;
+                    break;
+                }
+            } else if msg.wParam.0 == 0x1B {
+                // Escape -> cancel
+                (*st_ptr).result = None;
+                (*st_ptr).done = true;
+                break;
+            }
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    let res = (*st_ptr).result.clone();
+    let _ = EnableWindow(parent, true);
+    let _ = DestroyWindow(hwnd);
+    res
+}
+
+unsafe extern "system" fn shortcut_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ShortcutDialogState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
+            let fg = if ctrl == st.err_hwnd {
+                st.palette.danger
+            } else {
+                st.palette.text_primary
+            };
+            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(fg));
+            SetBkColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.dialog_bg),
+            );
+            LRESULT(st.bg_brush.0 as isize)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.text_primary),
+            );
+            SetBkColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.input_bg),
+            );
+            LRESULT(st.edit_brush.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as usize;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == 1 {
+                if let Some(pair) = update_shortcut_dialog_validation(st) {
+                    st.result = Some(pair);
+                    st.done = true;
+                }
+            } else if id == 2 {
+                st.result = None;
+                st.done = true;
+            } else if (id == 101 || id == 102)
+                && code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE
+            {
+                let _ = update_shortcut_dialog_validation(st);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            let _ = DeleteObject(boxed.bg_brush);
+            let _ = DeleteObject(boxed.edit_brush);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::validate_shortcut_inputs;
+
+    #[test]
+    fn normalizes_and_validates_shortcuts() {
+        assert_eq!(
+            validate_shortcut_inputs("Rust", "rust-lang.org").unwrap(),
+            ("Rust".to_string(), "https://rust-lang.org/".to_string())
+        );
+        assert_eq!(
+            validate_shortcut_inputs("Local", "localhost:3000").unwrap(),
+            ("Local".to_string(), "http://localhost:3000/".to_string())
+        );
+        assert!(validate_shortcut_inputs("", "https://example.com").is_err());
+        assert!(validate_shortcut_inputs("Bad", "javascript:alert(1)").is_err());
+        assert!(validate_shortcut_inputs("Query", "not a url").is_err());
     }
 }

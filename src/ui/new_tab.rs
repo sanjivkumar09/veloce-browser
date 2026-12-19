@@ -19,6 +19,9 @@ pub enum NewTabHit {
     SwitchWorkspace(WorkspaceId),
     Customize,
     AddShortcut,
+    ShortcutMenu(usize),
+    UndoRemove,
+    HideFrequent(String),
 }
 
 #[derive(Default)]
@@ -151,9 +154,12 @@ pub struct NewTabLayout {
     pub search_box: RECT,
     pub ws_pills: Vec<(WorkspaceId, RECT)>,
     pub shortcut_cards: Vec<(String, String, RECT)>,
+    pub shortcut_menu_rects: Vec<(usize, RECT)>,
     pub add_shortcut_rect: RECT,
     pub frequent_cards: Vec<(String, String, RECT)>,
+    pub frequent_hide_rects: Vec<(String, RECT)>,
     pub customize_rect: RECT,
+    pub undo_rect: RECT,
 }
 
 impl NewTabLayout {
@@ -229,6 +235,7 @@ impl NewTabLayout {
 
         // Shortcut cards + Add Shortcut tile
         let mut shortcut_cards = Vec::new();
+        let mut shortcut_menu_rects = Vec::new();
         let mut add_shortcut_rect = RECT::default();
         if cfg.show_shortcuts {
             let card_w = scale_px(108, dpi);
@@ -239,15 +246,22 @@ impl NewTabLayout {
             let total_w =
                 total_tiles as i32 * card_w + (total_tiles.saturating_sub(1)) as i32 * gap;
             let mut sx = cx - total_w / 2;
-            for sc in cfg.shortcuts.iter().take(count) {
-                shortcut_cards.push((
-                    sc.title.clone(),
-                    sc.url.clone(),
+            let menu_sz = scale_px(20, dpi);
+            for (idx, sc) in cfg.shortcuts.iter().take(count).enumerate() {
+                let cr = RECT {
+                    left: sx,
+                    top: y,
+                    right: sx + card_w,
+                    bottom: y + card_h,
+                };
+                shortcut_cards.push((sc.title.clone(), sc.url.clone(), cr));
+                shortcut_menu_rects.push((
+                    idx,
                     RECT {
-                        left: sx,
-                        top: y,
-                        right: sx + card_w,
-                        bottom: y + card_h,
+                        left: cr.right - menu_sz - scale_px(4, dpi),
+                        top: cr.top + scale_px(4, dpi),
+                        right: cr.right - scale_px(4, dpi),
+                        bottom: cr.top + scale_px(4, dpi) + menu_sz,
                     },
                 ));
                 sx += card_w + gap;
@@ -263,6 +277,7 @@ impl NewTabLayout {
 
         // Frequent sites
         let mut frequent_cards = Vec::new();
+        let mut frequent_hide_rects = Vec::new();
         if cfg.show_frequent && !frequent.is_empty() {
             let card_w = scale_px(150, dpi);
             let card_h = scale_px(38, dpi);
@@ -270,16 +285,23 @@ impl NewTabLayout {
             let count = frequent.len().min(4);
             let total_w = count as i32 * card_w + (count.saturating_sub(1)) as i32 * gap;
             let mut fx = cx - total_w / 2;
+            let hide_sz = scale_px(18, dpi);
             for (url, title) in frequent.iter().take(count) {
                 let label = if title.is_empty() { url } else { title };
-                frequent_cards.push((
-                    label.to_string(),
+                let fr = RECT {
+                    left: fx,
+                    top: y,
+                    right: fx + card_w,
+                    bottom: y + card_h,
+                };
+                frequent_cards.push((label.to_string(), url.to_string(), fr));
+                frequent_hide_rects.push((
                     url.to_string(),
                     RECT {
-                        left: fx,
-                        top: y,
-                        right: fx + card_w,
-                        bottom: y + card_h,
+                        left: fr.right - hide_sz - scale_px(4, dpi),
+                        top: fr.top + (card_h - hide_sz) / 2,
+                        right: fr.right - scale_px(4, dpi),
+                        bottom: fr.top + (card_h + hide_sz) / 2,
                     },
                 ));
                 fx += card_w + gap;
@@ -294,6 +316,13 @@ impl NewTabLayout {
             right: area.right - scale_px(20, dpi),
             bottom: area.bottom - scale_px(20, dpi),
         };
+        let undo_w = scale_px(250, dpi);
+        let undo_rect = RECT {
+            left: cx - undo_w / 2,
+            top: area.bottom - cust_h - scale_px(20, dpi),
+            right: cx + undo_w / 2,
+            bottom: area.bottom - scale_px(20, dpi),
+        };
         let _ = h;
 
         Self {
@@ -302,10 +331,25 @@ impl NewTabLayout {
             search_box,
             ws_pills,
             shortcut_cards,
+            shortcut_menu_rects,
             add_shortcut_rect,
             frequent_cards,
+            frequent_hide_rects,
             customize_rect,
+            undo_rect,
         }
+    }
+
+    pub fn shortcut_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.shortcut_cards
+            .iter()
+            .position(|(_, _, r)| pt_in_rect(*r, x, y))
+    }
+
+    pub fn frequent_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.frequent_cards
+            .iter()
+            .position(|(_, _, r)| pt_in_rect(*r, x, y))
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> NewTabHit {
@@ -314,6 +358,9 @@ impl NewTabLayout {
         }
         if pt_in_rect(self.customize_rect, x, y) {
             return NewTabHit::Customize;
+        }
+        if pt_in_rect(self.undo_rect, x, y) {
+            return NewTabHit::UndoRemove;
         }
         if pt_in_rect(self.search_box, x, y) {
             return NewTabHit::FocusSearch;
@@ -328,9 +375,19 @@ impl NewTabLayout {
                 return NewTabHit::SwitchWorkspace(*id);
             }
         }
+        for (idx, mr) in &self.shortcut_menu_rects {
+            if pt_in_rect(*mr, x, y) {
+                return NewTabHit::ShortcutMenu(*idx);
+            }
+        }
         for (_, url, r) in &self.shortcut_cards {
             if pt_in_rect(*r, x, y) {
                 return NewTabHit::OpenUrl(url.clone());
+            }
+        }
+        for (url, hr) in &self.frequent_hide_rects {
+            if pt_in_rect(*hr, x, y) {
+                return NewTabHit::HideFrequent(url.clone());
             }
         }
         for (_, url, r) in &self.frequent_cards {
@@ -515,6 +572,9 @@ pub unsafe fn paint_new_tab_d2d(
     search_engine_label: &str,
     motion: &MotionState,
     now: std::time::Instant,
+    hovered_shortcut: Option<usize>,
+    hovered_frequent: Option<usize>,
+    undo_banner: Option<&str>,
 ) {
     let dpi_s = (dpi as f32 / 96.0).max(1.0);
     let ent = motion.ntp_entrance_t.value_at(now);
@@ -708,15 +768,31 @@ pub unsafe fn paint_new_tab_d2d(
         }
     }
 
-    for (title, _, r) in &layout.shortcut_cards {
+    for (idx, (title, _, r)) in layout.shortcut_cards.iter().enumerate() {
+        let is_hovered = hovered_shortcut == Some(idx);
         let cr = RECT {
             left: r.left,
             top: r.top + slide_y,
             right: r.right,
             bottom: r.bottom + slide_y,
         };
-        d2d.fill_rounded_rect(cr, 10.0 * dpi_s, palette.card_bg, 0.94 * ent);
-        d2d.stroke_rounded_rect(cr, 10.0 * dpi_s, palette.border_subtle, 0.9 * ent, 1.0);
+        let bg = if is_hovered {
+            palette.surface_elevated
+        } else {
+            palette.card_bg
+        };
+        let border = if is_hovered {
+            palette.accent
+        } else {
+            palette.border_subtle
+        };
+        d2d.fill_rounded_rect(
+            cr,
+            10.0 * dpi_s,
+            bg,
+            if is_hovered { 0.98 } else { 0.94 } * ent,
+        );
+        d2d.stroke_rounded_rect(cr, 10.0 * dpi_s, border, 0.9 * ent, 1.0);
 
         let badge_sz = scale_px(30, dpi);
         let bx = cr.left + ((cr.right - cr.left) - badge_sz) / 2;
@@ -743,6 +819,27 @@ pub unsafe fn paint_new_tab_d2d(
             TextAlign::Center,
             dpi_s,
         );
+
+        if is_hovered {
+            if let Some((_, mr)) = layout.shortcut_menu_rects.get(idx) {
+                let mrr = RECT {
+                    left: mr.left,
+                    top: mr.top + slide_y,
+                    right: mr.right,
+                    bottom: mr.bottom + slide_y,
+                };
+                d2d.fill_rounded_rect(mrr, 5.0 * dpi_s, palette.surface_subtle, 0.95 * ent);
+                d2d.draw_text_scaled(
+                    "...",
+                    mrr,
+                    palette.text_primary,
+                    ent,
+                    TextStyle::Caption,
+                    TextAlign::Center,
+                    dpi_s,
+                );
+            }
+        }
 
         let lbl_r = RECT {
             left: cr.left + scale_px(6, dpi),
@@ -794,21 +891,37 @@ pub unsafe fn paint_new_tab_d2d(
     }
 
     if !is_private {
-        for (title, _, r) in &layout.frequent_cards {
+        for (idx, (title, _, r)) in layout.frequent_cards.iter().enumerate() {
+            let is_hov = hovered_frequent == Some(idx);
             let fr = RECT {
                 left: r.left,
                 top: r.top + slide_y,
                 right: r.right,
                 bottom: r.bottom + slide_y,
             };
-            d2d.fill_rounded_rect(fr, 9.0 * dpi_s, palette.surface_elevated, 0.85 * ent);
-            d2d.stroke_rounded_rect(fr, 9.0 * dpi_s, palette.omnibox_border, 0.5 * ent, 1.0);
+            d2d.fill_rounded_rect(
+                fr,
+                9.0 * dpi_s,
+                palette.surface_elevated,
+                if is_hov { 0.96 } else { 0.85 } * ent,
+            );
+            d2d.stroke_rounded_rect(
+                fr,
+                9.0 * dpi_s,
+                if is_hov {
+                    palette.accent
+                } else {
+                    palette.omnibox_border
+                },
+                0.7 * ent,
+                1.0,
+            );
             d2d.draw_text_scaled(
                 title,
                 RECT {
                     left: fr.left + scale_px(10, dpi),
                     top: fr.top,
-                    right: fr.right - scale_px(10, dpi),
+                    right: fr.right - scale_px(if is_hov { 24 } else { 10 }, dpi),
                     bottom: fr.bottom,
                 },
                 palette.text_primary,
@@ -817,7 +930,45 @@ pub unsafe fn paint_new_tab_d2d(
                 TextAlign::Center,
                 dpi_s,
             );
+            if is_hov {
+                if let Some((_, hr)) = layout.frequent_hide_rects.get(idx) {
+                    let hrr = RECT {
+                        left: hr.left,
+                        top: hr.top + slide_y,
+                        right: hr.right,
+                        bottom: hr.bottom + slide_y,
+                    };
+                    d2d.draw_text_scaled(
+                        "x",
+                        hrr,
+                        palette.text_muted,
+                        ent,
+                        TextStyle::Caption,
+                        TextAlign::Center,
+                        dpi_s,
+                    );
+                }
+            }
         }
+    }
+
+    if let Some(msg) = undo_banner {
+        d2d.fill_rounded_rect(
+            layout.undo_rect,
+            16.0 * dpi_s,
+            palette.surface_elevated,
+            0.96,
+        );
+        d2d.stroke_rounded_rect(layout.undo_rect, 16.0 * dpi_s, palette.accent, 0.85, 1.0);
+        d2d.draw_text_scaled(
+            msg,
+            layout.undo_rect,
+            palette.text_primary,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Center,
+            dpi_s,
+        );
     }
 
     // Discreet Customize Studio pill

@@ -1524,6 +1524,8 @@ impl WebView2Host {
         for (_, tc) in self.controllers.drain() {
             tc.teardown();
         }
+        // Release environment reference so msedgewebview2 flushes persistent profile cookies/storage cleanly.
+        self.env = None;
     }
 }
 

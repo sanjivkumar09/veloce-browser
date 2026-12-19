@@ -76,6 +76,8 @@ impl SidebarMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewTabShortcut {
+    #[serde(default)]
+    pub id: u64,
     pub title: String,
     pub url: String,
 }
@@ -92,6 +94,7 @@ pub struct NewTabConfig {
     pub wallpaper_path: Option<String>,
     pub wallpaper_dim: f32,
     pub shortcuts: Vec<NewTabShortcut>,
+    pub hidden_frequent: Vec<String>,
 }
 
 impl Default for NewTabConfig {
@@ -107,22 +110,27 @@ impl Default for NewTabConfig {
             wallpaper_dim: 0.35,
             shortcuts: vec![
                 NewTabShortcut {
+                    id: 1,
                     title: "GitHub".to_string(),
                     url: "https://github.com".to_string(),
                 },
                 NewTabShortcut {
+                    id: 2,
                     title: "Wikipedia".to_string(),
                     url: "https://www.wikipedia.org".to_string(),
                 },
                 NewTabShortcut {
+                    id: 3,
                     title: "Google".to_string(),
                     url: "https://www.google.com".to_string(),
                 },
                 NewTabShortcut {
+                    id: 4,
                     title: "Rust Docs".to_string(),
                     url: "https://doc.rust-lang.org".to_string(),
                 },
             ],
+            hidden_frequent: Vec::new(),
         }
     }
 }
@@ -213,6 +221,39 @@ impl BrowserSettings {
     pub fn migrate(mut self) -> Self {
         if self.schema_version < SETTINGS_SCHEMA_VERSION {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
+        }
+        // Google is the permanent search provider.
+        self.search_engine = SearchEngine::Google;
+        if self
+            .homepage
+            .trim()
+            .eq_ignore_ascii_case("https://duckduckgo.com")
+            || self
+                .homepage
+                .trim()
+                .eq_ignore_ascii_case("https://duckduckgo.com/")
+        {
+            self.homepage = "https://www.google.com".to_string();
+        }
+        let mut next_id = self
+            .new_tab
+            .shortcuts
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for s in &mut self.new_tab.shortcuts {
+            if s.id == 0 {
+                s.id = next_id;
+                next_id += 1;
+            }
+            if s.url.trim().eq_ignore_ascii_case("https://duckduckgo.com")
+                || s.url.trim().eq_ignore_ascii_case("https://duckduckgo.com/")
+            {
+                s.title = "Google".to_string();
+                s.url = "https://www.google.com".to_string();
+            }
         }
         if self.suspend_after_seconds < 30 {
             self.suspend_after_seconds = 30;
