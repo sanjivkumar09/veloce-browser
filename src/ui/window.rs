@@ -768,6 +768,17 @@ impl BrowserApp {
         self.navigate_active_tab(target_url);
     }
 
+    unsafe fn mark_taskbar_fullscreen(hwnd: HWND, fs: bool) {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+        if let Ok(tb) =
+            CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = tb.HrInit();
+            let _ = tb.MarkFullscreenWindow(hwnd, fs);
+        }
+    }
+
     unsafe fn enter_native_fullscreen(&mut self) {
         if self.fullscreen {
             return;
@@ -783,10 +794,12 @@ impl BrowserApp {
             windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
         );
         let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi);
+        self.fullscreen = true;
         SetWindowLongPtrW(
             self.hwnd,
             GWL_STYLE,
-            (self.saved_style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | (WS_POPUP.0 as isize),
+            (self.saved_style & !((WS_OVERLAPPEDWINDOW.0 as isize) | 0x0100_0000))
+                | (WS_POPUP.0 as isize),
         );
         let r = mi.rcMonitor;
         let _ = SetWindowPos(
@@ -796,15 +809,17 @@ impl BrowserApp {
             r.top,
             r.right - r.left,
             r.bottom - r.top,
-            SWP_NOZORDER | SWP_FRAMECHANGED,
+            SWP_FRAMECHANGED | windows::Win32::UI::WindowsAndMessaging::SWP_NOOWNERZORDER,
         );
-        self.fullscreen = true;
+        Self::mark_taskbar_fullscreen(self.hwnd, true);
     }
 
     unsafe fn exit_native_fullscreen(&mut self) {
         if !self.fullscreen {
             return;
         }
+        self.fullscreen = false;
+        Self::mark_taskbar_fullscreen(self.hwnd, false);
         SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_style);
         let _ = SetWindowPlacement(self.hwnd, &self.saved_placement);
         let _ = SetWindowPos(
@@ -819,7 +834,6 @@ impl BrowserApp {
                 | SWP_NOZORDER
                 | SWP_FRAMECHANGED,
         );
-        self.fullscreen = false;
     }
 
     unsafe fn sync_fullscreen_state(&mut self) {
@@ -3565,7 +3579,9 @@ unsafe extern "system" fn wnd_proc(
 
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
-        if IsZoomed(hwnd).as_bool() {
+        let ptr_fs = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const BrowserApp;
+        let in_fs = !ptr_fs.is_null() && (*ptr_fs).fullscreen;
+        if !in_fs && IsZoomed(hwnd).as_bool() {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
