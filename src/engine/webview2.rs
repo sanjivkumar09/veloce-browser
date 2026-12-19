@@ -8,13 +8,15 @@ use std::sync::{
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2Environment8, ICoreWebView2Profile2, ICoreWebView2Settings4, ICoreWebView2_13,
-    ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
-    COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
-    COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
+    ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Profile2,
+    ICoreWebView2Settings4, ICoreWebView2_11,
+    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_3, ICoreWebView2_4,
+    ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
-    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
@@ -24,17 +26,20 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    ClearBrowsingDataCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, ContextMenuRequestedEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
     GetFaviconCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
@@ -53,10 +58,11 @@ use crate::core::downloads::{
     default_downloads_dir, is_potentially_dangerous_filename, sanitize_filename,
     unique_download_path, DownloadStatus,
 };
-use crate::core::navigation::is_safe_navigation_uri;
+use crate::core::navigation::{is_safe_navigation_uri, SearchEngine};
 use crate::core::permissions::{PermissionDecision, PermissionKind, PermissionsManager};
 use crate::core::shield::{ShieldDecision, ShieldEngine};
 use crate::core::tab::TabId;
+use crate::core::theme::ThemeMode;
 
 pub const WM_APP_BROWSER_EVENT: u32 = 0x8001;
 const MAX_COALESCIBLE_EVENTS: usize = 256;
@@ -228,6 +234,7 @@ struct EventTokens {
     favicon_changed: Option<EventRegistrationToken>,
     download_starting: Option<EventRegistrationToken>,
     web_resource_requested: Option<EventRegistrationToken>,
+    context_menu: Option<EventRegistrationToken>,
 }
 
 pub struct TabController {
@@ -284,6 +291,11 @@ impl TabController {
             if let Some(t) = self.tokens.web_resource_requested {
                 let _ = self.webview.remove_WebResourceRequested(t);
             }
+            if let Some(t) = self.tokens.context_menu {
+                if let Ok(wv11) = self.webview.cast::<ICoreWebView2_11>() {
+                    let _ = wv11.remove_ContextMenuRequested(t);
+                }
+            }
             let _ = self.controller.Close();
         }
     }
@@ -303,6 +315,8 @@ pub struct WebView2Host {
     pending_tabs: HashMap<TabId, String>,
     downloads: HashMap<u64, ICoreWebView2DownloadOperation>,
     events: Arc<Mutex<EventQueue>>,
+    preferred_color_scheme: ThemeMode,
+    search_engine: Arc<Mutex<SearchEngine>>,
 }
 
 impl WebView2Host {
@@ -326,6 +340,47 @@ impl WebView2Host {
             pending_tabs: HashMap::new(),
             downloads: HashMap::new(),
             events: Arc::new(Mutex::new(EventQueue::default())),
+            preferred_color_scheme: if is_private {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::System
+            },
+            search_engine: Arc::new(Mutex::new(SearchEngine::default())),
+        }
+    }
+
+    pub fn set_search_engine(&self, engine: SearchEngine) {
+        if let Ok(mut guard) = self.search_engine.lock() {
+            *guard = engine;
+        }
+    }
+
+    pub fn set_preferred_color_scheme(&mut self, mode: ThemeMode) {
+        self.preferred_color_scheme = mode;
+        let scheme = if self.is_private {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+        } else {
+            match mode {
+                ThemeMode::System => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+                ThemeMode::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+                ThemeMode::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            }
+        };
+        if let Some(tc) = self.controllers.values().next() {
+            Self::apply_color_scheme_to_webview(&tc.webview, scheme);
+        }
+    }
+
+    fn apply_color_scheme_to_webview(
+        webview: &ICoreWebView2,
+        scheme: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
+    ) {
+        unsafe {
+            if let Ok(wv13) = webview.cast::<ICoreWebView2_13>() {
+                if let Ok(prof) = wv13.Profile() {
+                    let _ = prof.SetPreferredColorScheme(scheme);
+                }
+            }
         }
     }
 
@@ -488,6 +543,17 @@ impl WebView2Host {
                 self.browser_pid = Some(pid);
             }
         }
+
+        let scheme = if self.is_private {
+            COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+        } else {
+            match self.preferred_color_scheme {
+                ThemeMode::System => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+                ThemeMode::Light => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+                ThemeMode::Dark => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+            }
+        };
+        Self::apply_color_scheme_to_webview(&webview, scheme);
 
         let tokens = self.subscribe_events(tab_id, &controller, &webview);
 
@@ -696,6 +762,88 @@ impl WebView2Host {
             }));
             if unsafe { webview.add_ProcessFailed(&handler, &mut token) }.is_ok() {
                 tokens.process_failed = Some(token);
+            }
+        }
+
+        // ContextMenuRequested -> "Search <Engine> for '<selection>'"
+        if let Ok(wv11) = webview.cast::<ICoreWebView2_11>() {
+            let events = Arc::clone(&self.events);
+            let search_engine = Arc::clone(&self.search_engine);
+            let env_opt = self.env.clone();
+            let mut token = EventRegistrationToken::default();
+            let handler = ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                if let (Some(args), Some(ref env)) = (args, &env_opt) {
+                    if let Ok(target) = unsafe { args.ContextMenuTarget() } {
+                        let mut has_sel = BOOL(0);
+                        let _ = unsafe { target.HasSelection(&mut has_sel) };
+                        if has_sel.as_bool() {
+                            let mut sel_ptr = PWSTR::null();
+                            if unsafe { target.SelectionText(&mut sel_ptr) }.is_ok() {
+                                let sel_text = take_pwstr(sel_ptr).trim().to_string();
+                                if !sel_text.is_empty() {
+                                    let engine = search_engine
+                                        .lock()
+                                        .map(|g| *g)
+                                        .unwrap_or_default();
+                                    let preview: String = if sel_text.chars().count() > 28 {
+                                        let mut p: String = sel_text.chars().take(28).collect();
+                                        p.push_str("...");
+                                        p
+                                    } else {
+                                        sel_text.clone()
+                                    };
+                                    let label = HSTRING::from(format!(
+                                        "Search {} for \"{}\"",
+                                        engine.label(),
+                                        preview
+                                    ));
+                                    if let Ok(env9) = env.cast::<ICoreWebView2Environment9>() {
+                                        if let Ok(item) = unsafe {
+                                            env9.CreateContextMenuItem(
+                                                &label,
+                                                None,
+                                                COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                                            )
+                                        } {
+                                            let events_cmd = Arc::clone(&events);
+                                            let url = engine.search_url(&sel_text);
+                                            let mut sel_tok = EventRegistrationToken::default();
+                                            let sel_handler = CustomItemSelectedEventHandler::create(
+                                                Box::new(move |_, _| {
+                                                    push_event(
+                                                        &events_cmd,
+                                                        hwnd,
+                                                        BrowserEvent::NewWindowRequested {
+                                                            uri: url.clone(),
+                                                        },
+                                                    );
+                                                    Ok(())
+                                                }),
+                                            );
+                                            let _ = unsafe {
+                                                item.add_CustomItemSelected(
+                                                    &sel_handler,
+                                                    &mut sel_tok,
+                                                )
+                                            };
+                                            if let Ok(items) = unsafe { args.MenuItems() } {
+                                                let mut count = 0u32;
+                                                let _ = unsafe { items.Count(&mut count) };
+                                                let _ = unsafe {
+                                                    items.InsertValueAtIndex(count.min(2), &item)
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            if unsafe { wv11.add_ContextMenuRequested(&handler, &mut token) }.is_ok() {
+                tokens.context_menu = Some(token);
             }
         }
 

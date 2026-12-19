@@ -209,20 +209,45 @@ impl NewTabStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub is_dark: bool,
+    pub is_private: bool,
+    pub window_bg: u32,
+    pub titlebar_bg: u32,
     pub tab_strip_bg: u32,
     pub tab_active_bg: u32,
+    pub tab_inactive_bg: u32,
     pub tab_hover_bg: u32,
     pub toolbar_bg: u32,
     pub omnibox_bg: u32,
     pub omnibox_border: u32,
+    pub input_bg: u32,
+    pub input_border: u32,
+    pub menu_bg: u32,
+    pub menu_border: u32,
+    pub menu_hover_bg: u32,
+    pub page_bg: u32,
+    pub card_bg: u32,
+    pub dialog_bg: u32,
     pub text_primary: u32,
     pub text_muted: u32,
+    pub text_disabled: u32,
+    pub icon_primary: u32,
+    pub icon_muted: u32,
+    pub hover_bg: u32,
+    pub pressed_bg: u32,
+    pub selection_bg: u32,
+    pub selection_text: u32,
+    pub border: u32,
+    pub border_subtle: u32,
     pub separator: u32,
     pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_text: u32,
     pub danger: u32,
+    pub success: u32,
+    pub warning: u32,
     pub surface_elevated: u32,
     pub surface_subtle: u32,
     pub focus_ring: u32,
@@ -230,8 +255,81 @@ pub struct ThemePalette {
     pub ntp_bg_bottom: u32,
 }
 
+/// Authoritative ThemeManager resolving semantic design tokens for Light, Dark, System, and Private modes.
+pub struct ThemeManager;
+
+impl ThemeManager {
+    pub fn resolve(mode: ThemeMode, accent_rgb: u32, is_private: bool) -> ThemePalette {
+        ThemePalette::resolve_with_private(mode, accent_rgb, is_private)
+    }
+
+    pub fn effective_is_dark(mode: ThemeMode, is_private: bool) -> bool {
+        if is_private {
+            return true;
+        }
+        match mode {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => detect_windows_dark_mode(),
+        }
+    }
+}
+
 impl ThemePalette {
     pub fn resolve(mode: ThemeMode, accent_rgb: u32) -> Self {
+        Self::resolve_with_private(mode, accent_rgb, false)
+    }
+
+    pub fn resolve_with_private(mode: ThemeMode, accent_rgb: u32, is_private: bool) -> Self {
+        if is_private {
+            // Refined private-mode palette with subtle violet-indigo distinguishing accent
+            let private_accent = rgb_to_colorref(0x8B5CF6);
+            return Self {
+                is_dark: true,
+                is_private: true,
+                window_bg: rgb_to_colorref(0x110E1A),
+                titlebar_bg: rgb_to_colorref(0x141020),
+                tab_strip_bg: rgb_to_colorref(0x141020),
+                tab_active_bg: rgb_to_colorref(0x1E192D),
+                tab_inactive_bg: rgb_to_colorref(0x141020),
+                tab_hover_bg: rgb_to_colorref(0x251F38),
+                toolbar_bg: rgb_to_colorref(0x1E192D),
+                omnibox_bg: rgb_to_colorref(0x151122),
+                omnibox_border: rgb_to_colorref(0x342B4F),
+                input_bg: rgb_to_colorref(0x151122),
+                input_border: rgb_to_colorref(0x342B4F),
+                menu_bg: rgb_to_colorref(0x221C33),
+                menu_border: rgb_to_colorref(0x3A3056),
+                menu_hover_bg: rgb_to_colorref(0x2E2645),
+                page_bg: rgb_to_colorref(0x141020),
+                card_bg: rgb_to_colorref(0x1E192D),
+                dialog_bg: rgb_to_colorref(0x221C33),
+                text_primary: rgb_to_colorref(0xF5F3FF),
+                text_muted: rgb_to_colorref(0xA69EC2),
+                text_disabled: rgb_to_colorref(0x6D658A),
+                icon_primary: rgb_to_colorref(0xEDE9FE),
+                icon_muted: rgb_to_colorref(0xA69EC2),
+                hover_bg: rgb_to_colorref(0x2A2340),
+                pressed_bg: rgb_to_colorref(0x332B4D),
+                selection_bg: private_accent,
+                selection_text: rgb_to_colorref(0xFFFFFF),
+                border: rgb_to_colorref(0x342B4F),
+                border_subtle: rgb_to_colorref(0x28213D),
+                separator: rgb_to_colorref(0x2B2442),
+                accent: private_accent,
+                accent_hover: rgb_to_colorref(0x9D75FA),
+                accent_text: rgb_to_colorref(0xFFFFFF),
+                danger: rgb_to_colorref(0xF43F5E),
+                success: rgb_to_colorref(0x10B981),
+                warning: rgb_to_colorref(0xF59E0B),
+                surface_elevated: rgb_to_colorref(0x241E36),
+                surface_subtle: rgb_to_colorref(0x181326),
+                focus_ring: private_accent,
+                ntp_bg_top: rgb_to_colorref(0x120E1D),
+                ntp_bg_bottom: rgb_to_colorref(0x1B152B),
+            };
+        }
+
         let is_dark = match mode {
             ThemeMode::Light => false,
             ThemeMode::Dark => true,
@@ -242,21 +340,47 @@ impl ThemePalette {
 
     pub fn from_dark_flag(is_dark: bool, accent_rgb: u32) -> Self {
         let accent = rgb_to_colorref(accent_rgb);
+        let accent_hover = lerp_colorref(accent, rgb_to_colorref(0xFFFFFF), 0.16);
         if is_dark {
             // Obsidian default dark theme
             Self {
                 is_dark: true,
+                is_private: false,
+                window_bg: rgb_to_colorref(0x0E1015),
+                titlebar_bg: rgb_to_colorref(0x0E1015),
                 tab_strip_bg: rgb_to_colorref(0x0E1015),
                 tab_active_bg: rgb_to_colorref(0x181C24),
+                tab_inactive_bg: rgb_to_colorref(0x0E1015),
                 tab_hover_bg: rgb_to_colorref(0x151922),
                 toolbar_bg: rgb_to_colorref(0x181C24),
                 omnibox_bg: rgb_to_colorref(0x11141B),
                 omnibox_border: rgb_to_colorref(0x282E3B),
+                input_bg: rgb_to_colorref(0x11141B),
+                input_border: rgb_to_colorref(0x282E3B),
+                menu_bg: rgb_to_colorref(0x1E232D),
+                menu_border: rgb_to_colorref(0x2E3545),
+                menu_hover_bg: rgb_to_colorref(0x272E3B),
+                page_bg: rgb_to_colorref(0x12151C),
+                card_bg: rgb_to_colorref(0x181C24),
+                dialog_bg: rgb_to_colorref(0x1E232D),
                 text_primary: rgb_to_colorref(0xF3F6FA),
                 text_muted: rgb_to_colorref(0x8D99AE),
+                text_disabled: rgb_to_colorref(0x566074),
+                icon_primary: rgb_to_colorref(0xE2E8F0),
+                icon_muted: rgb_to_colorref(0x8D99AE),
+                hover_bg: rgb_to_colorref(0x222834),
+                pressed_bg: rgb_to_colorref(0x2A3140),
+                selection_bg: accent,
+                selection_text: rgb_to_colorref(0xFFFFFF),
+                border: rgb_to_colorref(0x282E3B),
+                border_subtle: rgb_to_colorref(0x1F242F),
                 separator: rgb_to_colorref(0x232834),
                 accent,
+                accent_hover,
+                accent_text: rgb_to_colorref(0xFFFFFF),
                 danger: rgb_to_colorref(0xF43F5E),
+                success: rgb_to_colorref(0x10B981),
+                warning: rgb_to_colorref(0xF59E0B),
                 surface_elevated: rgb_to_colorref(0x1E232D),
                 surface_subtle: rgb_to_colorref(0x13161E),
                 focus_ring: accent,
@@ -267,17 +391,42 @@ impl ThemePalette {
             // Porcelain default light theme
             Self {
                 is_dark: false,
+                is_private: false,
+                window_bg: rgb_to_colorref(0xEAECEF),
+                titlebar_bg: rgb_to_colorref(0xEAECEF),
                 tab_strip_bg: rgb_to_colorref(0xEAECEF),
                 tab_active_bg: rgb_to_colorref(0xFFFFFF),
+                tab_inactive_bg: rgb_to_colorref(0xEAECEF),
                 tab_hover_bg: rgb_to_colorref(0xF2F4F8),
                 toolbar_bg: rgb_to_colorref(0xFFFFFF),
                 omnibox_bg: rgb_to_colorref(0xF3F5F9),
                 omnibox_border: rgb_to_colorref(0xD3DAE6),
+                input_bg: rgb_to_colorref(0xF3F5F9),
+                input_border: rgb_to_colorref(0xD3DAE6),
+                menu_bg: rgb_to_colorref(0xFFFFFF),
+                menu_border: rgb_to_colorref(0xD3DAE6),
+                menu_hover_bg: rgb_to_colorref(0xEFF2F7),
+                page_bg: rgb_to_colorref(0xF5F7FA),
+                card_bg: rgb_to_colorref(0xFFFFFF),
+                dialog_bg: rgb_to_colorref(0xFFFFFF),
                 text_primary: rgb_to_colorref(0x0F172A),
                 text_muted: rgb_to_colorref(0x5B687D),
+                text_disabled: rgb_to_colorref(0x94A3B8),
+                icon_primary: rgb_to_colorref(0x1E293B),
+                icon_muted: rgb_to_colorref(0x64748B),
+                hover_bg: rgb_to_colorref(0xE8ECF3),
+                pressed_bg: rgb_to_colorref(0xDCE2EC),
+                selection_bg: accent,
+                selection_text: rgb_to_colorref(0xFFFFFF),
+                border: rgb_to_colorref(0xD3DAE6),
+                border_subtle: rgb_to_colorref(0xE4E8F0),
                 separator: rgb_to_colorref(0xE1E6EF),
                 accent,
+                accent_hover,
+                accent_text: rgb_to_colorref(0xFFFFFF),
                 danger: rgb_to_colorref(0xE11D48),
+                success: rgb_to_colorref(0x059669),
+                warning: rgb_to_colorref(0xD97706),
                 surface_elevated: rgb_to_colorref(0xF8FAFC),
                 surface_subtle: rgb_to_colorref(0xEFF2F7),
                 focus_ring: accent,

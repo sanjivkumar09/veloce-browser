@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::core::bookmarks::{BookmarkFolder, BookmarkItem};
+use crate::core::downloads::{DownloadRecord, DownloadStatus};
 use crate::core::history::{BookmarkEntry, HistoryEntry};
 use crate::core::session::SessionSnapshot;
 use crate::core::settings::BrowserSettings;
@@ -21,6 +22,16 @@ enum StorageCmd {
         url: String,
         title: String,
         created_at: i64,
+    },
+    UpsertDownload {
+        id: i64,
+        url: String,
+        filename: String,
+        target_path: String,
+        total_bytes: Option<i64>,
+        received_bytes: i64,
+        status: String,
+        started_at: i64,
     },
     Shutdown,
 }
@@ -98,6 +109,35 @@ impl StorageHandle {
                                 );
                             }
                         }
+                        StorageCmd::UpsertDownload {
+                            id,
+                            url,
+                            filename,
+                            target_path,
+                            total_bytes,
+                            received_bytes,
+                            status,
+                            started_at,
+                        } => {
+                            let _ = conn.execute(
+                                "INSERT INTO downloads (id, url, filename, target_path, total_bytes, received_bytes, status, started_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                 ON CONFLICT(id) DO UPDATE SET
+                                    total_bytes = excluded.total_bytes,
+                                    received_bytes = excluded.received_bytes,
+                                    status = excluded.status",
+                                params![
+                                    id,
+                                    url,
+                                    filename,
+                                    target_path,
+                                    total_bytes,
+                                    received_bytes,
+                                    status,
+                                    started_at
+                                ],
+                            );
+                        }
                         StorageCmd::Shutdown => break,
                     }
                 }
@@ -152,6 +192,84 @@ impl StorageHandle {
         });
     }
 
+    pub fn upsert_download_async(&self, rec: &DownloadRecord, started_at: i64) {
+        if self.is_private {
+            return;
+        }
+        let status_str = match rec.status {
+            DownloadStatus::InProgress => "in_progress",
+            DownloadStatus::Paused => "paused",
+            DownloadStatus::Completed => "completed",
+            DownloadStatus::Interrupted => "interrupted",
+            DownloadStatus::Canceled => "canceled",
+        }
+        .to_string();
+        let _ = self.tx.send(StorageCmd::UpsertDownload {
+            id: rec.id as i64,
+            url: rec.source_url.clone(),
+            filename: rec.filename.clone(),
+            target_path: rec.target_path.to_string_lossy().to_string(),
+            total_bytes: rec.total_bytes.map(|b| b as i64),
+            received_bytes: rec.bytes_received as i64,
+            status: status_str,
+            started_at,
+        });
+    }
+
+    pub fn query_downloads_checked(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<DownloadRecord>> {
+        let conn = Connection::open(&self.db_path)?;
+        let like = format!("%{}%", query.trim());
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, target_path, total_bytes, received_bytes, status, started_at
+             FROM downloads
+             WHERE filename LIKE ?1 OR url LIKE ?1
+             ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![like, limit as i64, offset as i64], |r| {
+            let id: i64 = r.get(0)?;
+            let status_s: String = r.get(6)?;
+            let status = match status_s.as_str() {
+                "completed" => DownloadStatus::Completed,
+                "paused" => DownloadStatus::Paused,
+                "interrupted" => DownloadStatus::Interrupted,
+                "canceled" => DownloadStatus::Canceled,
+                _ => DownloadStatus::Interrupted,
+            };
+            let total_opt: Option<i64> = r.get(4)?;
+            let received: i64 = r.get(5)?;
+            let started_at: i64 = r.get(7)?;
+            Ok(DownloadRecord {
+                id: id.max(0) as u64,
+                source_url: r.get(1)?,
+                filename: r.get(2)?,
+                target_path: std::path::PathBuf::from(r.get::<_, String>(3)?),
+                total_bytes: total_opt.map(|v| v.max(0) as u64),
+                bytes_received: received.max(0) as u64,
+                speed_bps: 0,
+                status,
+                started_ms: started_at.max(0) as u64,
+                is_executable_warning: false,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_download_by_id(&self, id: u64) -> bool {
+        if self.is_private {
+            return true;
+        }
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return false;
+        };
+        conn.execute("DELETE FROM downloads WHERE id = ?1", params![id as i64])
+            .is_ok()
+    }
+
     pub fn list_bookmarks(&self, limit: usize) -> Vec<BookmarkEntry> {
         let Ok(conn) = Connection::open(&self.db_path) else {
             return Vec::new();
@@ -175,25 +293,27 @@ impl StorageHandle {
         }
     }
 
-    pub fn query_bookmarks(
+    pub fn query_bookmarks_checked(
         &self,
         query: &str,
         folder_id: Option<i64>,
+        sort_by_title: bool,
         limit: usize,
         offset: usize,
-    ) -> Vec<BookmarkItem> {
-        let Ok(conn) = Connection::open(&self.db_path) else {
-            return Vec::new();
-        };
+    ) -> rusqlite::Result<Vec<BookmarkItem>> {
+        let conn = Connection::open(&self.db_path)?;
         let like = format!("%{}%", query.trim());
-        let sql = if folder_id.is_some() {
-            "SELECT id, folder_id, url, title, created_at FROM bookmarks WHERE folder_id = ?1 AND (title LIKE ?2 OR url LIKE ?2) ORDER BY created_at DESC LIMIT ?3 OFFSET ?4"
+        let order = if sort_by_title {
+            "title COLLATE NOCASE ASC, id DESC"
         } else {
-            "SELECT id, folder_id, url, title, created_at FROM bookmarks WHERE (title LIKE ?1 OR url LIKE ?1) ORDER BY created_at DESC LIMIT ?2 OFFSET ?3"
+            "created_at DESC, id DESC"
         };
-        let Ok(mut stmt) = conn.prepare(sql) else {
-            return Vec::new();
+        let sql = if folder_id.is_some() {
+            format!("SELECT id, folder_id, url, title, created_at FROM bookmarks WHERE folder_id = ?1 AND (title LIKE ?2 OR url LIKE ?2) ORDER BY {order} LIMIT ?3 OFFSET ?4")
+        } else {
+            format!("SELECT id, folder_id, url, title, created_at FROM bookmarks WHERE (title LIKE ?1 OR url LIKE ?1) ORDER BY {order} LIMIT ?2 OFFSET ?3")
         };
+        let mut stmt = conn.prepare(&sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<BookmarkItem> {
             Ok(BookmarkItem {
                 id: r.get(0)?,
@@ -204,14 +324,49 @@ impl StorageHandle {
             })
         };
         let rows = if let Some(fid) = folder_id {
-            stmt.query_map(params![fid, like, limit as i64, offset as i64], map_row)
+            stmt.query_map(params![fid, like, limit as i64, offset as i64], map_row)?
         } else {
-            stmt.query_map(params![like, limit as i64, offset as i64], map_row)
+            stmt.query_map(params![like, limit as i64, offset as i64], map_row)?
         };
-        match rows {
-            Ok(iter) => iter.filter_map(Result::ok).collect(),
-            Err(_) => Vec::new(),
-        }
+        rows.collect()
+    }
+
+    pub fn query_bookmarks(
+        &self,
+        query: &str,
+        folder_id: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Vec<BookmarkItem> {
+        self.query_bookmarks_checked(query, folder_id, false, limit, offset)
+            .unwrap_or_default()
+    }
+
+    pub fn list_bookmark_folders_checked(&self) -> rusqlite::Result<Vec<BookmarkFolder>> {
+        let conn = Connection::open(&self.db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, sort_order FROM bookmark_folders ORDER BY sort_order ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(BookmarkFolder {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                sort_order: r.get(3)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn update_bookmark(&self, id: i64, title: &str, url: &str, folder_id: Option<i64>) -> bool {
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE bookmarks SET title = ?1, url = ?2, folder_id = ?3 WHERE id = ?4",
+            params![title, url, folder_id, id],
+        )
+        .is_ok()
     }
 
     #[allow(dead_code)]
@@ -276,18 +431,19 @@ impl StorageHandle {
             .is_ok()
     }
 
-    pub fn query_history(&self, query: &str, limit: usize, offset: usize) -> Vec<HistoryEntry> {
-        let Ok(conn) = Connection::open(&self.db_path) else {
-            return Vec::new();
-        };
+    pub fn query_history_checked(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<Vec<HistoryEntry>> {
+        let conn = Connection::open(&self.db_path)?;
         let like = format!("%{}%", query.trim());
-        let Ok(mut stmt) = conn.prepare(
+        let mut stmt = conn.prepare(
             "SELECT id, url, title, visited_at FROM history
              WHERE title LIKE ?1 OR url LIKE ?1
              ORDER BY visited_at DESC LIMIT ?2 OFFSET ?3",
-        ) else {
-            return Vec::new();
-        };
+        )?;
         let rows = stmt.query_map(params![like, limit as i64, offset as i64], |r| {
             Ok(HistoryEntry {
                 id: r.get(0)?,
@@ -295,11 +451,13 @@ impl StorageHandle {
                 title: r.get(2)?,
                 visited_at_epoch_s: r.get(3)?,
             })
-        });
-        match rows {
-            Ok(iter) => iter.filter_map(Result::ok).collect(),
-            Err(_) => Vec::new(),
-        }
+        })?;
+        rows.collect()
+    }
+
+    pub fn query_history(&self, query: &str, limit: usize, offset: usize) -> Vec<HistoryEntry> {
+        self.query_history_checked(query, limit, offset)
+            .unwrap_or_default()
     }
 
     pub fn delete_history_entry(&self, id: i64) -> bool {
@@ -368,7 +526,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     let ver: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap_or(0);
-    if ver >= 2 {
+    if ver >= 3 {
         return Ok(());
     }
     conn.execute_batch(
@@ -395,11 +553,22 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             url TEXT NOT NULL UNIQUE,
             title TEXT NOT NULL,
             created_at INTEGER NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS downloads (
+            id INTEGER PRIMARY KEY,
+            url TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            total_bytes INTEGER,
+            received_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            started_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_downloads_started_at ON downloads(started_at DESC);",
     )?;
     // Safe migration for v1 DBs that lacked `folder_id` on `bookmarks`.
     let _ = conn.execute("ALTER TABLE bookmarks ADD COLUMN folder_id INTEGER", []);
-    let _ = conn.execute_batch("PRAGMA user_version = 2;");
+    let _ = conn.execute_batch("PRAGMA user_version = 3;");
     Ok(())
 }
 

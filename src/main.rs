@@ -30,6 +30,7 @@ fn main() {
 
     let mut args = std::env::args().skip(1);
     let mut is_private = false;
+    let mut is_guest = false;
     let mut profile_name = "default".to_string();
     let mut initial_urls: Vec<String> = Vec::new();
     let mut bench = BenchConfig::default();
@@ -37,6 +38,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" => is_private = true,
+            "--guest" => is_guest = true,
             "--profile" => {
                 if let Some(name) = args.next() {
                     profile_name = name;
@@ -95,6 +97,8 @@ fn main() {
 
     let profile = if is_private {
         ProfilePaths::ephemeral_private()
+    } else if is_guest {
+        ProfilePaths::ephemeral_guest()
     } else {
         ProfilePaths::for_name(&profile_name, ProfilePaths::profiles_base_dir())
     };
@@ -106,7 +110,8 @@ fn main() {
 
     let _unclean_previous = CrashRecoveryGuard::check_and_mark_running(&profile.crash_marker_path);
 
-    let (storage, settings, session) = match StorageHandle::open(&profile.database_path, is_private)
+    let (storage, settings, session) =
+        match StorageHandle::open(&profile.database_path, is_private || is_guest)
     {
         Ok(res) => res,
         Err(e) => {

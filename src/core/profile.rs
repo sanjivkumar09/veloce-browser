@@ -68,10 +68,23 @@ impl ProfileRegistry {
         info
     }
 
-    #[allow(dead_code)]
     pub fn rename(&mut self, id: &str, new_name: String) -> bool {
         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
             p.name = new_name;
+            return true;
+        }
+        false
+    }
+
+    pub fn update_profile(&mut self, id: &str, name: String, icon: String, color_rgb: u32) -> bool {
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
+            if !name.trim().is_empty() {
+                p.name = name.trim().to_string();
+            }
+            if !icon.trim().is_empty() {
+                p.icon = icon;
+            }
+            p.color_rgb = color_rgb;
             return true;
         }
         false
@@ -121,7 +134,8 @@ impl ProfilePaths {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("VeloceBrowser").join("Profiles")
+        base.join(crate::core::branding::BRANDING.data_dir_name)
+            .join("Profiles")
     }
 
     pub fn for_name(name: &str, profiles_root: PathBuf) -> Self {
@@ -137,7 +151,7 @@ impl ProfilePaths {
             .collect();
         let root_dir = profiles_root.join(&safe_name);
         let webview_user_data_dir = root_dir.join("WebView2");
-        let database_path = root_dir.join("veloce.db");
+        let database_path = root_dir.join(crate::core::branding::BRANDING.database_filename);
         let crash_marker_path = root_dir.join(".running.lock");
         Self {
             name: safe_name,
@@ -159,6 +173,24 @@ impl ProfilePaths {
             std::env::temp_dir().join(format!("veloce_private_{}_{stamp}", std::process::id()));
         Self {
             name: "Private".to_string(),
+            is_private: true,
+            profiles_root: Self::profiles_base_dir(),
+            webview_user_data_dir: root_dir.join("WebView2"),
+            database_path: root_dir.join("ephemeral.db"),
+            crash_marker_path: root_dir.join(".private.lock"),
+            root_dir,
+        }
+    }
+
+    pub fn ephemeral_guest() -> Self {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let root_dir =
+            std::env::temp_dir().join(format!("veloce_guest_{}_{stamp}", std::process::id()));
+        Self {
+            name: "Guest".to_string(),
             is_private: true,
             profiles_root: Self::profiles_base_dir(),
             webview_user_data_dir: root_dir.join("WebView2"),

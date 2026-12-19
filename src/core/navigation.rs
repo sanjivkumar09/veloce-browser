@@ -5,8 +5,8 @@ use url::Url;
 #[serde(rename_all = "snake_case")]
 pub enum SearchEngine {
     #[default]
-    DuckDuckGo,
     Google,
+    DuckDuckGo,
     Bing,
     Brave,
     Startpage,
@@ -14,8 +14,8 @@ pub enum SearchEngine {
 
 impl SearchEngine {
     pub const ALL: [SearchEngine; 5] = [
-        SearchEngine::DuckDuckGo,
         SearchEngine::Google,
+        SearchEngine::DuckDuckGo,
         SearchEngine::Bing,
         SearchEngine::Brave,
         SearchEngine::Startpage,
@@ -209,6 +209,18 @@ mod tests {
             NavigationTarget::Search {
                 query: "rust win32 webview2".to_string(),
                 url: "https://duckduckgo.com/?q=rust+win32+webview2".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn default_search_engine_is_google() {
+        assert_eq!(SearchEngine::default(), SearchEngine::Google);
+        assert_eq!(
+            resolve_omnibox_input("rust win32 webview2", SearchEngine::default()),
+            NavigationTarget::Search {
+                query: "rust win32 webview2".to_string(),
+                url: "https://www.google.com/search?q=rust+win32+webview2".to_string(),
             }
         );
     }

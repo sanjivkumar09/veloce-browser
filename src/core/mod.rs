@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod branding;
 pub mod browsing_data;
 pub mod diagnostics;
 pub mod downloads;

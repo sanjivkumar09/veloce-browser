@@ -1,0 +1,2081 @@
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, ShowWindow, TranslateMessage, ES_AUTOHSCROLL,
+    GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+
+use crate::core::bookmarks::{BookmarkFolder, BookmarkItem};
+use crate::core::branding::BRANDING;
+use crate::core::browsing_data::ClearTimeRange;
+use crate::core::downloads::{DownloadRecord, DownloadStatus};
+use crate::core::history::HistoryEntry;
+use crate::core::importer::ExternalBrowser;
+use crate::core::navigation::SearchEngine;
+use crate::core::profile::ProfileInfo;
+use crate::core::resource_manager::PerformanceProfile;
+use crate::core::settings::{BrowserSettings, StartupBehavior, TabLayoutMode};
+use crate::core::shield::ShieldMode;
+use crate::core::shortcuts::BrowserCommand;
+use crate::core::theme::{
+    rgb_to_colorref, BackdropStyle, MotionIntensity, NewTabStyle, ThemeMode, ThemePalette,
+    UiDensity, ACCENT_PRESETS,
+};
+use crate::core::workspace::Workspace;
+use crate::ui::chrome::{pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
+use crate::ui::manager_window::{ManagerAction, ManagerTab};
+use crate::ui::settings_window::{SettingsCategory, SettingsCmd};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InternalPageKind {
+    Settings,
+    Library(ManagerTab),
+    Profiles,
+}
+
+impl InternalPageKind {
+    pub fn from_url(url: &str) -> Option<Self> {
+        let lower = url.trim().to_ascii_lowercase();
+        let scheme = format!("{}://", BRANDING.internal_scheme);
+        let rest = lower.strip_prefix(&scheme)?;
+        let host = rest.trim_end_matches('/');
+        match host {
+            "settings" => Some(Self::Settings),
+            "library" | "bookmarks" => Some(Self::Library(ManagerTab::Bookmarks)),
+            "history" => Some(Self::Library(ManagerTab::History)),
+            "downloads" => Some(Self::Library(ManagerTab::Downloads)),
+            "profiles" => Some(Self::Profiles),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::Library(ManagerTab::Bookmarks) => "Bookmarks — Library",
+            Self::Library(ManagerTab::History) => "History — Library",
+            Self::Library(ManagerTab::Downloads) => "Downloads — Library",
+            Self::Library(ManagerTab::ProfilesAndImport) => "Library",
+            Self::Profiles => "Profiles",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ProfileAction {
+    CreateProfile,
+    RenameProfile(String),
+    CycleProfileIcon(String),
+    SetProfileColor(String, u32),
+    LaunchProfile(String),
+    DeleteProfile(String),
+    OpenGuestWindow,
+    ImportFromBrowser(ExternalBrowser),
+}
+
+#[derive(Debug, Clone)]
+pub enum InternalHitAction {
+    SelectSettingsCat(SettingsCategory),
+    Settings(SettingsCmd),
+    SelectLibraryTab(ManagerTab),
+    SelectBookmarkFolder(Option<i64>),
+    ToggleBookmarkSort,
+    SelectLibraryRow(usize),
+    RenameBookmark(i64),
+    Library(ManagerAction),
+    Profile(ProfileAction),
+    FocusSearch,
+    ToggleShowWorkspaceSwitcher,
+}
+
+#[derive(Default)]
+pub struct InternalPageState {
+    pub settings_cat: SettingsCategory,
+    pub settings_search: String,
+    pub settings_scroll: i32,
+    pub library_tab: ManagerTab,
+    pub library_search: String,
+    pub library_scroll: i32,
+    pub library_selected: Option<usize>,
+    pub bookmark_folder_filter: Option<i64>,
+    pub bookmark_sort_az: bool,
+    pub folders: Vec<BookmarkFolder>,
+    pub bookmarks: Vec<BookmarkItem>,
+    pub history: Vec<HistoryEntry>,
+    pub downloads: Vec<DownloadRecord>,
+    pub profiles: Vec<ProfileInfo>,
+    pub active_profile_id: String,
+    pub status_message: String,
+    pub error_message: Option<String>,
+    pub hit_rects: Vec<(RECT, InternalHitAction)>,
+    pub search_box_rect: RECT,
+}
+
+impl Default for SettingsCategory {
+    fn default() -> Self {
+        Self::Appearance
+    }
+}
+
+impl Default for ManagerTab {
+    fn default() -> Self {
+        Self::Bookmarks
+    }
+}
+
+pub const PROFILE_ICONS: [&str; 6] = ["◉", "◈", "★", "◆", "▲", "●"];
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn paint_internal_page_d2d(
+    d2d: &mut D2dRenderer,
+    kind: InternalPageKind,
+    area: RECT,
+    dpi: u32,
+    palette: &ThemePalette,
+    settings: &BrowserSettings,
+    workspaces: &[Workspace],
+    is_private: bool,
+    st: &mut InternalPageState,
+) {
+    st.hit_rects.clear();
+    st.search_box_rect = RECT::default();
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
+
+    d2d.fill_rect(area, palette.page_bg, 1.0);
+
+    let sidebar_w = scale_px(230, dpi).min((area.right - area.left) / 3);
+    let sidebar_r = RECT {
+        left: area.left,
+        top: area.top,
+        right: area.left + sidebar_w,
+        bottom: area.bottom,
+    };
+    d2d.fill_rect(sidebar_r, palette.surface_subtle, 1.0);
+    d2d.fill_rect(
+        RECT {
+            left: sidebar_r.right - 1,
+            top: area.top,
+            right: sidebar_r.right,
+            bottom: area.bottom,
+        },
+        palette.border_subtle,
+        1.0,
+    );
+
+    let main_r = RECT {
+        left: sidebar_r.right,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    };
+
+    match kind {
+        InternalPageKind::Settings => {
+            paint_settings_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, settings, workspaces, st);
+        }
+        InternalPageKind::Library(_) => {
+            paint_library_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, is_private, st);
+        }
+        InternalPageKind::Profiles => {
+            paint_profiles_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, st);
+        }
+    }
+}
+
+pub fn hit_test_internal_page(st: &InternalPageState, x: i32, y: i32) -> Option<InternalHitAction> {
+    if pt_in_rect(st.search_box_rect, x, y) {
+        return Some(InternalHitAction::FocusSearch);
+    }
+    for (r, act) in st.hit_rects.iter().rev() {
+        if pt_in_rect(*r, x, y) {
+            return Some(act.clone());
+        }
+    }
+    None
+}
+
+unsafe fn draw_search_box(
+    d2d: &mut D2dRenderer,
+    r: RECT,
+    query: &str,
+    placeholder: &str,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    st: &mut InternalPageState,
+) {
+    st.search_box_rect = r;
+    d2d.fill_rounded_rect(r, 8.0 * dpi_s, palette.input_bg, 1.0);
+    d2d.stroke_rounded_rect(r, 8.0 * dpi_s, palette.input_border, 1.0, 1.0);
+    let icon_r = RECT {
+        left: r.left + scale_px(10, dpi),
+        top: r.top,
+        right: r.left + scale_px(28, dpi),
+        bottom: r.bottom,
+    };
+    d2d.draw_icon(VectorIcon::Search, icon_r, palette.icon_muted, 1.0, dpi_s);
+    let text_r = RECT {
+        left: icon_r.right + scale_px(6, dpi),
+        top: r.top,
+        right: r.right - scale_px(10, dpi),
+        bottom: r.bottom,
+    };
+    let (txt, col) = if query.is_empty() {
+        (placeholder, palette.text_muted)
+    } else {
+        (query, palette.text_primary)
+    };
+    d2d.draw_text_scaled(txt, text_r, col, 1.0, TextStyle::Body, TextAlign::Left, dpi_s);
+}
+
+unsafe fn draw_pill_btn(
+    d2d: &mut D2dRenderer,
+    r: RECT,
+    label: &str,
+    active: bool,
+    danger: bool,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    hit_rects: &mut Vec<(RECT, InternalHitAction)>,
+    action: InternalHitAction,
+) {
+    let (bg, fg, border) = if active {
+        (palette.accent, palette.accent_text, palette.accent)
+    } else if danger {
+        (palette.card_bg, palette.danger, palette.danger)
+    } else {
+        (palette.card_bg, palette.text_primary, palette.border)
+    };
+    d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, 1.0);
+    d2d.stroke_rounded_rect(r, 7.0 * dpi_s, border, 1.0, 1.0);
+    d2d.draw_text_scaled(
+        label,
+        r,
+        fg,
+        1.0,
+        if active {
+            TextStyle::BodySemiBold
+        } else {
+            TextStyle::Caption
+        },
+        TextAlign::Center,
+        dpi_s,
+    );
+    hit_rects.push((r, action));
+}
+
+unsafe fn draw_toggle_switch(
+    d2d: &mut D2dRenderer,
+    r: RECT,
+    on: bool,
+    dpi: u32,
+    _dpi_s: f32,
+    palette: &ThemePalette,
+    hit_rects: &mut Vec<(RECT, InternalHitAction)>,
+    action: InternalHitAction,
+) {
+    let track_w = scale_px(42, dpi);
+    let track_h = scale_px(22, dpi);
+    let tr = RECT {
+        left: r.right - track_w,
+        top: r.top + ((r.bottom - r.top) - track_h) / 2,
+        right: r.right,
+        bottom: r.top + ((r.bottom - r.top) - track_h) / 2 + track_h,
+    };
+    let bg = if on { palette.accent } else { palette.border };
+    d2d.fill_rounded_rect(tr, (track_h as f32) * 0.5, bg, 1.0);
+    let knob = scale_px(16, dpi);
+    let pad = scale_px(3, dpi);
+    let kx = if on { tr.right - knob - pad } else { tr.left + pad };
+    let kr = RECT {
+        left: kx,
+        top: tr.top + pad,
+        right: kx + knob,
+        bottom: tr.top + pad + knob,
+    };
+    d2d.fill_rounded_rect(kr, (knob as f32) * 0.5, rgb_to_colorref(0xFFFFFF), 1.0);
+    hit_rects.push((tr, action));
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_toggle_row(
+    d2d: &mut D2dRenderer,
+    left: i32,
+    right: i32,
+    main_r: RECT,
+    y: &mut i32,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    hit_rects: &mut Vec<(RECT, InternalHitAction)>,
+    title: &str,
+    desc: &str,
+    on: bool,
+    act: InternalHitAction,
+) {
+    let row_h = scale_px(54, dpi);
+    if *y + row_h > main_r.top && *y < main_r.bottom {
+        let card = RECT {
+            left,
+            top: *y,
+            right,
+            bottom: *y + row_h,
+        };
+        d2d.fill_rounded_rect(card, 10.0 * dpi_s, palette.card_bg, 1.0);
+        d2d.stroke_rounded_rect(card, 10.0 * dpi_s, palette.border_subtle, 1.0, 1.0);
+        d2d.draw_text_scaled(
+            title,
+            RECT {
+                left: left + scale_px(14, dpi),
+                top: *y + scale_px(8, dpi),
+                right: right - scale_px(70, dpi),
+                bottom: *y + scale_px(28, dpi),
+            },
+            palette.text_primary,
+            1.0,
+            TextStyle::BodySemiBold,
+            TextAlign::Left,
+            dpi_s,
+        );
+        d2d.draw_text_scaled(
+            desc,
+            RECT {
+                left: left + scale_px(14, dpi),
+                top: *y + scale_px(28, dpi),
+                right: right - scale_px(70, dpi),
+                bottom: *y + scale_px(48, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+        draw_toggle_switch(
+            d2d,
+            RECT {
+                left: right - scale_px(60, dpi),
+                top: *y,
+                right: right - scale_px(14, dpi),
+                bottom: *y + row_h,
+            },
+            on,
+            dpi,
+            dpi_s,
+            palette,
+            hit_rects,
+            act,
+        );
+    }
+    *y += row_h + scale_px(10, dpi);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_section_hdr(
+    d2d: &mut D2dRenderer,
+    left: i32,
+    right: i32,
+    main_r: RECT,
+    y: &mut i32,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    label: &str,
+) {
+    if *y + scale_px(24, dpi) > main_r.top && *y < main_r.bottom {
+        d2d.draw_text_scaled(
+            label,
+            RECT {
+                left,
+                top: *y,
+                right,
+                bottom: *y + scale_px(22, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::BodySemiBold,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
+    *y += scale_px(28, dpi);
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_settings_page(
+    d2d: &mut D2dRenderer,
+    sidebar_r: RECT,
+    main_r: RECT,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    settings: &BrowserSettings,
+    workspaces: &[Workspace],
+    st: &mut InternalPageState,
+) {
+    let pad = scale_px(16, dpi);
+    let mut sy = sidebar_r.top + pad;
+
+    d2d.draw_text_scaled(
+        "Settings",
+        RECT {
+            left: sidebar_r.left + pad,
+            top: sy,
+            right: sidebar_r.right - pad,
+            bottom: sy + scale_px(28, dpi),
+        },
+        palette.text_primary,
+        1.0,
+        TextStyle::Title,
+        TextAlign::Left,
+        dpi_s,
+    );
+    sy += scale_px(36, dpi);
+
+    let settings_search = st.settings_search.clone();
+    draw_search_box(
+        d2d,
+        RECT {
+            left: sidebar_r.left + pad,
+            top: sy,
+            right: sidebar_r.right - pad,
+            bottom: sy + scale_px(32, dpi),
+        },
+        &settings_search,
+        "Search settings...",
+        dpi,
+        dpi_s,
+        palette,
+        st,
+    );
+    sy += scale_px(44, dpi);
+
+    let q = st.settings_search.trim().to_ascii_lowercase();
+    for cat in SettingsCategory::ALL {
+        let label = if cat == SettingsCategory::About {
+            format!("About {}", BRANDING.display_name)
+        } else {
+            cat.label().to_string()
+        };
+        if !q.is_empty() && !label.to_ascii_lowercase().contains(&q) {
+            continue;
+        }
+        let item_r = RECT {
+            left: sidebar_r.left + scale_px(10, dpi),
+            top: sy,
+            right: sidebar_r.right - scale_px(10, dpi),
+            bottom: sy + scale_px(34, dpi),
+        };
+        let active = st.settings_cat == cat;
+        if active {
+            d2d.fill_rounded_rect(item_r, 8.0 * dpi_s, palette.accent, 0.14);
+        }
+        d2d.draw_text_scaled(
+            &label,
+            RECT {
+                left: item_r.left + scale_px(12, dpi),
+                top: item_r.top,
+                right: item_r.right - scale_px(8, dpi),
+                bottom: item_r.bottom,
+            },
+            if active {
+                palette.accent
+            } else {
+                palette.text_primary
+            },
+            1.0,
+            if active {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Left,
+            dpi_s,
+        );
+        st.hit_rects
+            .push((item_r, InternalHitAction::SelectSettingsCat(cat)));
+        sy += scale_px(38, dpi);
+    }
+
+    // Main content column (centered max 760px)
+    let avail_w = (main_r.right - main_r.left).max(320);
+    let content_w = scale_px(760, dpi).min(avail_w - pad * 2);
+    let left = main_r.left + (avail_w - content_w) / 2;
+    let right = left + content_w;
+    let mut y = main_r.top + scale_px(24, dpi) - st.settings_scroll.max(0);
+
+    let cat_title = if st.settings_cat == SettingsCategory::About {
+        format!("About {}", BRANDING.full_name)
+    } else {
+        st.settings_cat.label().to_string()
+    };
+    if y >= main_r.top - scale_px(40, dpi) {
+        d2d.draw_text_scaled(
+            &cat_title,
+            RECT {
+                left,
+                top: y,
+                right,
+                bottom: y + scale_px(32, dpi),
+            },
+            palette.text_primary,
+            1.0,
+            TextStyle::Title,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
+    y += scale_px(44, dpi);
+
+    let hit_rects = &mut st.hit_rects;
+    let active_cat = st.settings_cat;
+    let toggle_row = |d2d: &mut D2dRenderer,
+                      y: &mut i32,
+                      hit_rects: &mut Vec<(RECT, InternalHitAction)>,
+                      title: &str,
+                      desc: &str,
+                      on: bool,
+                      act: InternalHitAction| {
+        draw_toggle_row(
+            d2d, left, right, main_r, y, dpi, dpi_s, palette, hit_rects, title, desc, on, act,
+        );
+    };
+    let section_hdr = |d2d: &mut D2dRenderer, y: &mut i32, label: &str| {
+        draw_section_hdr(d2d, left, right, main_r, y, dpi, dpi_s, palette, label);
+    };
+
+    match active_cat {
+        SettingsCategory::Appearance => {
+            section_hdr(d2d, &mut y, "Theme");
+            // Theme preview cards
+            let card_w = ((content_w - scale_px(24, dpi)) / 3).max(scale_px(110, dpi));
+            let card_h = scale_px(76, dpi);
+            if y + card_h > main_r.top && y < main_r.bottom {
+                for (i, mode) in ThemeMode::ALL.iter().enumerate() {
+                    let cx = left + i as i32 * (card_w + scale_px(12, dpi));
+                    let cr = RECT {
+                        left: cx,
+                        top: y,
+                        right: cx + card_w,
+                        bottom: y + card_h,
+                    };
+                    let active = settings.theme_mode == *mode;
+                    let preview_bg = match mode {
+                        ThemeMode::Light => rgb_to_colorref(0xF6F8FB),
+                        ThemeMode::Dark => rgb_to_colorref(0x11141B),
+                        ThemeMode::System => palette.card_bg,
+                    };
+                    let preview_fg = match mode {
+                        ThemeMode::Light => rgb_to_colorref(0x0F172A),
+                        ThemeMode::Dark => rgb_to_colorref(0xF3F6FA),
+                        ThemeMode::System => palette.text_primary,
+                    };
+                    d2d.fill_rounded_rect(cr, 10.0 * dpi_s, preview_bg, 1.0);
+                    d2d.stroke_rounded_rect(
+                        cr,
+                        10.0 * dpi_s,
+                        if active { palette.accent } else { palette.border },
+                        1.0,
+                        if active { 2.0 } else { 1.0 },
+                    );
+                    d2d.draw_text_scaled(
+                        mode.label(),
+                        cr,
+                        preview_fg,
+                        1.0,
+                        if active {
+                            TextStyle::BodySemiBold
+                        } else {
+                            TextStyle::Body
+                        },
+                        TextAlign::Center,
+                        dpi_s,
+                    );
+                    hit_rects.push((
+                        cr,
+                        InternalHitAction::Settings(SettingsCmd::SetTheme(*mode)),
+                    ));
+                }
+            }
+            y += card_h + scale_px(18, dpi);
+
+            section_hdr(d2d, &mut y, "Accent Color");
+            let sw_sz = scale_px(32, dpi);
+            if y + sw_sz > main_r.top && y < main_r.bottom {
+                for (i, acc) in ACCENT_PRESETS.iter().enumerate() {
+                    let sx = left + i as i32 * (sw_sz + scale_px(12, dpi));
+                    let sr = RECT {
+                        left: sx,
+                        top: y,
+                        right: sx + sw_sz,
+                        bottom: y + sw_sz,
+                    };
+                    let active = settings.accent_rgb == acc.rgb;
+                    d2d.fill_rounded_rect(sr, (sw_sz as f32) * 0.5, rgb_to_colorref(acc.rgb), 1.0);
+                    if active {
+                        d2d.stroke_rounded_rect(
+                            sr,
+                            (sw_sz as f32) * 0.5,
+                            palette.text_primary,
+                            1.0,
+                            2.5,
+                        );
+                    }
+                    hit_rects.push((
+                        sr,
+                        InternalHitAction::Settings(SettingsCmd::SetAccent(acc.rgb)),
+                    ));
+                }
+            }
+            y += sw_sz + scale_px(18, dpi);
+
+            section_hdr(d2d, &mut y, "Tab Layout & Density");
+            let pill_h = scale_px(32, dpi);
+            let pill_w = scale_px(136, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for layout_m in TabLayoutMode::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + pill_w,
+                            bottom: y + pill_h,
+                        },
+                        layout_m.label(),
+                        settings.tab_layout == layout_m,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetTabLayout(layout_m)),
+                    );
+                    px += pill_w + scale_px(10, dpi);
+                }
+                for dens in UiDensity::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + pill_w,
+                            bottom: y + pill_h,
+                        },
+                        dens.label(),
+                        settings.density == dens,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetDensity(dens)),
+                    );
+                    px += pill_w + scale_px(10, dpi);
+                }
+            }
+            y += pill_h + scale_px(18, dpi);
+
+            section_hdr(d2d, &mut y, "Motion & Window Appearance");
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for m in MotionIntensity::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + pill_w,
+                            bottom: y + pill_h,
+                        },
+                        m.label(),
+                        settings.motion_intensity == m,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetMotionIntensity(m)),
+                    );
+                    px += pill_w + scale_px(10, dpi);
+                }
+                for b in BackdropStyle::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + pill_w,
+                            bottom: y + pill_h,
+                        },
+                        b.label(),
+                        settings.backdrop_style == b,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetBackdropStyle(b)),
+                    );
+                    px += pill_w + scale_px(10, dpi);
+                }
+            }
+            y += pill_h + scale_px(18, dpi);
+
+            section_hdr(d2d, &mut y, "Toolbar Customization");
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Bookmarks Bar",
+                "Display saved bookmarks directly below the address bar",
+                settings.show_bookmarks_bar,
+                InternalHitAction::Settings(SettingsCmd::ToggleBookmarksBar),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Workspace Switcher in Tab Bar",
+                "Keep workspace pills visible even when only one workspace exists",
+                settings.show_workspace_switcher,
+                InternalHitAction::ToggleShowWorkspaceSwitcher,
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Profile Button",
+                "Display the profile selector button in the main toolbar",
+                settings.show_profile_btn,
+                InternalHitAction::Settings(SettingsCmd::ToggleProfileBtn),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Downloads & DevTools Buttons",
+                "Quick-access buttons in the top-right toolbar",
+                settings.show_downloads_btn,
+                InternalHitAction::Settings(SettingsCmd::ToggleDownloadsBtn),
+            );
+
+            section_hdr(d2d, &mut y, "New-Tab Customization");
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for style in NewTabStyle::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + scale_px(148, dpi),
+                            bottom: y + pill_h,
+                        },
+                        style.label(),
+                        settings.new_tab.style == style,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetNewTabStyle(style)),
+                    );
+                    px += scale_px(156, dpi);
+                }
+            }
+            y += pill_h + scale_px(14, dpi);
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Clock on New Tab",
+                "Display local time above the new-tab search box",
+                settings.new_tab.show_clock,
+                InternalHitAction::Settings(SettingsCmd::ToggleNewTabClock),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Shortcuts on New Tab",
+                "Display pinned quick-launch site cards",
+                settings.new_tab.show_shortcuts,
+                InternalHitAction::Settings(SettingsCmd::ToggleNewTabShortcuts),
+            );
+        }
+        SettingsCategory::Search => {
+            section_hdr(d2d, &mut y, "Default Search Engine");
+            for engine in SearchEngine::ALL {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    engine.label(),
+                    &engine.search_url("query"),
+                    settings.search_engine == engine,
+                    InternalHitAction::Settings(SettingsCmd::SetSearchEngine(engine)),
+                );
+            }
+        }
+        SettingsCategory::General => {
+            section_hdr(d2d, &mut y, "On Startup");
+            for sb in StartupBehavior::ALL {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    sb.label(),
+                    "Choose what opens when launching a normal profile window",
+                    settings.startup_behavior == sb,
+                    InternalHitAction::Settings(SettingsCmd::SetStartup(sb)),
+                );
+            }
+        }
+        SettingsCategory::TabsAndWorkspaces => {
+            section_hdr(d2d, &mut y, "Workspaces");
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Workspace Switcher in Tab Bar",
+                &format!("{} workspace(s) configured", workspaces.len()),
+                settings.show_workspace_switcher,
+                InternalHitAction::ToggleShowWorkspaceSwitcher,
+            );
+            let pill_h = scale_px(32, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + scale_px(160, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "+ Create Workspace",
+                    false,
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::CreateWorkspace),
+                );
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left: left + scale_px(172, dpi),
+                        top: y,
+                        right: left + scale_px(332, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "+ Group Active Tab",
+                    false,
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::CreateTabGroup),
+                );
+            }
+        }
+        SettingsCategory::Performance => {
+            section_hdr(d2d, &mut y, "Performance Profile");
+            for prof in PerformanceProfile::ALL {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    prof.label(),
+                    &format!("Background tab sleep after {}s", prof.default_sleep_seconds()),
+                    settings.performance_profile == prof,
+                    InternalHitAction::Settings(SettingsCmd::SetPerfProfile(prof)),
+                );
+            }
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Suspend Idle Background Tabs",
+                "Automatically free renderer memory for inactive tabs",
+                settings.suspend_background_tabs,
+                InternalHitAction::Settings(SettingsCmd::ToggleSleepTabs),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Auto-Discard Deeply Idle Tabs",
+                "Unload suspended tabs when memory pressure rises",
+                settings.auto_discard_suspended_tabs,
+                InternalHitAction::Settings(SettingsCmd::ToggleAutoDiscard),
+            );
+        }
+        SettingsCategory::PrivacySecurity => {
+            section_hdr(d2d, &mut y, "Tracker & Ad Shield");
+            for mode in ShieldMode::ALL {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    mode.label(),
+                    "Built-in network request & tracker filtering",
+                    settings.shield.mode == mode,
+                    InternalHitAction::Settings(SettingsCmd::SetShieldMode(mode)),
+                );
+            }
+            section_hdr(d2d, &mut y, "Clear Browsing Data");
+            let pill_h = scale_px(32, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + scale_px(170, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Clear Last Hour",
+                    false,
+                    true,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::ClearBrowsingData(
+                        ClearTimeRange::LastHour,
+                    )),
+                );
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left: left + scale_px(182, dpi),
+                        top: y,
+                        right: left + scale_px(352, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Clear All Data",
+                    false,
+                    true,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::ClearBrowsingData(
+                        ClearTimeRange::AllTime,
+                    )),
+                );
+            }
+        }
+        SettingsCategory::Downloads => {
+            section_hdr(d2d, &mut y, "Downloads");
+            let dir_str = settings
+                .download_dir
+                .as_deref()
+                .unwrap_or("Default system Downloads folder");
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Download Location",
+                dir_str,
+                true,
+                InternalHitAction::SelectSettingsCat(SettingsCategory::Downloads),
+            );
+        }
+        SettingsCategory::Shortcuts => {
+            section_hdr(d2d, &mut y, "Keyboard Shortcuts");
+            for cmd in BrowserCommand::ALL {
+                let sc_label = settings
+                    .shortcuts
+                    .get(cmd)
+                    .map(|b| b.format_label())
+                    .unwrap_or_else(|| "Unbound".to_string());
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    cmd.label(),
+                    &sc_label,
+                    true,
+                    InternalHitAction::SelectSettingsCat(SettingsCategory::Shortcuts),
+                );
+            }
+        }
+        SettingsCategory::About => {
+            section_hdr(d2d, &mut y, BRANDING.full_name);
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                &format!("{} v{}", BRANDING.full_name, BRANDING.version),
+                BRANDING.description,
+                true,
+                InternalHitAction::SelectSettingsCat(SettingsCategory::About),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Architecture",
+                "Rust + Win32 + Direct2D + WebView2 + SQLite",
+                true,
+                InternalHitAction::SelectSettingsCat(SettingsCategory::About),
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_library_page(
+    d2d: &mut D2dRenderer,
+    sidebar_r: RECT,
+    main_r: RECT,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    is_private: bool,
+    st: &mut InternalPageState,
+) {
+    let pad = scale_px(16, dpi);
+    let mut sy = sidebar_r.top + pad;
+
+    d2d.draw_text_scaled(
+        "Library",
+        RECT {
+            left: sidebar_r.left + pad,
+            top: sy,
+            right: sidebar_r.right - pad,
+            bottom: sy + scale_px(28, dpi),
+        },
+        palette.text_primary,
+        1.0,
+        TextStyle::Title,
+        TextAlign::Left,
+        dpi_s,
+    );
+    sy += scale_px(38, dpi);
+
+    for tab in [ManagerTab::Bookmarks, ManagerTab::History, ManagerTab::Downloads] {
+        let item_r = RECT {
+            left: sidebar_r.left + scale_px(10, dpi),
+            top: sy,
+            right: sidebar_r.right - scale_px(10, dpi),
+            bottom: sy + scale_px(36, dpi),
+        };
+        let active = st.library_tab == tab;
+        if active {
+            d2d.fill_rounded_rect(item_r, 8.0 * dpi_s, palette.accent, 0.14);
+        }
+        d2d.draw_text_scaled(
+            tab.label(),
+            RECT {
+                left: item_r.left + scale_px(12, dpi),
+                top: item_r.top,
+                right: item_r.right - scale_px(8, dpi),
+                bottom: item_r.bottom,
+            },
+            if active {
+                palette.accent
+            } else {
+                palette.text_primary
+            },
+            1.0,
+            if active {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Left,
+            dpi_s,
+        );
+        st.hit_rects
+            .push((item_r, InternalHitAction::SelectLibraryTab(tab)));
+        sy += scale_px(42, dpi);
+    }
+
+    if st.library_tab == ManagerTab::Bookmarks && !st.folders.is_empty() {
+        sy += scale_px(10, dpi);
+        d2d.draw_text_scaled(
+            "Folders",
+            RECT {
+                left: sidebar_r.left + pad,
+                top: sy,
+                right: sidebar_r.right - pad,
+                bottom: sy + scale_px(20, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+        sy += scale_px(24, dpi);
+        let all_r = RECT {
+            left: sidebar_r.left + scale_px(10, dpi),
+            top: sy,
+            right: sidebar_r.right - scale_px(10, dpi),
+            bottom: sy + scale_px(28, dpi),
+        };
+        let all_act = st.bookmark_folder_filter.is_none();
+        if all_act {
+            d2d.fill_rounded_rect(all_r, 6.0 * dpi_s, palette.hover_bg, 1.0);
+        }
+        d2d.draw_text_scaled(
+            "All Bookmarks",
+            RECT {
+                left: all_r.left + scale_px(12, dpi),
+                top: all_r.top,
+                right: all_r.right - scale_px(8, dpi),
+                bottom: all_r.bottom,
+            },
+            palette.text_primary,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+        st.hit_rects
+            .push((all_r, InternalHitAction::SelectBookmarkFolder(None)));
+        sy += scale_px(30, dpi);
+
+        let folders = st.folders.clone();
+        for f in &folders {
+            let fr = RECT {
+                left: sidebar_r.left + scale_px(10, dpi),
+                top: sy,
+                right: sidebar_r.right - scale_px(10, dpi),
+                bottom: sy + scale_px(28, dpi),
+            };
+            let act = st.bookmark_folder_filter == Some(f.id);
+            if act {
+                d2d.fill_rounded_rect(fr, 6.0 * dpi_s, palette.hover_bg, 1.0);
+            }
+            d2d.draw_text_scaled(
+                &format!("▸ {}", f.name),
+                RECT {
+                    left: fr.left + scale_px(12, dpi),
+                    top: fr.top,
+                    right: fr.right - scale_px(8, dpi),
+                    bottom: fr.bottom,
+                },
+                palette.text_primary,
+                1.0,
+                TextStyle::Caption,
+                TextAlign::Left,
+                dpi_s,
+            );
+            st.hit_rects
+                .push((fr, InternalHitAction::SelectBookmarkFolder(Some(f.id))));
+            sy += scale_px(30, dpi);
+        }
+    }
+
+    // Main header: Title + Search + Action buttons
+    let left = main_r.left + scale_px(24, dpi);
+    let right = main_r.right - scale_px(24, dpi);
+    let mut y = main_r.top + scale_px(20, dpi);
+
+    let placeholder = match st.library_tab {
+        ManagerTab::Bookmarks => "Search bookmarks...",
+        ManagerTab::History => "Search browsing history...",
+        ManagerTab::Downloads => "Search downloads...",
+        ManagerTab::ProfilesAndImport => "Search...",
+    };
+    let lib_search = st.library_search.clone();
+    draw_search_box(
+        d2d,
+        RECT {
+            left,
+            top: y,
+            right: (left + scale_px(340, dpi)).min(right),
+            bottom: y + scale_px(34, dpi),
+        },
+        &lib_search,
+        placeholder,
+        dpi,
+        dpi_s,
+        palette,
+        st,
+    );
+
+    if is_private {
+        d2d.draw_text_scaled(
+            "Private session (history & downloads not saved)",
+            RECT {
+                left: left + scale_px(356, dpi),
+                top: y,
+                right,
+                bottom: y + scale_px(34, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+    } else if !st.status_message.is_empty() {
+        d2d.draw_text_scaled(
+            &st.status_message,
+            RECT {
+                left: left + scale_px(356, dpi),
+                top: y,
+                right,
+                bottom: y + scale_px(34, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
+    y += scale_px(44, dpi);
+
+    let sel_bm = st.library_selected.and_then(|i| st.bookmarks.get(i)).cloned();
+    let sel_he = st.library_selected.and_then(|i| st.history.get(i)).cloned();
+    let sel_dl = st.library_selected.and_then(|i| st.downloads.get(i)).cloned();
+    let sort_az = st.bookmark_sort_az;
+
+    // Toolbar row for current section (wraps cleanly)
+    let btn_h = scale_px(28, dpi);
+    let mut bx = left;
+    let lib_tab = st.library_tab;
+    let err_msg = st.error_message.clone();
+    let bm_len = st.bookmarks.len();
+    let hi_len = st.history.len();
+    let dl_len = st.downloads.len();
+    let hit_rects = &mut st.hit_rects;
+    let mut add_top_btn = |lbl: &str, w_dp: i32, danger: bool, act: InternalHitAction| {
+        let bw = scale_px(w_dp, dpi);
+        if bx + bw > right {
+            bx = left;
+            y += btn_h + scale_px(6, dpi);
+        }
+        draw_pill_btn(
+            d2d,
+            RECT {
+                left: bx,
+                top: y,
+                right: bx + bw,
+                bottom: y + btn_h,
+            },
+            lbl,
+            false,
+            danger,
+            dpi_s,
+            palette,
+            hit_rects,
+            act,
+        );
+        bx += bw + scale_px(8, dpi);
+    };
+
+    match lib_tab {
+        ManagerTab::Bookmarks => {
+            add_top_btn(
+                "+ Bookmark Page",
+                126,
+                false,
+                InternalHitAction::Library(ManagerAction::BookmarkCurrentPage),
+            );
+            add_top_btn(
+                "+ New Folder",
+                108,
+                false,
+                InternalHitAction::Library(ManagerAction::CreateBookmarkFolder),
+            );
+            add_top_btn(
+                if sort_az {
+                    "Sort: A–Z"
+                } else {
+                    "Sort: Newest"
+                },
+                104,
+                false,
+                InternalHitAction::ToggleBookmarkSort,
+            );
+            add_top_btn(
+                "Export HTML",
+                98,
+                false,
+                InternalHitAction::Library(ManagerAction::ExportBookmarksHtml),
+            );
+            add_top_btn(
+                "Import HTML",
+                98,
+                false,
+                InternalHitAction::Library(ManagerAction::ImportBookmarksHtml),
+            );
+            if let Some(bm) = sel_bm {
+                add_top_btn(
+                    "Open",
+                    72,
+                    false,
+                    InternalHitAction::Library(ManagerAction::OpenUrl(bm.url.clone())),
+                );
+                add_top_btn(
+                    "Rename",
+                    80,
+                    false,
+                    InternalHitAction::RenameBookmark(bm.id),
+                );
+                add_top_btn(
+                    "Delete",
+                    76,
+                    true,
+                    InternalHitAction::Library(ManagerAction::DeleteBookmark(bm.id)),
+                );
+            }
+        }
+        ManagerTab::History => {
+            add_top_btn(
+                "Clear Last Hour",
+                124,
+                true,
+                InternalHitAction::Library(ManagerAction::ClearHistoryHour),
+            );
+            add_top_btn(
+                "Clear All",
+                90,
+                true,
+                InternalHitAction::Library(ManagerAction::ClearHistoryAll),
+            );
+            if let Some(he) = sel_he {
+                add_top_btn(
+                    "Open",
+                    72,
+                    false,
+                    InternalHitAction::Library(ManagerAction::OpenUrl(he.url.clone())),
+                );
+                add_top_btn(
+                    "Delete",
+                    76,
+                    true,
+                    InternalHitAction::Library(ManagerAction::DeleteHistory(he.id)),
+                );
+            }
+        }
+        ManagerTab::Downloads => {
+            if let Some(dl) = sel_dl {
+                add_top_btn(
+                    "Pause",
+                    72,
+                    false,
+                    InternalHitAction::Library(ManagerAction::PauseDownload(dl.id)),
+                );
+                add_top_btn(
+                    "Resume",
+                    78,
+                    false,
+                    InternalHitAction::Library(ManagerAction::ResumeDownload(dl.id)),
+                );
+                add_top_btn(
+                    "Open File",
+                    88,
+                    false,
+                    InternalHitAction::Library(ManagerAction::OpenDownloadFile(dl.id)),
+                );
+                add_top_btn(
+                    "Show Folder",
+                    98,
+                    false,
+                    InternalHitAction::Library(ManagerAction::ShowDownloadInFolder(dl.id)),
+                );
+                add_top_btn(
+                    "Cancel",
+                    76,
+                    true,
+                    InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
+                );
+                add_top_btn(
+                    "Remove",
+                    78,
+                    true,
+                    InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
+                );
+            }
+        }
+        ManagerTab::ProfilesAndImport => {}
+    }
+    y += btn_h + scale_px(14, dpi);
+
+    if let Some(ref err) = err_msg {
+        let err_r = RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + scale_px(36, dpi),
+        };
+        d2d.fill_rounded_rect(err_r, 8.0 * dpi_s, palette.danger, 0.14);
+        d2d.stroke_rounded_rect(err_r, 8.0 * dpi_s, palette.danger, 1.0, 1.0);
+        d2d.draw_text_scaled(
+            err,
+            RECT {
+                left: err_r.left + scale_px(12, dpi),
+                top: err_r.top,
+                right: err_r.right - scale_px(12, dpi),
+                bottom: err_r.bottom,
+            },
+            palette.danger,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Left,
+            dpi_s,
+        );
+        return;
+    }
+
+    let list_top = y;
+    let row_h = scale_px(44, dpi);
+    let count = match lib_tab {
+        ManagerTab::Bookmarks => bm_len,
+        ManagerTab::History => hi_len,
+        ManagerTab::Downloads => dl_len,
+        ManagerTab::ProfilesAndImport => 0,
+    };
+
+    if count == 0 {
+        let empty_msg = match st.library_tab {
+            ManagerTab::Bookmarks => "No bookmarks match this view.",
+            ManagerTab::History => "No browsing history recorded yet.",
+            ManagerTab::Downloads => "No downloads yet.",
+            ManagerTab::ProfilesAndImport => "",
+        };
+        d2d.draw_text_scaled(
+            empty_msg,
+            RECT {
+                left,
+                top: list_top + scale_px(24, dpi),
+                right,
+                bottom: list_top + scale_px(60, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
+        );
+        return;
+    }
+
+    let mut ry = list_top - st.library_scroll.max(0);
+    for i in 0..count {
+        if ry + row_h < list_top {
+            ry += row_h + scale_px(6, dpi);
+            continue;
+        }
+        if ry > main_r.bottom - scale_px(12, dpi) {
+            break;
+        }
+        let rr = RECT {
+            left,
+            top: ry,
+            right,
+            bottom: ry + row_h,
+        };
+        let sel = st.library_selected == Some(i);
+        d2d.fill_rounded_rect(
+            rr,
+            8.0 * dpi_s,
+            if sel { palette.hover_bg } else { palette.card_bg },
+            1.0,
+        );
+        d2d.stroke_rounded_rect(
+            rr,
+            8.0 * dpi_s,
+            if sel {
+                palette.accent
+            } else {
+                palette.border_subtle
+            },
+            1.0,
+            1.0,
+        );
+
+        let (primary, secondary, progress_frac) = match st.library_tab {
+            ManagerTab::Bookmarks => {
+                let b = &st.bookmarks[i];
+                (b.title.clone(), b.url.clone(), None)
+            }
+            ManagerTab::History => {
+                let h = &st.history[i];
+                (h.title.clone(), h.url.clone(), None)
+            }
+            ManagerTab::Downloads => {
+                let d = &st.downloads[i];
+                let st_lbl = match d.status {
+                    DownloadStatus::InProgress => "In progress",
+                    DownloadStatus::Paused => "Paused",
+                    DownloadStatus::Completed => "Completed",
+                    DownloadStatus::Interrupted => "Interrupted",
+                    DownloadStatus::Canceled => "Canceled",
+                };
+                let frac = match d.total_bytes {
+                    Some(t) if t > 0 => Some((d.bytes_received as f32 / t as f32).clamp(0.0, 1.0)),
+                    _ => None,
+                };
+                let prog = match d.total_bytes {
+                    Some(t) if t > 0 => format!("{} / {} B", d.bytes_received, t),
+                    _ => format!("{} B", d.bytes_received),
+                };
+                (
+                    d.filename.clone(),
+                    format!("{} — {}", st_lbl, prog),
+                    frac,
+                )
+            }
+            ManagerTab::ProfilesAndImport => (String::new(), String::new(), None),
+        };
+
+        d2d.draw_text_scaled(
+            &primary,
+            RECT {
+                left: rr.left + scale_px(12, dpi),
+                top: rr.top + scale_px(4, dpi),
+                right: rr.right - scale_px(12, dpi),
+                bottom: rr.top + scale_px(22, dpi),
+            },
+            palette.text_primary,
+            1.0,
+            TextStyle::BodySemiBold,
+            TextAlign::Left,
+            dpi_s,
+        );
+        d2d.draw_text_scaled(
+            &secondary,
+            RECT {
+                left: rr.left + scale_px(12, dpi),
+                top: rr.top + scale_px(22, dpi),
+                right: rr.right - scale_px(12, dpi),
+                bottom: rr.bottom - scale_px(4, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+
+        if let Some(frac) = progress_frac {
+            let bar_w = scale_px(140, dpi);
+            let bar_r = RECT {
+                left: rr.right - bar_w - scale_px(14, dpi),
+                top: rr.top + scale_px(18, dpi),
+                right: rr.right - scale_px(14, dpi),
+                bottom: rr.top + scale_px(24, dpi),
+            };
+            d2d.fill_rounded_rect(bar_r, 3.0 * dpi_s, palette.border, 1.0);
+            let fill_w = ((bar_w as f32) * frac) as i32;
+            if fill_w > 0 {
+                d2d.fill_rounded_rect(
+                    RECT {
+                        left: bar_r.left,
+                        top: bar_r.top,
+                        right: bar_r.left + fill_w,
+                        bottom: bar_r.bottom,
+                    },
+                    3.0 * dpi_s,
+                    palette.accent,
+                    1.0,
+                );
+            }
+        }
+
+        st.hit_rects.push((rr, InternalHitAction::SelectLibraryRow(i)));
+        ry += row_h + scale_px(6, dpi);
+    }
+}
+
+unsafe fn paint_profiles_page(
+    d2d: &mut D2dRenderer,
+    sidebar_r: RECT,
+    main_r: RECT,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    st: &mut InternalPageState,
+) {
+    let pad = scale_px(16, dpi);
+    d2d.draw_text_scaled(
+        "Profiles",
+        RECT {
+            left: sidebar_r.left + pad,
+            top: sidebar_r.top + pad,
+            right: sidebar_r.right - pad,
+            bottom: sidebar_r.top + pad + scale_px(28, dpi),
+        },
+        palette.text_primary,
+        1.0,
+        TextStyle::Title,
+        TextAlign::Left,
+        dpi_s,
+    );
+    d2d.draw_text_scaled(
+        "Each profile keeps isolated cookies, storage, history, bookmarks, and settings.",
+        RECT {
+            left: sidebar_r.left + pad,
+            top: sidebar_r.top + pad + scale_px(38, dpi),
+            right: sidebar_r.right - pad,
+            bottom: sidebar_r.top + pad + scale_px(110, dpi),
+        },
+        palette.text_muted,
+        1.0,
+        TextStyle::Caption,
+        TextAlign::Left,
+        dpi_s,
+    );
+
+    let left = main_r.left + scale_px(24, dpi);
+    let right = main_r.right - scale_px(24, dpi);
+    let mut y = main_r.top + scale_px(24, dpi);
+
+    let btn_h = scale_px(32, dpi);
+    draw_pill_btn(
+        d2d,
+        RECT {
+            left,
+            top: y,
+            right: left + scale_px(140, dpi),
+            bottom: y + btn_h,
+        },
+        "+ Add Profile",
+        true,
+        false,
+        dpi_s,
+        palette,
+        &mut st.hit_rects,
+        InternalHitAction::Profile(ProfileAction::CreateProfile),
+    );
+    draw_pill_btn(
+        d2d,
+        RECT {
+            left: left + scale_px(152, dpi),
+            top: y,
+            right: left + scale_px(312, dpi),
+            bottom: y + btn_h,
+        },
+        "Open Guest Window",
+        false,
+        false,
+        dpi_s,
+        palette,
+        &mut st.hit_rects,
+        InternalHitAction::Profile(ProfileAction::OpenGuestWindow),
+    );
+    y += btn_h + scale_px(18, dpi);
+
+    if !st.status_message.is_empty() {
+        d2d.draw_text_scaled(
+            &st.status_message,
+            RECT {
+                left,
+                top: y,
+                right,
+                bottom: y + scale_px(22, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+        y += scale_px(28, dpi);
+    }
+
+    let profiles = st.profiles.clone();
+    for prof in &profiles {
+        let card = RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + scale_px(64, dpi),
+        };
+        let is_cur = prof.id == st.active_profile_id;
+        d2d.fill_rounded_rect(card, 10.0 * dpi_s, palette.card_bg, 1.0);
+        d2d.stroke_rounded_rect(
+            card,
+            10.0 * dpi_s,
+            if is_cur { palette.accent } else { palette.border_subtle },
+            1.0,
+            1.0,
+        );
+
+        let badge = RECT {
+            left: card.left + scale_px(14, dpi),
+            top: card.top + scale_px(14, dpi),
+            right: card.left + scale_px(50, dpi),
+            bottom: card.top + scale_px(50, dpi),
+        };
+        d2d.fill_rounded_rect(badge, 18.0 * dpi_s, rgb_to_colorref(prof.color_rgb), 1.0);
+        d2d.draw_text_scaled(
+            &prof.icon,
+            badge,
+            rgb_to_colorref(0xFFFFFF),
+            1.0,
+            TextStyle::BodySemiBold,
+            TextAlign::Center,
+            dpi_s,
+        );
+        st.hit_rects.push((
+            badge,
+            InternalHitAction::Profile(ProfileAction::CycleProfileIcon(prof.id.clone())),
+        ));
+
+        let title = if is_cur {
+            format!("{} (Active)", prof.name)
+        } else {
+            prof.name.clone()
+        };
+        d2d.draw_text_scaled(
+            &title,
+            RECT {
+                left: badge.right + scale_px(12, dpi),
+                top: card.top + scale_px(12, dpi),
+                right: card.right - scale_px(320, dpi),
+                bottom: card.top + scale_px(34, dpi),
+            },
+            palette.text_primary,
+            1.0,
+            TextStyle::BodySemiBold,
+            TextAlign::Left,
+            dpi_s,
+        );
+        d2d.draw_text_scaled(
+            &format!("ID: {}  (click icon to customize)", prof.id),
+            RECT {
+                left: badge.right + scale_px(12, dpi),
+                top: card.top + scale_px(34, dpi),
+                right: card.right - scale_px(320, dpi),
+                bottom: card.bottom - scale_px(10, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+
+        let mut bx = card.right - scale_px(14, dpi);
+        let bh = scale_px(28, dpi);
+        let bt = card.top + scale_px(18, dpi);
+        if prof.id != "default" {
+            let dw = scale_px(74, dpi);
+            draw_pill_btn(
+                d2d,
+                RECT {
+                    left: bx - dw,
+                    top: bt,
+                    right: bx,
+                    bottom: bt + bh,
+                },
+                "Delete",
+                false,
+                true,
+                dpi_s,
+                palette,
+                &mut st.hit_rects,
+                InternalHitAction::Profile(ProfileAction::DeleteProfile(prof.id.clone())),
+            );
+            bx -= dw + scale_px(8, dpi);
+        }
+        let rw = scale_px(76, dpi);
+        draw_pill_btn(
+            d2d,
+            RECT {
+                left: bx - rw,
+                top: bt,
+                right: bx,
+                bottom: bt + bh,
+            },
+            "Rename",
+            false,
+            false,
+            dpi_s,
+            palette,
+            &mut st.hit_rects,
+            InternalHitAction::Profile(ProfileAction::RenameProfile(prof.id.clone())),
+        );
+        bx -= rw + scale_px(8, dpi);
+
+        let ow = scale_px(108, dpi);
+        draw_pill_btn(
+            d2d,
+            RECT {
+                left: bx - ow,
+                top: bt,
+                right: bx,
+                bottom: bt + bh,
+            },
+            "Open Window",
+            false,
+            false,
+            dpi_s,
+            palette,
+            &mut st.hit_rects,
+            InternalHitAction::Profile(ProfileAction::LaunchProfile(prof.id.clone())),
+        );
+
+        y += scale_px(74, dpi);
+    }
+
+    y += scale_px(12, dpi);
+    d2d.draw_text_scaled(
+        "Import Browsing Data into Current Profile",
+        RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + scale_px(24, dpi),
+        },
+        palette.text_muted,
+        1.0,
+        TextStyle::BodySemiBold,
+        TextAlign::Left,
+        dpi_s,
+    );
+    y += scale_px(30, dpi);
+    let mut ix = left;
+    for b in ExternalBrowser::ALL {
+        let iw = scale_px(140, dpi);
+        draw_pill_btn(
+            d2d,
+            RECT {
+                left: ix,
+                top: y,
+                right: ix + iw,
+                bottom: y + scale_px(30, dpi),
+            },
+            &format!("Import {}", b.label()),
+            false,
+            false,
+            dpi_s,
+            palette,
+            &mut st.hit_rects,
+            InternalHitAction::Profile(ProfileAction::ImportFromBrowser(b)),
+        );
+        ix += iw + scale_px(10, dpi);
+    }
+}
+
+struct PromptState {
+    edit_hwnd: HWND,
+    bg_brush: HBRUSH,
+    edit_brush: HBRUSH,
+    palette: ThemePalette,
+    result: Option<String>,
+    done: bool,
+}
+
+/// Shows a themed modal Win32 text-input dialog and returns `Some(text)` if OK was clicked.
+pub unsafe fn prompt_text_dialog(
+    parent: HWND,
+    title: &str,
+    label: &str,
+    initial: &str,
+    palette: ThemePalette,
+    font: HFONT,
+) -> Option<String> {
+    let hinstance = GetModuleHandleW(None).ok()?;
+    let class_name = w!("VelocePromptDialog");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(prompt_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: class_name,
+        hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
+        hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let mut pr = RECT::default();
+    let _ = GetWindowRect(parent, &mut pr);
+    let dw = 380;
+    let dh = 160;
+    let dx = pr.left + ((pr.right - pr.left) - dw) / 2;
+    let dy = pr.top + ((pr.bottom - pr.top) - dh) / 2;
+
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = CreateWindowExW(
+        Default::default(),
+        class_name,
+        windows::core::PCWSTR(title_w.as_ptr()),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        dx,
+        dy,
+        dw,
+        dh,
+        parent,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+
+    let dark: i32 = if palette.is_dark { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark as *const i32 as *const core::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
+
+    let lbl_w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    let lbl_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("STATIC"),
+        windows::core::PCWSTR(lbl_w.as_ptr()),
+        WS_CHILD | WS_VISIBLE,
+        16,
+        14,
+        340,
+        20,
+        hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(lbl_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let init_w: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+    let edit_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        windows::core::PCWSTR(init_w.as_ptr()),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        16,
+        40,
+        336,
+        26,
+        hwnd,
+        None,
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let ok_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("OK"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        186,
+        82,
+        80,
+        28,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(ok_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let cancel_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("Cancel"),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        274,
+        82,
+        78,
+        28,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(2 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(cancel_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
+    let st = Box::new(PromptState {
+        edit_hwnd,
+        bg_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
+        edit_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.input_bg)),
+        palette,
+        result: None,
+        done: false,
+    });
+    let st_ptr = Box::into_raw(st);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, st_ptr as isize);
+
+    let _ = EnableWindow(parent, false);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetFocus(edit_hwnd);
+
+    let mut msg = MSG::default();
+    while !(*st_ptr).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    let res = (*st_ptr).result.clone();
+    let _ = EnableWindow(parent, true);
+    let _ = DestroyWindow(hwnd);
+    res
+}
+
+unsafe extern "system" fn prompt_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PromptState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+    match msg {
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.text_primary));
+            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.dialog_bg));
+            LRESULT(st.bg_brush.0 as isize)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.text_primary));
+            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.input_bg));
+            LRESULT(st.edit_brush.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as usize;
+            if id == 1 {
+                let len = GetWindowTextLengthW(st.edit_hwnd);
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(st.edit_hwnd, &mut buf);
+                st.result = Some(String::from_utf16_lossy(&buf[..copied as usize]));
+                st.done = true;
+            } else if id == 2 {
+                st.result = None;
+                st.done = true;
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.result = None;
+            st.done = true;
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let boxed = Box::from_raw(ptr);
+            let _ = DeleteObject(boxed.bg_brush);
+            let _ = DeleteObject(boxed.edit_brush);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

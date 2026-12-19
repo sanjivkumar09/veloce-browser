@@ -254,6 +254,13 @@ impl SettingsWindow {
         st.settings = settings;
         st.workspaces = workspaces;
         st.palette = palette;
+        let dark: i32 = if palette.is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
         if let Some(old) = st.edit_brush.take() {
             let _ = DeleteObject(old);
         }

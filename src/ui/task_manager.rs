@@ -148,6 +148,13 @@ impl TaskManagerWindow {
         let st = &mut *ptr;
         st.snapshot = snapshot;
         st.palette = palette;
+        let dark: i32 = if palette.is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
         if let Some(sel) = st.selected_row {
             if sel >= st.snapshot.rows.len() {
                 st.selected_row = st.snapshot.rows.len().checked_sub(1);

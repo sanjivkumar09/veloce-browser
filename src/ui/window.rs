@@ -42,6 +42,7 @@ use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::downloads::{default_downloads_dir, DownloadRecord, DownloadStatus};
 use crate::core::favicon_cache::FaviconCache;
 use crate::core::history::BookmarkEntry;
+use crate::core::branding::BRANDING;
 use crate::core::importer::{parse_chromium_bookmarks_json, read_chromium_history};
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
 use crate::core::performance::{CpuSampler, StartupMetrics};
@@ -55,14 +56,18 @@ use crate::core::settings::{
 use crate::core::shield::{extract_host_str, fetch_https_filter_list, ShieldEngine, ShieldMode};
 use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
-use crate::core::theme::{BackdropStyle, ThemePalette, ACCENT_PRESETS};
-use crate::core::workspace::WORKSPACE_ICONS;
+use crate::core::theme::{BackdropStyle, ThemeManager, ThemePalette, ACCENT_PRESETS};
+use crate::core::workspace::{TabGroupId, WORKSPACE_ICONS};
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome_d2d, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::find_bar::{
     FindBar, FindHit, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
+};
+use crate::ui::internal_pages::{
+    hit_test_internal_page, paint_internal_page_d2d, prompt_text_dialog, InternalHitAction,
+    InternalPageKind, InternalPageState, ProfileAction, PROFILE_ICONS,
 };
 use crate::ui::manager_window::{
     ManagerAction, ManagerSnapshot, ManagerTab, ManagerWindow, WM_APP_MGR_CLOSED, WM_APP_MGR_CMD,
@@ -125,6 +130,8 @@ pub struct BrowserApp {
     find_bar: FindBar,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
+    internal_state: InternalPageState,
+    internal_search_focused: bool,
     d2d: Option<D2dRenderer>,
     motion: MotionState,
     anim_timer_active: bool,
@@ -291,6 +298,90 @@ impl BrowserApp {
             .unwrap_or(true)
     }
 
+    fn active_internal_page(&self) -> Option<InternalPageKind> {
+        self.tabs
+            .active_tab()
+            .and_then(|t| InternalPageKind::from_url(&t.url))
+    }
+
+    fn is_showing_native_surface(&self) -> bool {
+        self.is_showing_native_new_tab() || self.active_internal_page().is_some()
+    }
+
+    fn refresh_internal_data(&mut self) {
+        self.internal_state.error_message = None;
+        self.internal_state.profiles = self.profile_registry.profiles.clone();
+        self.internal_state.active_profile_id = self.profile.name.clone();
+
+        match self.storage.list_bookmark_folders_checked() {
+            Ok(f) => self.internal_state.folders = f,
+            Err(e) => {
+                self.internal_state.error_message =
+                    Some(format!("Failed to load bookmark folders: {e}"));
+                return;
+            }
+        }
+        match self.storage.query_bookmarks_checked(
+            &self.internal_state.library_search,
+            self.internal_state.bookmark_folder_filter,
+            self.internal_state.bookmark_sort_az,
+            200,
+            0,
+        ) {
+            Ok(b) => self.internal_state.bookmarks = b,
+            Err(e) => {
+                self.internal_state.error_message = Some(format!("Failed to load bookmarks: {e}"));
+                return;
+            }
+        }
+        match self
+            .storage
+            .query_history_checked(&self.internal_state.library_search, 200, 0)
+        {
+            Ok(h) => self.internal_state.history = h,
+            Err(e) => {
+                self.internal_state.error_message = Some(format!("Failed to load history: {e}"));
+                return;
+            }
+        }
+        let q = self.internal_state.library_search.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            self.internal_state.downloads = self.downloads.clone();
+        } else {
+            self.internal_state.downloads = self
+                .downloads
+                .iter()
+                .filter(|d| {
+                    d.filename.to_ascii_lowercase().contains(&q)
+                        || d.source_url.to_ascii_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+        }
+    }
+
+    unsafe fn open_internal_page(&mut self, host: &str) {
+        let url = BRANDING.internal_url(host);
+        if let Some(kind) = InternalPageKind::from_url(&url) {
+            if let InternalPageKind::Library(tab) = kind {
+                self.internal_state.library_tab = tab;
+                self.internal_state.library_selected = None;
+                self.internal_state.library_scroll = 0;
+            }
+        }
+        self.refresh_internal_data();
+        if let Some(idx) = self
+            .tabs
+            .tabs()
+            .iter()
+            .position(|t| t.url.eq_ignore_ascii_case(&url))
+        {
+            self.activate_tab(idx);
+            return;
+        }
+        self.open_new_tab(url, false);
+    }
+
     unsafe fn relayout(&mut self) {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
@@ -306,6 +397,7 @@ impl BrowserApp {
             &self.bookmarks_cache,
             self.tab_scroll_offset,
             self.fullscreen,
+            self.profile.is_private,
         );
         self.omnibox
             .set_bounds(self.chrome_layout.omnibox_edit_rect, !self.fullscreen);
@@ -327,6 +419,7 @@ impl BrowserApp {
                 &self.settings.current.new_tab,
                 self.tabs.workspaces(),
                 &self.frequent_cache,
+                self.profile.is_private,
             ));
         } else {
             self.new_tab_layout = None;
@@ -334,7 +427,7 @@ impl BrowserApp {
 
         let active_id = self.tabs.active_tab().map(|t| t.id);
         self.webview
-            .set_active_tab(active_id, web_bounds, show_native_ntp);
+            .set_active_tab(active_id, web_bounds, self.is_showing_native_surface());
         let _ = InvalidateRect(self.hwnd, None, false);
     }
 
@@ -357,16 +450,7 @@ impl BrowserApp {
                 &tab.url
             };
             self.omnibox.set_text(display_url);
-            let suffix = if self.profile.is_private {
-                "Veloce [Private]"
-            } else {
-                "Veloce"
-            };
-            let win_title = if tab.title.is_empty() {
-                suffix.to_string()
-            } else {
-                format!("{} - {suffix}", tab.title)
-            };
+            let win_title = BRANDING.window_title(&tab.title, self.profile.is_private);
             let wide: Vec<u16> = win_title.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.hwnd, windows::core::PCWSTR(wide.as_ptr()));
         }
@@ -385,13 +469,18 @@ impl BrowserApp {
                 tab.state = TabLifecycleState::Active;
             }
             let url = tab.url.clone();
+            let is_internal = InternalPageKind::from_url(&url).is_some();
             if url != VELOCE_NEWTAB_URL
+                && !is_internal
                 && self.webview.has_environment()
                 && !self.webview.has_controller(tab_id)
             {
                 tab.state = TabLifecycleState::Loading;
                 self.webview.ensure_tab_controller(tab_id, url);
             }
+        }
+        if self.active_internal_page().is_some() {
+            self.refresh_internal_data();
         }
         if let Some(t) = self.tabs.active_tab() {
             if t.url == VELOCE_NEWTAB_URL {
@@ -416,8 +505,18 @@ impl BrowserApp {
             self.motion
                 .trigger_ntp_entrance(self.settings.current.motion_intensity, Instant::now());
             if let Some(t) = self.tabs.get_mut(tab_id) {
-                t.title = "New Tab".to_string();
+                t.title = if self.profile.is_private {
+                    "Private Tab".to_string()
+                } else {
+                    "New Tab".to_string()
+                };
             }
+        } else if let Some(kind) = InternalPageKind::from_url(&url) {
+            if let Some(t) = self.tabs.get_mut(tab_id) {
+                t.title = kind.title().to_string();
+                t.state = TabLifecycleState::Active;
+            }
+            self.refresh_internal_data();
         } else if self.webview.has_environment() {
             self.webview.ensure_tab_controller(tab_id, url);
         }
@@ -430,12 +529,16 @@ impl BrowserApp {
     }
 
     unsafe fn navigate_active_tab(&mut self, target_url: String) {
+        let is_internal = InternalPageKind::from_url(&target_url);
         if let Some(tab) = self.tabs.active_tab_mut() {
             let id = tab.id;
             tab.url = target_url.clone();
-            tab.is_loading = target_url != VELOCE_NEWTAB_URL;
+            tab.is_loading = target_url != VELOCE_NEWTAB_URL && is_internal.is_none();
             tab.is_crashed = false;
-            if target_url != VELOCE_NEWTAB_URL {
+            if let Some(kind) = is_internal {
+                tab.title = kind.title().to_string();
+                tab.state = TabLifecycleState::Active;
+            } else if target_url != VELOCE_NEWTAB_URL {
                 if self.webview.has_controller(id) {
                     self.webview.navigate(id, &target_url);
                 } else if self.webview.has_environment() {
@@ -443,7 +546,11 @@ impl BrowserApp {
                 }
             }
         }
+        if is_internal.is_some() {
+            self.refresh_internal_data();
+        }
         self.relayout();
+        self.sync_omnibox_and_title();
     }
 
     unsafe fn close_tab_at(&mut self, index: usize) {
@@ -538,8 +645,10 @@ impl BrowserApp {
 
     unsafe fn submit_omnibox(&mut self) {
         let raw = self.omnibox.get_text();
-        if raw.trim().eq_ignore_ascii_case(VELOCE_NEWTAB_URL) {
-            self.navigate_active_tab(VELOCE_NEWTAB_URL.to_string());
+        if raw.trim().eq_ignore_ascii_case(VELOCE_NEWTAB_URL)
+            || InternalPageKind::from_url(&raw).is_some()
+        {
+            self.navigate_active_tab(raw.trim().to_ascii_lowercase());
             return;
         }
         let engine = self.settings.current.search_engine;
@@ -670,14 +779,11 @@ impl BrowserApp {
 
     unsafe fn open_or_switch_manager(&mut self, tab: ManagerTab) {
         self.manager_tab = tab;
-        let snap = self.build_manager_snapshot();
-        if let Some(ref mw) = self.manager_win {
-            mw.set_tab_and_snapshot(Some(tab), snap, self.palette);
-            let _ = SetForegroundWindow(mw.hwnd());
-            return;
-        }
-        if let Ok(mw) = ManagerWindow::open(self.hwnd, tab, snap, self.palette, self.font) {
-            self.manager_win = Some(mw);
+        match tab {
+            ManagerTab::Bookmarks => self.open_internal_page("bookmarks"),
+            ManagerTab::History => self.open_internal_page("history"),
+            ManagerTab::Downloads => self.open_internal_page("downloads"),
+            ManagerTab::ProfilesAndImport => self.open_internal_page("profiles"),
         }
     }
 
@@ -700,19 +806,299 @@ impl BrowserApp {
     }
 
     unsafe fn open_or_focus_settings(&mut self) {
-        if let Some(ref sw) = self.settings_win {
-            let _ = SetForegroundWindow(sw.hwnd());
+        self.open_internal_page("settings");
+    }
+
+    unsafe fn show_profile_menu(&mut self) {
+        if self.profile.is_private {
             return;
         }
-        if let Ok(sw) = SettingsWindow::open(
-            self.hwnd,
-            self.settings.current.clone(),
-            self.tabs.workspaces().to_vec(),
-            self.palette,
-            self.font,
-        ) {
-            self.settings_win = Some(sw);
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let cur_label: Vec<u16> = format!("Current: {}", self.profile.name)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_DISABLED,
+            0,
+            windows::core::PCWSTR(cur_label.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+
+        let profiles = self.profile_registry.profiles.clone();
+        for (i, p) in profiles.iter().enumerate() {
+            let lbl = if p.id == self.profile.name {
+                format!("✓ {} {}", p.icon, p.name)
+            } else {
+                format!("   {} {}", p.icon, p.name)
+            };
+            let wide: Vec<u16> = lbl.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                5000 + i,
+                windows::core::PCWSTR(wide.as_ptr()),
+            );
         }
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 4901, w!("Add Profile..."));
+        let _ = AppendMenuW(hmenu, MF_STRING, 4902, w!("Manage Profiles..."));
+        let _ = AppendMenuW(hmenu, MF_STRING, 4903, w!("Open Guest Window"));
+
+        let mut pt = POINT {
+            x: self.chrome_layout.profile_rect.left,
+            y: self.chrome_layout.profile_rect.bottom,
+        };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+
+        match cmd.0 {
+            4901 => {
+                if let Some(name) = prompt_text_dialog(
+                    self.hwnd,
+                    "Add Profile",
+                    "Profile name:",
+                    &format!("Profile {}", profiles.len() + 1),
+                    self.palette,
+                    self.font,
+                ) {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        let idx = self.profile_registry.profiles.len();
+                        let info = self.profile_registry.create(
+                            trimmed.to_string(),
+                            PROFILE_ICONS[idx % PROFILE_ICONS.len()].to_string(),
+                            ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].rgb,
+                        );
+                        self.profile_registry.save(&self.profile.profiles_root);
+                        self.spawn_browser_process(&["--profile", &info.id]);
+                    }
+                }
+            }
+            4902 => self.open_internal_page("profiles"),
+            4903 => self.spawn_browser_process(&["--guest"]),
+            id if id >= 5000 => {
+                let idx = (id - 5000) as usize;
+                if let Some(p) = profiles.get(idx) {
+                    if p.id != self.profile.name {
+                        self.spawn_browser_process(&["--profile", &p.id]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn handle_internal_action(&mut self, act: InternalHitAction) {
+        match act {
+            InternalHitAction::FocusSearch => {
+                self.internal_search_focused = true;
+            }
+            InternalHitAction::SelectSettingsCat(cat) => {
+                self.internal_state.settings_cat = cat;
+                self.internal_state.settings_scroll = 0;
+            }
+            InternalHitAction::ToggleShowWorkspaceSwitcher => {
+                self.settings.current.show_workspace_switcher =
+                    !self.settings.current.show_workspace_switcher;
+                self.apply_settings_change();
+            }
+            InternalHitAction::Settings(cmd) => {
+                self.handle_settings_cmd(cmd);
+            }
+            InternalHitAction::SelectLibraryTab(tab) => {
+                self.internal_state.library_tab = tab;
+                self.internal_state.library_selected = None;
+                self.internal_state.library_scroll = 0;
+                self.refresh_internal_data();
+            }
+            InternalHitAction::SelectBookmarkFolder(fid) => {
+                self.internal_state.bookmark_folder_filter = fid;
+                self.internal_state.library_selected = None;
+                self.refresh_internal_data();
+            }
+            InternalHitAction::ToggleBookmarkSort => {
+                self.internal_state.bookmark_sort_az = !self.internal_state.bookmark_sort_az;
+                self.refresh_internal_data();
+            }
+            InternalHitAction::SelectLibraryRow(idx) => {
+                if self.internal_state.library_selected == Some(idx) {
+                    match self.internal_state.library_tab {
+                        ManagerTab::Bookmarks => {
+                            if let Some(b) = self.internal_state.bookmarks.get(idx).cloned() {
+                                self.open_new_tab(b.url, false);
+                            }
+                        }
+                        ManagerTab::History => {
+                            if let Some(h) = self.internal_state.history.get(idx).cloned() {
+                                self.open_new_tab(h.url, false);
+                            }
+                        }
+                        ManagerTab::Downloads => {
+                            if let Some(d) = self.internal_state.downloads.get(idx).cloned() {
+                                self.handle_manager_action(ManagerAction::OpenDownloadFile(d.id));
+                            }
+                        }
+                        ManagerTab::ProfilesAndImport => {}
+                    }
+                } else {
+                    self.internal_state.library_selected = Some(idx);
+                }
+            }
+            InternalHitAction::RenameBookmark(id) => {
+                if let Some(bm) = self
+                    .internal_state
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.id == id)
+                    .cloned()
+                {
+                    if let Some(new_title) = prompt_text_dialog(
+                        self.hwnd,
+                        "Rename Bookmark",
+                        "Bookmark title:",
+                        &bm.title,
+                        self.palette,
+                        self.font,
+                    ) {
+                        if !new_title.trim().is_empty() {
+                            self.storage.update_bookmark(
+                                bm.id,
+                                new_title.trim(),
+                                &bm.url,
+                                bm.folder_id,
+                            );
+                            self.internal_state.status_message = "Bookmark updated.".to_string();
+                        }
+                    }
+                }
+                self.refresh_internal_data();
+            }
+            InternalHitAction::Library(act) => {
+                self.handle_manager_action(act);
+                self.internal_state.status_message = self.manager_status.clone();
+                self.refresh_internal_data();
+            }
+            InternalHitAction::Profile(pa) => {
+                match pa {
+                    ProfileAction::CreateProfile => {
+                        let next_n = self.profile_registry.profiles.len() + 1;
+                        if let Some(name) = prompt_text_dialog(
+                            self.hwnd,
+                            "Create Profile",
+                            "Profile name:",
+                            &format!("Profile {next_n}"),
+                            self.palette,
+                            self.font,
+                        ) {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty() {
+                                let info = self.profile_registry.create(
+                                    trimmed.to_string(),
+                                    PROFILE_ICONS[next_n % PROFILE_ICONS.len()].to_string(),
+                                    ACCENT_PRESETS[next_n % ACCENT_PRESETS.len()].rgb,
+                                );
+                                self.profile_registry.save(&self.profile.profiles_root);
+                                self.internal_state.status_message =
+                                    format!("Created profile '{}'.", info.name);
+                            }
+                        }
+                    }
+                    ProfileAction::RenameProfile(id) => {
+                        let cur = self
+                            .profile_registry
+                            .profiles
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        if let Some(new_name) = prompt_text_dialog(
+                            self.hwnd,
+                            "Rename Profile",
+                            "New profile name:",
+                            &cur,
+                            self.palette,
+                            self.font,
+                        ) {
+                            if !new_name.trim().is_empty()
+                                && self.profile_registry.rename(&id, new_name.trim().to_string())
+                            {
+                                self.profile_registry.save(&self.profile.profiles_root);
+                                self.internal_state.status_message =
+                                    format!("Renamed profile to '{}'.", new_name.trim());
+                            }
+                        }
+                    }
+                    ProfileAction::CycleProfileIcon(id) => {
+                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id) {
+                            let cur_idx = PROFILE_ICONS
+                                .iter()
+                                .position(|&ic| ic == p.icon)
+                                .unwrap_or(0);
+                            let next_icon =
+                                PROFILE_ICONS[(cur_idx + 1) % PROFILE_ICONS.len()].to_string();
+                            let next_color = ACCENT_PRESETS[(cur_idx + 1) % ACCENT_PRESETS.len()].rgb;
+                            let name = p.name.clone();
+                            self.profile_registry
+                                .update_profile(&id, name, next_icon, next_color);
+                            self.profile_registry.save(&self.profile.profiles_root);
+                        }
+                    }
+                    ProfileAction::SetProfileColor(id, col) => {
+                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id) {
+                            let name = p.name.clone();
+                            let icon = p.icon.clone();
+                            self.profile_registry.update_profile(&id, name, icon, col);
+                            self.profile_registry.save(&self.profile.profiles_root);
+                        }
+                    }
+                    ProfileAction::LaunchProfile(id) => {
+                        self.spawn_browser_process(&["--profile", &id]);
+                        self.internal_state.status_message =
+                            format!("Opened window for profile '{id}'.");
+                    }
+                    ProfileAction::DeleteProfile(id) => {
+                        let res = MessageBoxW(
+                            self.hwnd,
+                            w!("Delete this profile from the registry? Its data folder will remain until manually removed."),
+                            w!("Confirm Delete Profile"),
+                            MB_YESNO | MB_ICONWARNING,
+                        );
+                        if res == IDYES {
+                            if self.profile_registry.delete(&id) {
+                                self.profile_registry.save(&self.profile.profiles_root);
+                                self.internal_state.status_message =
+                                    format!("Deleted profile '{id}'.");
+                            } else {
+                                self.internal_state.status_message =
+                                    "Cannot delete default profile.".to_string();
+                            }
+                        }
+                    }
+                    ProfileAction::OpenGuestWindow => {
+                        self.spawn_browser_process(&["--guest"]);
+                    }
+                    ProfileAction::ImportFromBrowser(b) => {
+                        self.handle_manager_action(ManagerAction::ImportFromBrowser(b));
+                        self.internal_state.status_message = self.manager_status.clone();
+                    }
+                }
+                self.refresh_internal_data();
+            }
+        }
+        let _ = InvalidateRect(self.hwnd, None, false);
     }
 
     unsafe fn show_browser_menu(&mut self) {
@@ -731,7 +1117,69 @@ impl BrowserApp {
         let _ = AppendMenuW(hmenu, MF_STRING, 104, w!("History\tCtrl+H"));
         let _ = AppendMenuW(hmenu, MF_STRING, 105, w!("Downloads\tCtrl+J"));
         let _ = AppendMenuW(hmenu, MF_STRING, 106, w!("Bookmarks\tCtrl+Shift+O"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 107, w!("Profiles && Import..."));
+        if !self.profile.is_private {
+            let _ = AppendMenuW(hmenu, MF_STRING, 107, w!("Profiles..."));
+        }
+
+        // Workspaces submenu (hidden in Private mode)
+        let mut ws_sub = None;
+        let workspaces = self.tabs.workspaces().to_vec();
+        if !self.profile.is_private {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, ws) in workspaces.iter().enumerate() {
+                    let lbl = if ws.id == self.tabs.active_workspace_id() {
+                        format!("✓ {} {}", ws.icon, ws.name)
+                    } else {
+                        format!("   {} {}", ws.icon, ws.name)
+                    };
+                    let wide: Vec<u16> = lbl.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        6100 + i,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(sub, MF_STRING, 6001, w!("Create Workspace..."));
+                let _ = AppendMenuW(sub, MF_STRING, 6002, w!("Rename Current Workspace..."));
+                let _ = AppendMenuW(sub, MF_STRING, 6003, w!("Cycle Workspace Color"));
+                if workspaces.len() > 1 {
+                    if let Ok(move_sub) = CreatePopupMenu() {
+                        for (i, ws) in workspaces.iter().enumerate() {
+                            if ws.id != self.tabs.active_workspace_id() {
+                                let wide: Vec<u16> = ws
+                                    .name
+                                    .encode_utf16()
+                                    .chain(std::iter::once(0))
+                                    .collect();
+                                let _ = AppendMenuW(
+                                    move_sub,
+                                    MF_STRING,
+                                    6200 + i,
+                                    windows::core::PCWSTR(wide.as_ptr()),
+                                );
+                            }
+                        }
+                        let _ = AppendMenuW(
+                            sub,
+                            windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
+                            move_sub.0 as usize,
+                            w!("Move Active Tab to Workspace"),
+                        );
+                    }
+                    let _ = AppendMenuW(sub, MF_STRING, 6004, w!("Delete Current Workspace..."));
+                }
+                let _ = AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
+                    sub.0 as usize,
+                    w!("Workspaces"),
+                );
+                ws_sub = Some(sub);
+            }
+        }
+
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(hmenu, MF_STRING, 108, w!("Zoom In\tCtrl++"));
         let _ = AppendMenuW(hmenu, MF_STRING, 109, w!("Zoom Out\tCtrl+-"));
@@ -758,6 +1206,9 @@ impl BrowserApp {
             self.hwnd,
             None,
         );
+        if let Some(sub) = ws_sub {
+            let _ = DestroyMenu(sub);
+        }
         let _ = DestroyMenu(hmenu);
 
         match cmd.0 {
@@ -767,7 +1218,7 @@ impl BrowserApp {
             104 => self.open_or_switch_manager(ManagerTab::History),
             105 => self.open_or_switch_manager(ManagerTab::Downloads),
             106 => self.open_or_switch_manager(ManagerTab::Bookmarks),
-            107 => self.open_or_switch_manager(ManagerTab::ProfilesAndImport),
+            107 => self.open_internal_page("profiles"),
             108 => {
                 if let Some(t) = self.tabs.active_tab() {
                     let z = self.webview.get_zoom(t.id) + 0.1;
@@ -815,6 +1266,99 @@ impl BrowserApp {
                     LPARAM(0),
                 );
             }
+            6001 => {
+                let idx = self.tabs.workspaces().len();
+                if let Some(name) = prompt_text_dialog(
+                    self.hwnd,
+                    "Create Workspace",
+                    "Workspace name:",
+                    &format!("Workspace {}", idx + 1),
+                    self.palette,
+                    self.font,
+                ) {
+                    if !name.trim().is_empty() {
+                        let ws_id = self.tabs.create_workspace(
+                            name.trim().to_string(),
+                            WORKSPACE_ICONS[idx % WORKSPACE_ICONS.len()].to_string(),
+                            ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].rgb,
+                        );
+                        self.tabs.switch_workspace(ws_id, now_ms());
+                        self.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true);
+                    }
+                }
+            }
+            6002 => {
+                let cur_id = self.tabs.active_workspace_id();
+                let cur_name = workspaces
+                    .iter()
+                    .find(|w| w.id == cur_id)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
+                if let Some(new_name) = prompt_text_dialog(
+                    self.hwnd,
+                    "Rename Workspace",
+                    "Workspace name:",
+                    &cur_name,
+                    self.palette,
+                    self.font,
+                ) {
+                    if self.tabs.rename_workspace(cur_id, new_name) {
+                        self.relayout();
+                    }
+                }
+            }
+            6003 => {
+                let cur_id = self.tabs.active_workspace_id();
+                let cur_col = workspaces
+                    .iter()
+                    .find(|w| w.id == cur_id)
+                    .map(|w| w.color_rgb)
+                    .unwrap_or(ACCENT_PRESETS[0].rgb);
+                let idx = ACCENT_PRESETS
+                    .iter()
+                    .position(|a| a.rgb == cur_col)
+                    .unwrap_or(0);
+                let next_col = ACCENT_PRESETS[(idx + 1) % ACCENT_PRESETS.len()].rgb;
+                self.tabs.set_workspace_color(cur_id, next_col);
+                self.relayout();
+            }
+            6004 => {
+                let cur_id = self.tabs.active_workspace_id();
+                let res = MessageBoxW(
+                    self.hwnd,
+                    w!("Delete the current workspace? Its tabs will move to the primary workspace."),
+                    w!("Delete Workspace"),
+                    MB_YESNO | MB_ICONWARNING,
+                );
+                if res == IDYES {
+                    self.tabs.delete_workspace(cur_id);
+                    if let Some(idx) = self.tabs.active_index() {
+                        self.activate_tab(idx);
+                    } else {
+                        self.relayout();
+                    }
+                }
+            }
+            id if (6100..6200).contains(&id) => {
+                if let Some(ws) = workspaces.get((id - 6100) as usize) {
+                    if self.tabs.switch_workspace(ws.id, now_ms()).is_some() {
+                        if let Some(idx) = self.tabs.active_index() {
+                            self.activate_tab(idx);
+                        }
+                    } else {
+                        self.relayout();
+                    }
+                }
+            }
+            id if id >= 6200 => {
+                if let Some(ws) = workspaces.get((id - 6200) as usize) {
+                    if let Some(tab) = self.tabs.active_tab() {
+                        let tid = tab.id;
+                        self.tabs.move_tab_to_workspace(tid, ws.id);
+                        self.relayout();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -840,6 +1384,42 @@ impl BrowserApp {
         let _ = AppendMenuW(hmenu, MF_STRING, 202, pin_lbl);
         let _ = AppendMenuW(hmenu, MF_STRING, 203, mute_lbl);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+
+        // Tab group actions
+        let _ = AppendMenuW(hmenu, MF_STRING, 210, w!("Add Tab to New Group..."));
+        let groups: Vec<_> = self
+            .tabs
+            .groups()
+            .iter()
+            .filter(|g| g.workspace_id == tab.workspace_id)
+            .cloned()
+            .collect();
+        let mut add_grp_sub = None;
+        if !groups.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, g) in groups.iter().enumerate() {
+                    let wide: Vec<u16> = g.label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = AppendMenuW(
+                        sub,
+                        MF_STRING,
+                        2300 + i,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                    );
+                }
+                let _ = AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
+                    sub.0 as usize,
+                    w!("Add Tab to Existing Group"),
+                );
+                add_grp_sub = Some(sub);
+            }
+        }
+        if tab.group_id.is_some() {
+            let _ = AppendMenuW(hmenu, MF_STRING, 211, w!("Remove from Group"));
+        }
+
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(hmenu, MF_STRING, 204, w!("Close Other Tabs"));
         let _ = AppendMenuW(hmenu, MF_STRING, 205, w!("Close Tabs to the Right"));
         let _ = AppendMenuW(hmenu, MF_STRING, 206, w!("Close Tab"));
@@ -855,6 +1435,9 @@ impl BrowserApp {
             self.hwnd,
             None,
         );
+        if let Some(sub) = add_grp_sub {
+            let _ = DestroyMenu(sub);
+        }
         let _ = DestroyMenu(hmenu);
 
         match cmd.0 {
@@ -871,6 +1454,37 @@ impl BrowserApp {
                     self.muted_tabs.remove(&tab.id);
                 }
                 self.webview.set_muted(tab.id, next_muted);
+            }
+            210 => {
+                let idx = self.tabs.groups().len();
+                let default_lbl = format!("Group {}", idx + 1);
+                if let Some(name) = prompt_text_dialog(
+                    self.hwnd,
+                    "New Tab Group",
+                    "Group name:",
+                    &default_lbl,
+                    self.palette,
+                    self.font,
+                ) {
+                    if !name.trim().is_empty() {
+                        let gid = self.tabs.create_group(
+                            name.trim().to_string(),
+                            ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].rgb,
+                        );
+                        self.tabs.move_tab_to_group(tab.id, Some(gid));
+                        self.relayout();
+                    }
+                }
+            }
+            211 => {
+                self.tabs.move_tab_to_group(tab.id, None);
+                self.relayout();
+            }
+            id if id >= 2300 => {
+                if let Some(g) = groups.get((id - 2300) as usize) {
+                    self.tabs.move_tab_to_group(tab.id, Some(g.id));
+                    self.relayout();
+                }
             }
             204 => {
                 let ids: Vec<TabId> = self
@@ -901,6 +1515,92 @@ impl BrowserApp {
                 }
             }
             206 => self.close_tab_at(tab_idx),
+            _ => {}
+        }
+    }
+
+    unsafe fn show_group_context_menu(&mut self, gid: TabGroupId, x: i32, y: i32) {
+        let Some(group) = self.tabs.group(gid).cloned() else {
+            return;
+        };
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let collapse_lbl = if group.collapsed {
+            w!("Expand Group")
+        } else {
+            w!("Collapse Group")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, 301, collapse_lbl);
+        let _ = AppendMenuW(hmenu, MF_STRING, 302, w!("Rename Group..."));
+        let _ = AppendMenuW(hmenu, MF_STRING, 303, w!("Cycle Group Color"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 304, w!("Move Group Left"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 305, w!("Move Group Right"));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 306, w!("Ungroup Tabs"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 307, w!("Close Group"));
+
+        let mut pt = POINT { x, y };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+
+        match cmd.0 {
+            301 => {
+                self.tabs.toggle_group_collapsed(gid);
+                self.relayout();
+            }
+            302 => {
+                if let Some(new_name) = prompt_text_dialog(
+                    self.hwnd,
+                    "Rename Tab Group",
+                    "Group name:",
+                    &group.label,
+                    self.palette,
+                    self.font,
+                ) {
+                    if self.tabs.rename_group(gid, new_name) {
+                        self.relayout();
+                    }
+                }
+            }
+            303 => {
+                let idx = ACCENT_PRESETS
+                    .iter()
+                    .position(|a| a.rgb == group.color_rgb)
+                    .unwrap_or(0);
+                let next_col = ACCENT_PRESETS[(idx + 1) % ACCENT_PRESETS.len()].rgb;
+                self.tabs.set_group_color(gid, next_col);
+                self.relayout();
+            }
+            304 => {
+                self.tabs.move_group_step(gid, false);
+                self.relayout();
+            }
+            305 => {
+                self.tabs.move_group_step(gid, true);
+                self.relayout();
+            }
+            306 => {
+                self.tabs.ungroup(gid);
+                self.relayout();
+            }
+            307 => {
+                let ids = self.tabs.group_tab_ids(gid);
+                for id in ids {
+                    if let Some(idx) = self.tabs.index_of(id) {
+                        self.close_tab_at(idx);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1086,7 +1786,9 @@ impl BrowserApp {
                         .tabs
                         .tabs()
                         .iter()
-                        .filter(|t| t.url != VELOCE_NEWTAB_URL)
+                        .filter(|t| {
+                            t.url != VELOCE_NEWTAB_URL && InternalPageKind::from_url(&t.url).is_none()
+                        })
                         .map(|t| (t.id, t.url.clone()))
                         .collect();
                     for (id, url) in to_init {
@@ -1103,7 +1805,7 @@ impl BrowserApp {
                 BrowserEvent::ControllerReady { tab_id, controller } => {
                     let bounds = self.web_bounds();
                     let visible = self.tabs.active_tab().map(|t| t.id) == Some(tab_id)
-                        && !self.is_showing_native_new_tab();
+                        && !self.is_showing_native_surface();
                     if self
                         .webview
                         .attach_controller(tab_id, controller, bounds, visible)
@@ -1253,21 +1955,20 @@ impl BrowserApp {
                         tab.active_downloads = tab.active_downloads.saturating_add(1);
                     }
                     self.webview.register_download(download_id, operation);
-                    self.downloads.insert(
-                        0,
-                        DownloadRecord {
-                            id: download_id,
-                            filename,
-                            source_url,
-                            target_path,
-                            bytes_received: 0,
-                            total_bytes,
-                            speed_bps: 0,
-                            status: DownloadStatus::InProgress,
-                            started_ms: now_ms(),
-                            is_executable_warning,
-                        },
-                    );
+                    let rec = DownloadRecord {
+                        id: download_id,
+                        filename,
+                        source_url,
+                        target_path,
+                        bytes_received: 0,
+                        total_bytes,
+                        speed_bps: 0,
+                        status: DownloadStatus::InProgress,
+                        started_ms: now_ms(),
+                        is_executable_warning,
+                    };
+                    self.storage.upsert_download_async(&rec, now_epoch_s());
+                    self.downloads.insert(0, rec);
                     needs_mgr = true;
                 }
                 BrowserEvent::DownloadProgress {
@@ -1295,6 +1996,7 @@ impl BrowserApp {
                 } => {
                     if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == download_id) {
                         dl.status = status;
+                        self.storage.upsert_download_async(dl, now_epoch_s());
                     }
                     if status != DownloadStatus::InProgress {
                         if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -1325,13 +2027,21 @@ impl BrowserApp {
         }
         if needs_mgr {
             self.refresh_manager_if_open();
+            if matches!(
+                self.active_internal_page(),
+                Some(InternalPageKind::Library(_))
+            ) {
+                self.refresh_internal_data();
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
         }
     }
 
     unsafe fn apply_settings_change(&mut self) {
-        self.palette = ThemePalette::resolve(
+        self.palette = ThemeManager::resolve(
             self.settings.current.theme_mode,
             self.settings.current.accent_rgb,
+            self.profile.is_private,
         );
         let old_font = self.font;
         self.font = BrowserApp::create_font(self.dpi, self.settings.current.density.font_size_dp());
@@ -1342,10 +2052,34 @@ impl BrowserApp {
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
         self.find_bar.update_theme(&self.palette);
+        self.webview
+            .set_preferred_color_scheme(self.settings.current.theme_mode);
+        self.webview
+            .set_search_engine(self.settings.current.search_engine);
         self.webview.apply_privacy_settings(
             self.settings.current.password_autosave_enabled,
             self.settings.current.general_autofill_enabled,
         );
+        if let Some(ref sw) = self.settings_win {
+            sw.sync(
+                self.settings.current.clone(),
+                self.tabs.workspaces().to_vec(),
+                self.palette,
+            );
+        }
+        if self.task_manager.is_some() {
+            let snap = self.build_task_manager_snapshot();
+            if let Some(ref tm) = self.task_manager {
+                tm.update_snapshot(snap, self.palette);
+            }
+        }
+        if self.shield_win.is_some() {
+            let snap = self.build_shield_snapshot();
+            if let Some(ref shw) = self.shield_win {
+                shw.update(snap, self.palette);
+            }
+        }
+        self.refresh_manager_if_open();
         self.settings.mark_dirty(now_ms());
         self.relayout();
 
@@ -1743,6 +2477,7 @@ impl BrowserApp {
             }
             ManagerAction::RemoveDownload(id) => {
                 self.downloads.retain(|d| d.id != id);
+                self.storage.delete_download_by_id(id);
             }
             ManagerAction::CreateProfile => {
                 let n = self.profile_registry.profiles.len() + 1;
@@ -2008,8 +2743,11 @@ pub fn run_browser(
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
-        let palette =
-            ThemePalette::resolve(initial_settings.theme_mode, initial_settings.accent_rgb);
+        let palette = ThemeManager::resolve(
+            initial_settings.theme_mode,
+            initial_settings.accent_rgb,
+            profile.is_private,
+        );
 
         let mut omnibox = Omnibox::create(hwnd, font)?;
         omnibox.update_theme(&palette);
@@ -2085,6 +2823,9 @@ pub fn run_browser(
             Arc::clone(&shield),
             Arc::clone(&permissions),
         );
+        let mut webview = webview;
+        webview.set_preferred_color_scheme(initial_settings.theme_mode);
+        webview.set_search_engine(initial_settings.search_engine);
         let _ = webview.init_environment(&profile.webview_user_data_dir);
 
         let profile_registry = ProfileRegistry::default();
@@ -2098,6 +2839,7 @@ pub fn run_browser(
             &bookmarks_cache,
             0,
             false,
+            profile.is_private,
         );
 
         let app = Box::new(BrowserApp {
@@ -2123,6 +2865,8 @@ pub fn run_browser(
             find_bar,
             chrome_layout,
             new_tab_layout: None,
+            internal_state: InternalPageState::default(),
+            internal_search_focused: false,
             d2d,
             motion,
             anim_timer_active: false,
@@ -2277,6 +3021,7 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1) as u32;
             let h = (rc.bottom - rc.top).max(1) as u32;
+            let active_internal = app.active_internal_page();
             if let Some(ref mut d2d) = app.d2d {
                 d2d.resize(w, h);
             }
@@ -2306,6 +3051,7 @@ unsafe extern "system" fn wnd_proc(
             let st_time = windows::Win32::System::SystemInformation::GetLocalTime();
             let clock_str = format!("{:02}:{:02}", st_time.wHour, st_time.wMinute);
 
+            let active_internal = app.active_internal_page();
             if let Some(ref mut d2d) = app.d2d {
                 if d2d.begin_draw(hwnd, w, h) {
                     paint_chrome_d2d(
@@ -2337,8 +3083,29 @@ unsafe extern "system" fn wnd_proc(
                             &clock_str,
                             &mut app.wallpaper,
                             app.profile.is_private,
+                            app.settings.current.search_engine.label(),
                             &app.motion,
                             now,
+                        );
+                    } else if let Some(kind) = active_internal {
+                        let area = RECT {
+                            left: app.chrome_layout.sidebar_width,
+                            top: app.chrome_layout.top_chrome_height,
+                            right: w as i32,
+                            bottom: h as i32,
+                        };
+                        let settings_snap = app.settings.current.clone();
+                        let workspaces_snap = app.tabs.workspaces().to_vec();
+                        paint_internal_page_d2d(
+                            d2d,
+                            kind,
+                            area,
+                            app.dpi,
+                            &app.palette,
+                            &settings_snap,
+                            &workspaces_snap,
+                            app.profile.is_private,
+                            &mut app.internal_state,
                         );
                     }
                     d2d.end_draw();
@@ -2476,6 +3243,22 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 FindHit::None => {}
+            }
+
+            if app.active_internal_page().is_some() {
+                if let Some(act) = hit_test_internal_page(&app.internal_state, x, y) {
+                    app.handle_internal_action(act);
+                    return LRESULT(0);
+                }
+                app.internal_search_focused = false;
+            }
+
+            if app.active_internal_page().is_some() {
+                if let Some(act) = hit_test_internal_page(&app.internal_state, x, y) {
+                    app.handle_internal_action(act);
+                    return LRESULT(0);
+                }
+                app.internal_search_focused = false;
             }
 
             if let Some(ref ntp) = app.new_tab_layout {
@@ -2622,7 +3405,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ChromeHit::TaskManager => app.open_or_focus_task_manager(),
-                ChromeHit::Profile => app.open_or_switch_manager(ManagerTab::ProfilesAndImport),
+                ChromeHit::Profile => {
+                    if !app.profile.is_private {
+                        app.show_profile_menu();
+                    }
+                }
                 ChromeHit::Fullscreen => app.toggle_fullscreen(),
                 ChromeHit::Settings => app.open_or_focus_settings(),
                 ChromeHit::Menu => app.show_browser_menu(),
@@ -2681,8 +3468,14 @@ unsafe extern "system" fn wnd_proc(
                 }
                 FindHit::None => {}
             }
-            if let ChromeHit::Tab(i) | ChromeHit::TabClose(i) = app.chrome_layout.hit_test(x, y) {
-                app.show_tab_context_menu(i, x, y);
+            match app.chrome_layout.hit_test(x, y) {
+                ChromeHit::Tab(i) | ChromeHit::TabClose(i) => {
+                    app.show_tab_context_menu(i, x, y);
+                }
+                ChromeHit::GroupHeader(gid) => {
+                    app.show_group_context_menu(gid, x, y);
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -2734,6 +3527,60 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
+            if app.internal_search_focused {
+                if let Some(kind) = app.active_internal_page() {
+                    let ch = char::from_u32(wparam.0 as u32);
+                    let target = match kind {
+                        InternalPageKind::Settings => &mut app.internal_state.settings_search,
+                        InternalPageKind::Library(_) => &mut app.internal_state.library_search,
+                        InternalPageKind::Profiles => &mut app.internal_state.library_search,
+                    };
+                    match wparam.0 as u32 {
+                        0x08 => {
+                            target.pop();
+                        }
+                        0x1B => {
+                            target.clear();
+                            app.internal_search_focused = false;
+                        }
+                        _ => {
+                            if let Some(c) = ch {
+                                if !c.is_control() {
+                                    target.push(c);
+                                }
+                            }
+                        }
+                    }
+                    if matches!(kind, InternalPageKind::Library(_)) {
+                        app.refresh_internal_data();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL => {
+            if let Some(kind) = app.active_internal_page() {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                let step = -delta / 3;
+                match kind {
+                    InternalPageKind::Settings => {
+                        app.internal_state.settings_scroll =
+                            (app.internal_state.settings_scroll + step).max(0);
+                    }
+                    InternalPageKind::Library(_) => {
+                        app.internal_state.library_scroll =
+                            (app.internal_state.library_scroll + step).max(0);
+                    }
+                    InternalPageKind::Profiles => {}
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             app.dpi = new_dpi.max(96);
@@ -2758,12 +3605,36 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            app.palette = ThemePalette::resolve(
+            app.palette = ThemeManager::resolve(
                 app.settings.current.theme_mode,
                 app.settings.current.accent_rgb,
+                app.profile.is_private,
             );
             app.apply_dwm_theme();
             app.omnibox.update_theme(&app.palette);
+            app.find_bar.update_theme(&app.palette);
+            app.webview
+                .set_preferred_color_scheme(app.settings.current.theme_mode);
+            if let Some(ref sw) = app.settings_win {
+                sw.sync(
+                    app.settings.current.clone(),
+                    app.tabs.workspaces().to_vec(),
+                    app.palette,
+                );
+            }
+            if app.task_manager.is_some() {
+                let snap = app.build_task_manager_snapshot();
+                if let Some(ref tm) = app.task_manager {
+                    tm.update_snapshot(snap, app.palette);
+                }
+            }
+            if app.shield_win.is_some() {
+                let snap = app.build_shield_snapshot();
+                if let Some(ref shw) = app.shield_win {
+                    shw.update(snap, app.palette);
+                }
+            }
+            app.refresh_manager_if_open();
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -2942,13 +3813,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_POST_INIT => {
             app.profile_registry = ProfileRegistry::load_or_default(&app.profile.profiles_root);
+            if !app.profile.is_private {
+                if let Ok(saved_dls) = app.storage.query_downloads_checked("", 100, 0) {
+                    app.downloads = saved_dls;
+                }
+            }
             if app.settings.current.show_bookmarks_bar {
                 app.bookmarks_cache = app.storage.list_bookmarks(10);
             }
             if !app.profile.is_private && app.settings.current.new_tab.show_frequent {
                 app.frequent_cache = app.storage.frequent_sites(4);
             }
+            if app.active_internal_page().is_some() {
+                app.refresh_internal_data();
+            }
             app.relayout();
+            app.sync_omnibox_and_title();
             LRESULT(0)
         }
         WM_CLOSE => {

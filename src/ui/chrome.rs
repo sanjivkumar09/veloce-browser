@@ -100,6 +100,7 @@ impl ChromeLayout {
         bookmarks: &[BookmarkEntry],
         tab_scroll_offset: usize,
         fullscreen: bool,
+        is_private: bool,
     ) -> Self {
         let mut layout = Self {
             dpi,
@@ -169,17 +170,21 @@ impl ChromeLayout {
             let ws_w = scale_px(84, dpi);
 
             let mut x = pad;
-            for ws in tab_mgr.workspaces().iter().take(4) {
-                layout.workspace_pills.push((
-                    ws.id,
-                    RECT {
-                        left: x,
-                        top: scale_px(4, dpi),
-                        right: x + ws_w,
-                        bottom: tab_strip_h - scale_px(4, dpi),
-                    },
-                ));
-                x += ws_w + scale_px(4, dpi);
+            let show_ws = !is_private
+                && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
+            if show_ws {
+                for ws in tab_mgr.workspaces().iter().take(4) {
+                    layout.workspace_pills.push((
+                        ws.id,
+                        RECT {
+                            left: x,
+                            top: scale_px(4, dpi),
+                            right: x + ws_w,
+                            bottom: tab_strip_h - scale_px(4, dpi),
+                        },
+                    ));
+                    x += ws_w + scale_px(4, dpi);
+                }
             }
 
             let cap_w = scale_px(42, dpi);
@@ -216,12 +221,29 @@ impl ChromeLayout {
 
             let mut cur_x = tabs_start;
             let mut overflow = false;
+            let mut seen_groups: Vec<TabGroupId> = Vec::new();
             for &tab_idx in visible_indices.iter().skip(tab_scroll_offset) {
                 let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
                     continue;
                 };
                 if let Some(gid) = tab.group_id {
                     if let Some(g) = tab_mgr.group(gid) {
+                        if !seen_groups.contains(&gid) {
+                            seen_groups.push(gid);
+                            let gw = scale_px(82, dpi);
+                            if cur_x + gw <= tabs_end {
+                                layout.group_headers.push((
+                                    gid,
+                                    RECT {
+                                        left: cur_x,
+                                        top: tab_top + scale_px(2, dpi),
+                                        right: cur_x + gw - scale_px(4, dpi),
+                                        bottom: tab_strip_h - scale_px(2, dpi),
+                                    },
+                                ));
+                                cur_x += gw;
+                            }
+                        }
                         if g.collapsed && tab_mgr.active_index() != Some(tab_idx) {
                             continue;
                         }
@@ -306,7 +328,9 @@ impl ChromeLayout {
             };
             sy += mode_h + scale_px(8, dpi);
 
-            if settings.sidebar_mode == SidebarMode::Expanded {
+            let show_ws = !is_private
+                && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
+            if settings.sidebar_mode == SidebarMode::Expanded && show_ws {
                 let pill_h = scale_px(24, dpi);
                 let count = tab_mgr.workspaces().len().clamp(1, 3) as i32;
                 let pw = ((sw - pad * 2) - (count - 1) * scale_px(4, dpi)) / count;
@@ -440,28 +464,32 @@ impl ChromeLayout {
             };
             rx = width - cap_total - pad;
         }
-        let mut alloc_right = |enabled: bool| -> RECT {
+        let mut alloc_right_w = |enabled: bool, w: i32| -> RECT {
             if !enabled {
                 return RECT::default();
             }
             let r = RECT {
-                left: rx - btn_w,
+                left: rx - w,
                 top: btn_top,
                 right: rx,
                 bottom: btn_top + btn_h,
             };
-            rx -= btn_w + gap;
+            rx -= w + gap;
             r
         };
 
-        layout.menu_rect = alloc_right(true);
-        layout.settings_rect = alloc_right(true);
-        layout.fullscreen_rect = alloc_right(true);
-        layout.profile_rect = alloc_right(settings.show_profile_btn);
-        layout.task_manager_rect = alloc_right(settings.show_task_manager_btn);
-        layout.devtools_rect = alloc_right(settings.show_devtools_btn);
-        layout.downloads_rect = alloc_right(settings.show_downloads_btn);
-        layout.bookmark_rect = alloc_right(settings.show_bookmark_btn);
+        layout.menu_rect = alloc_right_w(true, btn_w);
+        layout.settings_rect = alloc_right_w(true, btn_w);
+        layout.fullscreen_rect = alloc_right_w(true, btn_w);
+        layout.profile_rect = if is_private {
+            alloc_right_w(true, scale_px(76, dpi))
+        } else {
+            alloc_right_w(settings.show_profile_btn, btn_w)
+        };
+        layout.task_manager_rect = alloc_right_w(settings.show_task_manager_btn, btn_w);
+        layout.devtools_rect = alloc_right_w(settings.show_devtools_btn, btn_w);
+        layout.downloads_rect = alloc_right_w(settings.show_downloads_btn, btn_w);
+        layout.bookmark_rect = alloc_right_w(settings.show_bookmark_btn, btn_w);
 
         let omni_left = layout.reload_rect.right + scale_px(8, dpi);
         let omni_right = (rx - scale_px(4, dpi)).max(omni_left + scale_px(80, dpi));
@@ -1590,11 +1618,7 @@ pub unsafe fn paint_chrome_d2d(
     }
     let dpi_s = (layout.dpi as f32 / 96.0).max(1.0);
     let corner = settings.density.corner_radius_dp() as f32 * dpi_s;
-    let strip_bg = if is_private {
-        rgb_to_colorref(0x161224)
-    } else {
-        palette.tab_strip_bg
-    };
+    let strip_bg = palette.tab_strip_bg;
 
     // 1. Tab strip / Sidebar background
     if layout.tab_strip_height > 0 {
@@ -2086,7 +2110,7 @@ pub unsafe fn paint_chrome_d2d(
             None,
         );
     }
-    if settings.show_profile_btn && layout.profile_rect.right > layout.profile_rect.left {
+    if (is_private || settings.show_profile_btn) && layout.profile_rect.right > layout.profile_rect.left {
         let hov = hover == ChromeHit::Profile;
         if is_private {
             d2d.fill_rounded_rect(layout.profile_rect, 7.0 * dpi_s, palette.accent, 0.22);

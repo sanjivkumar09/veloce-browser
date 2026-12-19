@@ -328,6 +328,7 @@ impl TabManager {
             self.tabs[new_active].last_active_ms = now_ms;
         }
 
+        self.cleanup_empty_groups();
         Some(removed)
     }
 
@@ -450,8 +451,97 @@ impl TabManager {
     }
 
     pub fn move_tab_to_group(&mut self, tab_id: TabId, group_id: Option<TabGroupId>) -> bool {
-        if let Some(t) = self.get_mut(tab_id) {
+        let ok = if let Some(t) = self.get_mut(tab_id) {
             t.group_id = group_id;
+            true
+        } else {
+            false
+        };
+        if ok {
+            self.cleanup_empty_groups();
+        }
+        ok
+    }
+
+    pub fn cleanup_empty_groups(&mut self) {
+        self.groups
+            .retain(|g| self.tabs.iter().any(|t| t.group_id == Some(g.id)));
+    }
+
+    pub fn rename_group(&mut self, id: TabGroupId, label: String) -> bool {
+        let trimmed = label.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.label = trimmed.to_string();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_group_color(&mut self, id: TabGroupId, color_rgb: u32) -> bool {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.color_rgb = color_rgb;
+            return true;
+        }
+        false
+    }
+
+    pub fn ungroup(&mut self, id: TabGroupId) {
+        for t in &mut self.tabs {
+            if t.group_id == Some(id) {
+                t.group_id = None;
+            }
+        }
+        self.groups.retain(|g| g.id != id);
+    }
+
+    pub fn group_tab_ids(&self, id: TabGroupId) -> Vec<TabId> {
+        self.tabs
+            .iter()
+            .filter(|t| t.group_id == Some(id))
+            .map(|t| t.id)
+            .collect()
+    }
+
+    pub fn move_group_step(&mut self, id: TabGroupId, forward: bool) -> bool {
+        let active_id = self.active_index.and_then(|i| self.tabs.get(i).map(|t| t.id));
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.group_id == Some(id))
+            .map(|(i, _)| i)
+            .collect();
+        if indices.is_empty() {
+            return false;
+        }
+        if forward {
+            let last = *indices.last().unwrap();
+            if last + 1 >= self.tabs.len() {
+                return false;
+            }
+            let next_tab = self.tabs.remove(last + 1);
+            self.tabs.insert(indices[0], next_tab);
+        } else {
+            let first = indices[0];
+            if first == 0 {
+                return false;
+            }
+            let prev_tab = self.tabs.remove(first - 1);
+            let insert_at = indices.last().unwrap();
+            self.tabs.insert(*insert_at, prev_tab);
+        }
+        if let Some(aid) = active_id {
+            self.active_index = self.index_of(aid);
+        }
+        true
+    }
+
+    pub fn set_workspace_color(&mut self, id: WorkspaceId, color_rgb: u32) -> bool {
+        if let Some(w) = self.workspaces.iter_mut().find(|w| w.id == id) {
+            w.color_rgb = color_rgb;
             return true;
         }
         false

@@ -1,6 +1,7 @@
 pub mod chrome;
 pub mod d2d;
 pub mod find_bar;
+pub mod internal_pages;
 pub mod manager_window;
 pub mod motion;
 pub mod new_tab;

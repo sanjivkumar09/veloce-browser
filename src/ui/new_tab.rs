@@ -163,6 +163,7 @@ impl NewTabLayout {
         cfg: &NewTabConfig,
         workspaces: &[Workspace],
         frequent: &[(String, String)],
+        is_private: bool,
     ) -> Self {
         let w = (area.right - area.left).max(200);
         let h = (area.bottom - area.top).max(200);
@@ -196,10 +197,13 @@ impl NewTabLayout {
             bottom: y + search_h,
         };
         y += search_h + scale_px(20, dpi);
+        if is_private {
+            y += scale_px(78, dpi);
+        }
 
         // Workspace pills (only when multiple workspaces exist, avoiding duplication with tab strip)
         let mut ws_pills = Vec::new();
-        if workspaces.len() > 1 {
+        if !is_private && workspaces.len() > 1 {
             let pill_w = scale_px(108, dpi);
             let pill_h = scale_px(28, dpi);
             let pill_gap = scale_px(8, dpi);
@@ -380,7 +384,12 @@ pub unsafe fn paint_new_tab(
 
     if cfg.show_clock {
         let st = windows::Win32::System::SystemInformation::GetLocalTime();
-        let clock = format!("{:02}:{:02}  —  Veloce", st.wHour, st.wMinute);
+        let clock = format!(
+            "{:02}:{:02}  —  {}",
+            st.wHour,
+            st.wMinute,
+            crate::core::branding::BRANDING.display_name
+        );
         let clock_rect = RECT {
             left: layout.area.left,
             top: layout.area.top + scale_px(48, dpi),
@@ -501,6 +510,7 @@ pub unsafe fn paint_new_tab_d2d(
     clock_str: &str,
     wallpapers: &mut WallpaperCache,
     is_private: bool,
+    search_engine_label: &str,
     motion: &MotionState,
     now: std::time::Instant,
 ) {
@@ -508,42 +518,73 @@ pub unsafe fn paint_new_tab_d2d(
     let ent = motion.ntp_entrance_t.value_at(now);
     let slide_y = ((1.0 - ent) * 14.0 * dpi_s) as i32;
 
-    if let Some(bg_rgb) = cfg.background_rgb {
+    if let Some(bg_rgb) = cfg.background_rgb.filter(|_| !is_private) {
         d2d.fill_rect(layout.area, rgb_to_colorref(bg_rgb), 1.0);
-    } else if is_private {
-        d2d.fill_linear_gradient_rect(
-            layout.area,
-            rgb_to_colorref(0x130F21),
-            rgb_to_colorref(0x1E1633),
-        );
     } else {
-        let (top_c, bot_c) = palette.ntp_gradient(cfg.style);
+        let (top_c, bot_c) = palette.ntp_gradient(if is_private {
+            crate::core::theme::NewTabStyle::Default
+        } else {
+            cfg.style
+        });
         d2d.fill_linear_gradient_rect(layout.area, top_c, bot_c);
     }
 
-    if let Some((bgra, bw, bh)) = wallpapers.get_or_load_bgra(cfg.wallpaper_path.as_deref()) {
-        d2d.draw_bgra_bitmap(0x7777_0001, bw, bh, bgra, layout.area, 1.0);
-        if cfg.wallpaper_dim > 0.01 {
-            d2d.fill_rect(
-                layout.area,
-                rgb_to_colorref(0x000000),
-                cfg.wallpaper_dim.clamp(0.0, 0.85),
-            );
+    if !is_private {
+        if let Some((bgra, bw, bh)) = wallpapers.get_or_load_bgra(cfg.wallpaper_path.as_deref()) {
+            d2d.draw_bgra_bitmap(0x7777_0001, bw, bh, bgra, layout.area, 1.0);
+            if cfg.wallpaper_dim > 0.01 {
+                d2d.fill_rect(
+                    layout.area,
+                    rgb_to_colorref(0x000000),
+                    cfg.wallpaper_dim.clamp(0.0, 0.85),
+                );
+            }
         }
     }
 
-    if cfg.show_brand && layout.brand_rect.right > layout.brand_rect.left {
+    if (cfg.show_brand || is_private) && layout.brand_rect.right > layout.brand_rect.left {
         let br = RECT {
             left: layout.brand_rect.left,
             top: layout.brand_rect.top + slide_y,
             right: layout.brand_rect.right,
             bottom: layout.brand_rect.bottom + slide_y,
         };
-        d2d.fill_rounded_rect(br, 10.0 * dpi_s, palette.accent, 0.16 * ent);
-        d2d.draw_icon(VectorIcon::VeloceLogo, br, palette.accent, ent, dpi_s);
+        d2d.fill_rounded_rect(br, 10.0 * dpi_s, palette.accent, 0.18 * ent);
+        d2d.draw_icon(
+            if is_private {
+                VectorIcon::Shield
+            } else {
+                VectorIcon::VeloceLogo
+            },
+            br,
+            palette.accent,
+            ent,
+            dpi_s,
+        );
     }
 
-    if cfg.show_clock {
+    if is_private {
+        let heading_top = if layout.brand_rect.right > layout.brand_rect.left {
+            layout.brand_rect.bottom + scale_px(6, dpi) + slide_y
+        } else {
+            layout.area.top + scale_px(44, dpi) + slide_y
+        };
+        let heading_r = RECT {
+            left: layout.area.left,
+            top: heading_top,
+            right: layout.area.right,
+            bottom: heading_top + scale_px(42, dpi),
+        };
+        d2d.draw_text_scaled(
+            "Private Browsing",
+            heading_r,
+            palette.text_primary,
+            ent,
+            TextStyle::Title,
+            TextAlign::Center,
+            dpi_s,
+        );
+    } else if cfg.show_clock {
         let clock_top = if cfg.show_brand {
             layout.brand_rect.bottom + scale_px(6, dpi) + slide_y
         } else {
@@ -587,12 +628,13 @@ pub unsafe fn paint_new_tab_d2d(
         right: sb.right - scale_px(18, dpi),
         bottom: sb.bottom,
     };
+    let search_prompt = if is_private {
+        format!("Private search with {search_engine_label} or enter web address...")
+    } else {
+        format!("Search with {search_engine_label} or enter address...")
+    };
     d2d.draw_text_scaled(
-        if is_private {
-            "Private search or enter web address..."
-        } else {
-            "Search the web or enter address..."
-        },
+        &search_prompt,
         prompt_r,
         palette.text_muted,
         ent,
@@ -601,7 +643,35 @@ pub unsafe fn paint_new_tab_d2d(
         dpi_s,
     );
 
-    for (ws_id, r) in &layout.ws_pills {
+    if is_private {
+        let info_w = (sb.right - sb.left).max(scale_px(320, dpi));
+        let info_r = RECT {
+            left: sb.left,
+            top: sb.bottom + scale_px(14, dpi),
+            right: sb.left + info_w,
+            bottom: sb.bottom + scale_px(76, dpi),
+        };
+        d2d.fill_rounded_rect(info_r, 10.0 * dpi_s, palette.card_bg, 0.86 * ent);
+        d2d.stroke_rounded_rect(info_r, 10.0 * dpi_s, palette.border_subtle, 0.85 * ent, 1.0);
+        let pad_in = scale_px(14, dpi);
+        d2d.draw_text_scaled(
+            "History, cookies, and site data are cleared when Private windows close. Your network or sites can still see activity.",
+            RECT {
+                left: info_r.left + pad_in,
+                top: info_r.top + scale_px(8, dpi),
+                right: info_r.right - pad_in,
+                bottom: info_r.bottom - scale_px(8, dpi),
+            },
+            palette.text_muted,
+            ent,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
+
+    if !is_private {
+        for (ws_id, r) in &layout.ws_pills {
         if let Some(ws) = workspaces.iter().find(|w| w.id == *ws_id) {
             let active = *ws_id == active_ws;
             let wr = RECT {
@@ -630,6 +700,7 @@ pub unsafe fn paint_new_tab_d2d(
                 dpi_s,
             );
         }
+    }
     }
 
     for (title, _, r) in &layout.shortcut_cards {
