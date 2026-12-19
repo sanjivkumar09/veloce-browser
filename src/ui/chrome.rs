@@ -534,8 +534,14 @@ impl ChromeLayout {
                 bottom: b_top + bookmarks_h,
             };
             let mut bx = pad;
-            let bw = scale_px(120, dpi);
-            for _ in bookmarks.iter().take(10) {
+            for bm in bookmarks.iter().take(12) {
+                let lbl = if bm.title.is_empty() {
+                    bm.url.as_str()
+                } else {
+                    bm.title.as_str()
+                };
+                let est_dp = (lbl.chars().count().min(22) as i32 * 7 + 38).clamp(72, 180);
+                let bw = scale_px(est_dp, dpi);
                 if bx + bw > width - pad {
                     break;
                 }
@@ -2235,7 +2241,57 @@ pub unsafe fn paint_chrome_d2d(
         true,
     );
 
-    // Subtle bottom hairline separating chrome from page content
+    // 9. Optional Bookmarks Bar
+    if layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top {
+        d2d.fill_rect(layout.bookmarks_bar_rect, palette.toolbar_bg, 1.0);
+        for (i, r) in layout.bookmark_item_rects.iter().enumerate() {
+            if let Some(bm) = bookmarks.get(i) {
+                let is_hov = hover == ChromeHit::BookmarkBarItem(i);
+                if is_hov {
+                    d2d.fill_rounded_rect(*r, 6.0 * dpi_s, palette.tab_hover_bg, 1.0);
+                }
+                let ic_sz = scale_px(14, layout.dpi);
+                let ic_r = RECT {
+                    left: r.left + scale_px(7, layout.dpi),
+                    top: r.top + ((r.bottom - r.top) - ic_sz) / 2,
+                    right: r.left + scale_px(7, layout.dpi) + ic_sz,
+                    bottom: r.top + ((r.bottom - r.top) + ic_sz) / 2,
+                };
+                d2d.draw_icon(
+                    VectorIcon::Globe,
+                    ic_r,
+                    if is_hov {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    },
+                    0.85,
+                    dpi_s * 0.72,
+                );
+                let lbl = if bm.title.is_empty() {
+                    &bm.url
+                } else {
+                    &bm.title
+                };
+                d2d.draw_text_scaled(
+                    lbl,
+                    RECT {
+                        left: ic_r.right + scale_px(6, layout.dpi),
+                        top: r.top,
+                        right: r.right - scale_px(8, layout.dpi),
+                        bottom: r.bottom,
+                    },
+                    palette.text_primary,
+                    0.92,
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    dpi_s,
+                );
+            }
+        }
+    }
+
+    // Subtle bottom hairline separating chrome (and bookmarks bar) from page content
     if layout.top_chrome_height > 0 {
         let line_y = (layout.top_chrome_height - 1) as f32;
         d2d.draw_line(
@@ -2247,37 +2303,6 @@ pub unsafe fn paint_chrome_d2d(
             0.55,
             1.0,
         );
-    }
-
-    // 9. Optional Bookmarks Bar
-    if layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top {
-        d2d.fill_rect(layout.bookmarks_bar_rect, palette.toolbar_bg, 1.0);
-        for (i, r) in layout.bookmark_item_rects.iter().enumerate() {
-            if let Some(bm) = bookmarks.get(i) {
-                if hover == ChromeHit::BookmarkBarItem(i) {
-                    d2d.fill_rounded_rect(*r, 6.0 * dpi_s, palette.tab_hover_bg, 1.0);
-                }
-                let lbl = if bm.title.is_empty() {
-                    &bm.url
-                } else {
-                    &bm.title
-                };
-                d2d.draw_text_scaled(
-                    lbl,
-                    RECT {
-                        left: r.left + scale_px(8, layout.dpi),
-                        top: r.top,
-                        right: r.right - scale_px(8, layout.dpi),
-                        bottom: r.bottom,
-                    },
-                    palette.text_primary,
-                    0.9,
-                    TextStyle::Caption,
-                    TextAlign::Left,
-                    dpi_s,
-                );
-            }
-        }
     }
 
     // 10. Bottom separator + animated loading bar

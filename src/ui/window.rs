@@ -3919,6 +3919,12 @@ unsafe extern "system" fn wnd_proc(
                 if new_sc_hov != app.ntp_hover_shortcut || new_fq_hov != app.ntp_hover_frequent {
                     app.ntp_hover_shortcut = new_sc_hov;
                     app.ntp_hover_frequent = new_fq_hov;
+                    app.motion.trigger_ntp_hover(
+                        new_sc_hov.is_some() || new_fq_hov.is_some(),
+                        app.settings.current.motion_intensity,
+                        Instant::now(),
+                    );
+                    app.ensure_anim_timer();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 let hit = app.chrome_layout.hit_test(x, y);
@@ -3950,6 +3956,12 @@ unsafe extern "system" fn wnd_proc(
             if app.ntp_hover_shortcut.is_some() || app.ntp_hover_frequent.is_some() {
                 app.ntp_hover_shortcut = None;
                 app.ntp_hover_frequent = None;
+                app.motion.trigger_ntp_hover(
+                    false,
+                    app.settings.current.motion_intensity,
+                    Instant::now(),
+                );
+                app.ensure_anim_timer();
                 let _ = InvalidateRect(hwnd, None, false);
             }
             if app.hover != ChromeHit::None || app.pressed_hit.is_some() {
@@ -4533,6 +4545,7 @@ unsafe extern "system" fn wnd_proc(
             } else if wparam.0 == TIMER_ANIMATION {
                 let now_inst = Instant::now();
                 if app.motion.ntp_entrance_t.is_active(now_inst)
+                    || app.motion.ntp_hover_t.is_active(now_inst)
                     || app.motion.theme_t.is_active(now_inst)
                 {
                     let _ = InvalidateRect(hwnd, None, false);

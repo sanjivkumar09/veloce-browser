@@ -295,7 +295,8 @@ impl NewTabLayout {
         let w = (area.right - area.left).max(200);
         let h = (area.bottom - area.top).max(200);
         let cx = area.left + w / 2;
-        let mut y = area.top + scale_px(48, dpi);
+        let top_margin = ((h - scale_px(420, dpi)) * 32 / 100).max(scale_px(44, dpi));
+        let mut y = area.top + top_margin;
 
         let brand_rect = if cfg.show_brand {
             let sz = scale_px(36, dpi);
@@ -699,7 +700,19 @@ pub unsafe fn paint_new_tab_d2d(
 ) {
     let dpi_s = (dpi as f32 / 96.0).max(1.0);
     let ent = motion.ntp_entrance_t.value_at(now);
-    let slide_y = ((1.0 - ent) * 14.0 * dpi_s) as i32;
+    let hover_t = motion.ntp_hover_t.value_at(now);
+    let stagger = |start: f32, span: f32| -> f32 {
+        let p = ((ent - start) / span).clamp(0.0, 1.0);
+        1.0 - (1.0 - p).powi(3)
+    };
+    let t_brand = stagger(0.0, 0.55);
+    let t_search = stagger(0.10, 0.55);
+    let t_cards = stagger(0.22, 0.60);
+    let t_freq = stagger(0.35, 0.65);
+    let slide_brand = ((1.0 - t_brand) * 14.0 * dpi_s) as i32;
+    let slide_y = ((1.0 - t_search) * 16.0 * dpi_s) as i32;
+    let slide_cards = ((1.0 - t_cards) * 20.0 * dpi_s) as i32;
+    let slide_freq = ((1.0 - t_freq) * 22.0 * dpi_s) as i32;
 
     if let Some(bg_rgb) = cfg.background_rgb.filter(|_| !is_private) {
         d2d.fill_rect(layout.area, rgb_to_colorref(bg_rgb), 1.0);
@@ -724,8 +737,29 @@ pub unsafe fn paint_new_tab_d2d(
                     cfg.wallpaper_dim.clamp(0.0, 0.85),
                 );
             }
+        } else {
+            // Subtle ambient focal stage when using solid/gradient canvas
+            let halo_w =
+                scale_px(760, dpi).min((layout.area.right - layout.area.left) - scale_px(32, dpi));
+            let halo_h = scale_px(360, dpi);
+            let hcx = (layout.area.left + layout.area.right) / 2;
+            let hcy = layout.search_box.top + scale_px(40, dpi);
+            d2d.fill_rounded_rect(
+                RECT {
+                    left: hcx - halo_w / 2,
+                    top: (hcy - halo_h / 2).max(layout.area.top + scale_px(16, dpi)),
+                    right: hcx + halo_w / 2,
+                    bottom: hcy + halo_h / 2,
+                },
+                32.0 * dpi_s,
+                palette.accent,
+                0.045 * t_brand,
+            );
         }
     }
+
+    let ent = t_brand;
+    let slide_y = slide_brand;
 
     if (cfg.show_brand || is_private) && layout.brand_rect.right > layout.brand_rect.left {
         if is_private {
@@ -824,12 +858,12 @@ pub unsafe fn paint_new_tab_d2d(
 
     let sb = RECT {
         left: layout.search_box.left,
-        top: layout.search_box.top + slide_y,
+        top: layout.search_box.top + ((1.0 - t_search) * 16.0 * dpi_s) as i32,
         right: layout.search_box.right,
-        bottom: layout.search_box.bottom + slide_y,
+        bottom: layout.search_box.bottom + ((1.0 - t_search) * 16.0 * dpi_s) as i32,
     };
-    d2d.fill_rounded_rect(sb, 23.0 * dpi_s, palette.surface_elevated, 0.96 * ent);
-    d2d.stroke_rounded_rect(sb, 23.0 * dpi_s, palette.omnibox_border, ent, 1.0);
+    d2d.fill_rounded_rect(sb, 23.0 * dpi_s, palette.surface_elevated, 0.96 * t_search);
+    d2d.stroke_rounded_rect(sb, 23.0 * dpi_s, palette.omnibox_border, t_search, 1.0);
     let icon_r = RECT {
         left: sb.left + scale_px(14, dpi),
         top: sb.top,
@@ -923,11 +957,16 @@ pub unsafe fn paint_new_tab_d2d(
 
     for (idx, (title, _, r)) in layout.shortcut_cards.iter().enumerate() {
         let is_hovered = hovered_shortcut == Some(idx);
+        let lift = if is_hovered {
+            (hover_t * 3.0 * dpi_s).round() as i32
+        } else {
+            0
+        };
         let cr = RECT {
             left: r.left,
-            top: r.top + slide_y,
+            top: r.top + slide_cards - lift,
             right: r.right,
-            bottom: r.bottom + slide_y,
+            bottom: r.bottom + slide_cards - lift,
         };
         let bg = if is_hovered {
             palette.surface_elevated
@@ -941,22 +980,34 @@ pub unsafe fn paint_new_tab_d2d(
         };
         d2d.fill_rounded_rect(
             cr,
-            10.0 * dpi_s,
+            12.0 * dpi_s,
             bg,
-            if is_hovered { 0.98 } else { 0.94 } * ent,
+            if is_hovered { 0.99 } else { 0.95 } * t_cards,
         );
-        d2d.stroke_rounded_rect(cr, 10.0 * dpi_s, border, 0.9 * ent, 1.0);
+        d2d.stroke_rounded_rect(cr, 12.0 * dpi_s, border, 0.9 * t_cards, 1.0);
 
-        let badge_sz = scale_px(30, dpi);
+        let badge_sz = scale_px(32, dpi);
         let bx = cr.left + ((cr.right - cr.left) - badge_sz) / 2;
-        let by = cr.top + scale_px(10, dpi);
+        let by = cr.top + scale_px(9, dpi);
         let badge = RECT {
             left: bx,
             top: by,
             right: bx + badge_sz,
             bottom: by + badge_sz,
         };
-        d2d.fill_rounded_rect(badge, (badge_sz as f32) * 0.5, palette.surface_subtle, ent);
+        d2d.fill_rounded_rect(
+            badge,
+            (badge_sz as f32) * 0.5,
+            palette.accent,
+            if is_hovered { 0.24 } else { 0.14 } * t_cards,
+        );
+        d2d.stroke_rounded_rect(
+            badge,
+            (badge_sz as f32) * 0.5,
+            palette.accent,
+            0.35 * t_cards,
+            1.0,
+        );
         let mono = title
             .chars()
             .next()
@@ -967,7 +1018,7 @@ pub unsafe fn paint_new_tab_d2d(
             &mono,
             badge,
             palette.text_primary,
-            ent,
+            t_cards,
             TextStyle::BodySemiBold,
             TextAlign::Center,
             dpi_s,
@@ -1046,27 +1097,32 @@ pub unsafe fn paint_new_tab_d2d(
     if !is_private {
         for (idx, (title, _, r)) in layout.frequent_cards.iter().enumerate() {
             let is_hov = hovered_frequent == Some(idx);
+            let lift = if is_hov {
+                (hover_t * 2.0 * dpi_s).round() as i32
+            } else {
+                0
+            };
             let fr = RECT {
                 left: r.left,
-                top: r.top + slide_y,
+                top: r.top + slide_freq - lift,
                 right: r.right,
-                bottom: r.bottom + slide_y,
+                bottom: r.bottom + slide_freq - lift,
             };
             d2d.fill_rounded_rect(
                 fr,
-                9.0 * dpi_s,
+                10.0 * dpi_s,
                 palette.surface_elevated,
-                if is_hov { 0.96 } else { 0.85 } * ent,
+                if is_hov { 0.98 } else { 0.88 } * t_freq,
             );
             d2d.stroke_rounded_rect(
                 fr,
-                9.0 * dpi_s,
+                10.0 * dpi_s,
                 if is_hov {
                     palette.accent
                 } else {
                     palette.omnibox_border
                 },
-                0.7 * ent,
+                0.75 * t_freq,
                 1.0,
             );
             d2d.draw_text_scaled(
