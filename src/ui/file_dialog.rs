@@ -12,6 +12,7 @@ use windows::Win32::UI::Shell::{
 pub enum Picker {
     Folder,
     OpenBookmarks,
+    OpenImage,
     SaveBookmarks,
     SaveDownload,
 }
@@ -30,13 +31,14 @@ pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option
     let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
     options |= match kind {
         Picker::Folder => FOS_PICKFOLDERS,
-        Picker::OpenBookmarks => FOS_FILEMUSTEXIST,
+        Picker::OpenBookmarks | Picker::OpenImage => FOS_FILEMUSTEXIST,
         _ => FOS_OVERWRITEPROMPT,
     };
     dialog.SetOptions(options)?;
     dialog.SetTitle(match kind {
         Picker::Folder => w!("Choose download folder"),
         Picker::OpenBookmarks => w!("Import bookmarks"),
+        Picker::OpenImage => w!("Choose Wallpaper Image"),
         Picker::SaveBookmarks => w!("Export bookmarks"),
         Picker::SaveDownload => w!("Save download"),
     })?;
@@ -46,6 +48,11 @@ pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option
             pszSpec: w!("*.html;*.htm"),
         }])?;
         dialog.SetDefaultExtension(w!("html"))?;
+    } else if matches!(kind, Picker::OpenImage) {
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("Image files"),
+            pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp"),
+        }])?;
     }
     let dir = if initial.is_dir() {
         Some(initial)

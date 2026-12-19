@@ -2334,9 +2334,11 @@ unsafe fn paint_profiles_page(
 
 struct PromptState {
     edit_hwnd: HWND,
+    edit_box: RECT,
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
     palette: ThemePalette,
+    dpi: u32,
     result: Option<String>,
     done: bool,
 }
@@ -2350,6 +2352,10 @@ pub unsafe fn prompt_text_dialog(
     palette: ThemePalette,
     font: HFONT,
 ) -> Option<String> {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let dpi = GetDpiForWindow(parent).max(96);
+    let sc = |dp: i32| scale_px(dp, dpi);
+
     let hinstance = GetModuleHandleW(None).ok()?;
     let class_name = w!("VelocePromptDialog");
     let wc = WNDCLASSW {
@@ -2365,8 +2371,8 @@ pub unsafe fn prompt_text_dialog(
 
     let mut pr = RECT::default();
     let _ = GetWindowRect(parent, &mut pr);
-    let dw = 380;
-    let dh = 160;
+    let dw = sc(420);
+    let dh = sc(200);
     let dx = pr.left + ((pr.right - pr.left) - dw) / 2;
     let dy = pr.top + ((pr.bottom - pr.top) - dh) / 2;
 
@@ -2387,6 +2393,7 @@ pub unsafe fn prompt_text_dialog(
     )
     .ok()?;
 
+    crate::core::branding::apply_window_icons(hwnd, dpi);
     let dark: i32 = if palette.is_dark { 1 } else { 0 };
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -2394,6 +2401,20 @@ pub unsafe fn prompt_text_dialog(
         &dark as *const i32 as *const core::ffi::c_void,
         std::mem::size_of::<i32>() as u32,
     );
+    let cap_c = palette.dialog_bg;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35),
+        &cap_c as *const u32 as *const core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    let mut cr = RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
+    let cw = (cr.right - cr.left).max(sc(360));
+    let pad = sc(24);
+    let field_w = cw - pad * 2;
+    let input_h = sc(36);
 
     let lbl_w: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
     let lbl_hwnd = CreateWindowExW(
@@ -2401,10 +2422,10 @@ pub unsafe fn prompt_text_dialog(
         w!("STATIC"),
         windows::core::PCWSTR(lbl_w.as_ptr()),
         WS_CHILD | WS_VISIBLE,
-        16,
-        14,
-        340,
-        20,
+        pad,
+        sc(16),
+        field_w,
+        sc(20),
         hwnd,
         None,
         hinstance,
@@ -2413,6 +2434,12 @@ pub unsafe fn prompt_text_dialog(
     .ok()?;
     SendMessageW(lbl_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
+    let edit_box = RECT {
+        left: pad,
+        top: sc(42),
+        right: pad + field_w,
+        bottom: sc(42) + input_h,
+    };
     let init_w: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
     let edit_hwnd = CreateWindowExW(
         Default::default(),
@@ -2420,47 +2447,44 @@ pub unsafe fn prompt_text_dialog(
         windows::core::PCWSTR(init_w.as_ptr()),
         WS_CHILD
             | WS_VISIBLE
-            | WS_BORDER
             | WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        16,
-        40,
-        336,
-        26,
+        edit_box.left + sc(12),
+        edit_box.top + sc(8),
+        field_w - sc(24),
+        sc(20),
         hwnd,
-        None,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(101 as _),
         hinstance,
         None,
     )
     .ok()?;
     SendMessageW(edit_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+        edit_hwnd,
+        Some(dlg_edit_subclass_proc),
+        12,
+        0,
+    );
 
-    let ok_hwnd = CreateWindowExW(
-        Default::default(),
-        w!("BUTTON"),
-        w!("OK"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        186,
-        82,
-        80,
-        28,
-        hwnd,
-        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
-        hinstance,
-        None,
-    )
-    .ok()?;
-    SendMessageW(ok_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let btn_w = sc(90);
+    let btn_h = sc(34);
+    let btn_y = sc(100);
+    let ok_x = cw - pad - btn_w;
+    let cancel_x = ok_x - sc(10) - btn_w;
 
     let cancel_hwnd = CreateWindowExW(
         Default::default(),
         w!("BUTTON"),
         w!("Cancel"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        274,
-        82,
-        78,
-        28,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0000_000B),
+        cancel_x,
+        btn_y,
+        btn_w,
+        btn_h,
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HMENU(2 as _),
         hinstance,
@@ -2469,11 +2493,33 @@ pub unsafe fn prompt_text_dialog(
     .ok()?;
     SendMessageW(cancel_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
+    let ok_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("OK"),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0000_000B),
+        ok_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(ok_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
     let st = Box::new(PromptState {
         edit_hwnd,
+        edit_box,
         bg_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
         edit_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.input_bg)),
         palette,
+        dpi,
         result: None,
         done: false,
     });
@@ -2486,6 +2532,20 @@ pub unsafe fn prompt_text_dialog(
 
     let mut msg = MSG::default();
     while !(*st_ptr).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            if msg.wParam.0 == 0x0D {
+                (*st_ptr).result = Some(read_hwnd_text((*st_ptr).edit_hwnd));
+                (*st_ptr).done = true;
+                break;
+            } else if msg.wParam.0 == 0x1B {
+                (*st_ptr).result = None;
+                (*st_ptr).done = true;
+                break;
+            }
+        }
+        if windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW(hwnd, &msg).as_bool() {
+            continue;
+        }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -2508,6 +2568,69 @@ unsafe extern "system" fn prompt_wnd_proc(
     }
     let st = &mut *ptr;
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
+            use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let focus = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            let border = if focus == st.edit_hwnd {
+                st.palette.accent
+            } else {
+                st.palette.omnibox_border
+            };
+            draw_rounded_gdi_box(
+                hdc,
+                st.edit_box,
+                scale_px(10, st.dpi),
+                st.palette.input_bg,
+                border,
+            );
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        0x002B => {
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::Graphics::Gdi::{
+                DrawTextW, FillRect, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+                TRANSPARENT,
+            };
+            #[repr(C)]
+            struct DrawItemStruct {
+                ctl_type: u32,
+                ctl_id: u32,
+                item_id: u32,
+                item_action: u32,
+                item_state: u32,
+                hwnd_item: HWND,
+                hdc: HDC,
+                rc_item: RECT,
+                item_data: usize,
+            }
+            let dis = &*(lparam.0 as *const DrawItemStruct);
+            let _ = FillRect(dis.hdc, &dis.rc_item, st.bg_brush);
+            let is_ok = dis.ctl_id == 1;
+            let (fill, border, fg) = if is_ok {
+                (st.palette.accent, st.palette.accent, 0x00FF_FFFF)
+            } else {
+                (
+                    st.palette.surface_subtle,
+                    st.palette.border_subtle,
+                    st.palette.text_primary,
+                )
+            };
+            draw_rounded_gdi_box(dis.hdc, dis.rc_item, scale_px(10, st.dpi), fill, border);
+            let _ = SetBkMode(dis.hdc, TRANSPARENT);
+            let _ = SetTextColor(dis.hdc, COLORREF(fg));
+            let mut txt: Vec<u16> = if is_ok { "OK" } else { "Cancel" }.encode_utf16().collect();
+            let mut rc = dis.rc_item;
+            let _ = DrawTextW(
+                dis.hdc,
+                &mut txt,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            LRESULT(1)
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
             SetTextColor(

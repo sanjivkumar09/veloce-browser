@@ -1210,27 +1210,26 @@ impl BrowserApp {
                 self.apply_settings_change();
             }
             InternalHitAction::ChooseWallpaper => {
-                let cur = self
+                let initial = self
                     .settings
                     .current
                     .new_tab
                     .wallpaper_path
-                    .clone()
-                    .unwrap_or_default();
-                if let Some(path) = prompt_text_dialog(
+                    .as_deref()
+                    .filter(|p| !p.starts_with("builtin:"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::var_os("USERPROFILE")
+                            .map(|h| PathBuf::from(h).join("Pictures"))
+                            .unwrap_or_default()
+                    });
+                if let Ok(Some(chosen)) = crate::ui::file_dialog::choose(
                     self.hwnd,
-                    "New-Tab Wallpaper",
-                    "Local image path (PNG/JPG/BMP):",
-                    &cur,
-                    self.palette,
-                    self.font,
+                    crate::ui::file_dialog::Picker::OpenImage,
+                    &initial,
                 ) {
-                    let trimmed = path.trim();
-                    self.settings.current.new_tab.wallpaper_path = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
+                    self.settings.current.new_tab.wallpaper_path =
+                        Some(chosen.to_string_lossy().to_string());
                     self.apply_settings_change();
                 }
             }
