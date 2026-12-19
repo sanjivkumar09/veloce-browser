@@ -80,6 +80,7 @@ impl TaskManagerWindow {
             lpfnWndProc: Some(tm_wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: class_name,
+            hIcon: crate::core::branding::load_brand_icon(32),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };

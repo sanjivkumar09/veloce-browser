@@ -605,24 +605,54 @@ pub unsafe fn paint_new_tab_d2d(
     }
 
     if (cfg.show_brand || is_private) && layout.brand_rect.right > layout.brand_rect.left {
-        let br = RECT {
-            left: layout.brand_rect.left,
-            top: layout.brand_rect.top + slide_y,
-            right: layout.brand_rect.right,
-            bottom: layout.brand_rect.bottom + slide_y,
-        };
-        d2d.fill_rounded_rect(br, 10.0 * dpi_s, palette.accent, 0.18 * ent);
-        d2d.draw_icon(
-            if is_private {
-                VectorIcon::Shield
+        if is_private {
+            let br = RECT {
+                left: layout.brand_rect.left,
+                top: layout.brand_rect.top + slide_y,
+                right: layout.brand_rect.right,
+                bottom: layout.brand_rect.bottom + slide_y,
+            };
+            d2d.fill_rounded_rect(br, 10.0 * dpi_s, palette.accent, 0.18 * ent);
+            d2d.draw_icon(VectorIcon::Shield, br, palette.accent, ent, dpi_s);
+        } else {
+            let cx = (layout.area.left + layout.area.right) / 2;
+            let avail_w = layout.area.right - layout.area.left;
+            if avail_w < scale_px(420, dpi) {
+                let br = RECT {
+                    left: layout.brand_rect.left,
+                    top: layout.brand_rect.top + slide_y,
+                    right: layout.brand_rect.right,
+                    bottom: layout.brand_rect.bottom + slide_y,
+                };
+                d2d.draw_brand_image(
+                    if palette.is_dark {
+                        crate::ui::d2d::BrandImage::Symbol
+                    } else {
+                        crate::ui::d2d::BrandImage::SymbolLight
+                    },
+                    br,
+                    ent,
+                );
             } else {
-                VectorIcon::VeloceLogo
-            },
-            br,
-            palette.accent,
-            ent,
-            dpi_s,
-        );
+                let wm_h = scale_px(50, dpi);
+                let wm_w = scale_px(180, dpi);
+                let wr = RECT {
+                    left: cx - wm_w / 2,
+                    top: layout.brand_rect.top + slide_y - scale_px(4, dpi),
+                    right: cx + wm_w / 2,
+                    bottom: layout.brand_rect.top + slide_y - scale_px(4, dpi) + wm_h,
+                };
+                d2d.draw_brand_image(
+                    if palette.is_dark {
+                        crate::ui::d2d::BrandImage::WordmarkDark
+                    } else {
+                        crate::ui::d2d::BrandImage::WordmarkLight
+                    },
+                    wr,
+                    ent,
+                );
+            }
+        }
     }
 
     if is_private {

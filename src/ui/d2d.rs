@@ -73,7 +73,121 @@ pub enum VectorIcon {
     Minimize,
     Maximize,
     Restore,
-    VeloceLogo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrandImage {
+    AppIcon,
+    Symbol,
+    SymbolLight,
+    WordmarkDark,
+    WordmarkLight,
+}
+
+fn decode_brand_png_once(png_bytes: &[u8], max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
+        WICDecodeMetadataCacheOnLoad,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(png_bytes).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        frame.GetSize(&mut sw, &mut sh).ok()?;
+        if sw == 0 || sh == 0 {
+            return None;
+        }
+        let scale = (max_w as f32 / sw as f32)
+            .min(max_h as f32 / sh as f32)
+            .min(1.0);
+        let dw = ((sw as f32 * scale).round() as u32).max(1);
+        let dh = ((sh as f32 * scale).round() as u32).max(1);
+
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&frame, dw, dh, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+        .ok()?;
+        let mut buf = vec![0u8; (dw * dh * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), dw * 4, &mut buf).ok()?;
+        Some((dw, dh, buf))
+    }
+}
+
+fn brand_image_pixels(img: BrandImage) -> Option<&'static (u32, u32, Vec<u8>)> {
+    use std::sync::OnceLock;
+    static APP_ICON: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    static SYMBOL: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    static SYMBOL_LIGHT: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    static WORDMARK_DARK: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+    static WORDMARK_LIGHT: OnceLock<Option<(u32, u32, Vec<u8>)>> = OnceLock::new();
+
+    match img {
+        BrandImage::AppIcon => APP_ICON
+            .get_or_init(|| {
+                decode_brand_png_once(
+                    include_bytes!("../../assets/branding/veloce-app-icon.png"),
+                    256,
+                    256,
+                )
+            })
+            .as_ref(),
+        BrandImage::Symbol => SYMBOL
+            .get_or_init(|| {
+                decode_brand_png_once(
+                    include_bytes!("../../assets/branding/veloce-symbol.png"),
+                    256,
+                    256,
+                )
+            })
+            .as_ref(),
+        BrandImage::SymbolLight => SYMBOL_LIGHT
+            .get_or_init(|| {
+                decode_brand_png_once(
+                    include_bytes!("../../assets/branding/veloce-symbol-light.png"),
+                    256,
+                    256,
+                )
+            })
+            .as_ref(),
+        BrandImage::WordmarkDark => WORDMARK_DARK
+            .get_or_init(|| {
+                decode_brand_png_once(
+                    include_bytes!("../../assets/branding/veloce-wordmark-dark.png"),
+                    640,
+                    200,
+                )
+            })
+            .as_ref(),
+        BrandImage::WordmarkLight => WORDMARK_LIGHT
+            .get_or_init(|| {
+                decode_brand_png_once(
+                    include_bytes!("../../assets/branding/veloce-wordmark-light.png"),
+                    640,
+                    200,
+                )
+            })
+            .as_ref(),
+    }
 }
 
 pub fn d2d_color(colorref: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -550,6 +664,33 @@ impl D2dRenderer {
         }
     }
 
+    pub unsafe fn draw_brand_image(&mut self, img: BrandImage, bounds: RECT, alpha: f32) {
+        let Some((w, h, bgra)) = brand_image_pixels(img) else {
+            return;
+        };
+        let bw = (bounds.right - bounds.left).max(1) as f32;
+        let bh = (bounds.bottom - bounds.top).max(1) as f32;
+        let scale = (bw / *w as f32).min(bh / *h as f32);
+        let dw = ((*w as f32 * scale).round() as i32).max(1);
+        let dh = ((*h as f32 * scale).round() as i32).max(1);
+        let dx = bounds.left + ((bounds.right - bounds.left) - dw) / 2;
+        let dy = bounds.top + ((bounds.bottom - bounds.top) - dh) / 2;
+        let dest = RECT {
+            left: dx,
+            top: dy,
+            right: dx + dw,
+            bottom: dy + dh,
+        };
+        let key = match img {
+            BrandImage::AppIcon => 0x5645_4C01,
+            BrandImage::Symbol => 0x5645_4C02,
+            BrandImage::WordmarkDark => 0x5645_4C03,
+            BrandImage::SymbolLight => 0x5645_4C04,
+            BrandImage::WordmarkLight => 0x5645_4C05,
+        };
+        self.draw_bgra_bitmap(key, *w, *h, bgra, dest, alpha);
+    }
+
     pub unsafe fn draw_icon(
         &self,
         icon: VectorIcon,
@@ -842,14 +983,6 @@ impl D2dRenderer {
                 target.DrawRoundedRectangle(&front, brush, sw * 0.9, None);
                 target.DrawLine(p(-2.5, -4.5), p(4.5, -4.5), brush, sw * 0.9, None);
                 target.DrawLine(p(4.5, -4.5), p(4.5, 2.5), brush, sw * 0.9, None);
-            }
-            VectorIcon::VeloceLogo => {
-                // Distinct geometric chevron-V mark
-                let w_s = (2.8 * s).max(2.0);
-                target.DrawLine(p(-9.0, -7.0), p(0.0, 9.0), brush, w_s, None);
-                target.DrawLine(p(0.0, 9.0), p(9.0, -7.0), brush, w_s, None);
-                target.DrawLine(p(-4.0, -7.0), p(0.0, 1.0), brush, w_s * 0.75, None);
-                target.DrawLine(p(0.0, 1.0), p(4.0, -7.0), brush, w_s * 0.75, None);
             }
         }
     }

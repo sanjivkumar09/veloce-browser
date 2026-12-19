@@ -65,3 +65,59 @@ impl BrandingConfig {
         format!("{} {tool_name}", self.display_name)
     }
 }
+
+/// Loads the embedded multi-resolution `veloce.ico` (resource ID 1) at the
+/// requested pixel size.
+#[cfg(windows)]
+pub unsafe fn load_brand_icon(size_px: i32) -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+    };
+    let Ok(hinst) = GetModuleHandleW(None) else {
+        return HICON::default();
+    };
+    LoadImageW(
+        hinst,
+        PCWSTR(1usize as *const u16),
+        IMAGE_ICON,
+        size_px.max(16),
+        size_px.max(16),
+        LR_DEFAULTCOLOR | LR_SHARED,
+    )
+    .ok()
+    .map(|h| HICON(h.0))
+    .unwrap_or_default()
+}
+
+/// Applies DPI-appropriate `ICON_BIG` and `ICON_SMALL` from `veloce.ico` to `hwnd`.
+#[cfg(windows)]
+pub unsafe fn apply_window_icons(hwnd: windows::Win32::Foundation::HWND, dpi: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+    let d = dpi.max(96);
+    let big_sz = GetSystemMetricsForDpi(SM_CXICON, d).max(32);
+    let small_sz = GetSystemMetricsForDpi(SM_CXSMICON, d).max(16);
+    let big = load_brand_icon(big_sz);
+    let small = load_brand_icon(small_sz);
+    if !big.is_invalid() {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(big.0 as isize),
+        );
+    }
+    if !small.is_invalid() {
+        let _ = SendMessageW(
+            hwnd,
+            WM_SETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(small.0 as isize),
+        );
+    }
+}

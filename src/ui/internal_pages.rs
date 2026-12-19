@@ -1059,11 +1059,47 @@ unsafe fn paint_settings_page(
         }
         SettingsCategory::About => {
             section_hdr(d2d, &mut y, BRANDING.full_name);
+            let logo_h = scale_px(52, dpi);
+            let icon_r = RECT {
+                left,
+                top: y,
+                right: (left + logo_h).min(right),
+                bottom: y + logo_h,
+            };
+            d2d.draw_brand_image(crate::ui::d2d::BrandImage::AppIcon, icon_r, 1.0);
+            let wm_left = left + logo_h + scale_px(14, dpi);
+            let wm_r = RECT {
+                left: wm_left,
+                top: y,
+                right: (wm_left + scale_px(184, dpi)).min(right),
+                bottom: y + logo_h,
+            };
+            if wm_r.right > wm_r.left {
+                d2d.draw_brand_image(
+                    if palette.is_dark {
+                        crate::ui::d2d::BrandImage::WordmarkDark
+                    } else {
+                        crate::ui::d2d::BrandImage::WordmarkLight
+                    },
+                    wm_r,
+                    1.0,
+                );
+            }
+            y += logo_h + scale_px(14, dpi);
             toggle_row(
                 d2d,
                 &mut y,
                 hit_rects,
                 &format!("{} v{}", BRANDING.full_name, BRANDING.version),
+                "Speed, refined.",
+                true,
+                InternalHitAction::SelectSettingsCat(SettingsCategory::About),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Overview",
                 BRANDING.description,
                 true,
                 InternalHitAction::SelectSettingsCat(SettingsCategory::About),

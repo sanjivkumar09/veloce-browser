@@ -2955,6 +2955,7 @@ pub fn run_browser(
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: class_name,
+            hIcon: crate::core::branding::load_brand_icon(32),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
@@ -2985,6 +2986,7 @@ pub fn run_browser(
         );
 
         let dpi = GetDpiForWindow(hwnd).max(96);
+        crate::core::branding::apply_window_icons(hwnd, dpi);
         let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
         let palette = ThemePalette::resolve_with_variant(
             initial_settings.theme_mode,
@@ -4024,6 +4026,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             app.dpi = new_dpi.max(96);
+            crate::core::branding::apply_window_icons(hwnd, app.dpi);
             let old_font = app.font;
             app.font =
                 BrowserApp::create_font(app.dpi, app.settings.current.density.font_size_dp());
