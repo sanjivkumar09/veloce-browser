@@ -737,24 +737,6 @@ pub unsafe fn paint_new_tab_d2d(
                     cfg.wallpaper_dim.clamp(0.0, 0.85),
                 );
             }
-        } else {
-            // Subtle ambient focal stage when using solid/gradient canvas
-            let halo_w =
-                scale_px(760, dpi).min((layout.area.right - layout.area.left) - scale_px(32, dpi));
-            let halo_h = scale_px(360, dpi);
-            let hcx = (layout.area.left + layout.area.right) / 2;
-            let hcy = layout.search_box.top + scale_px(40, dpi);
-            d2d.fill_rounded_rect(
-                RECT {
-                    left: hcx - halo_w / 2,
-                    top: (hcy - halo_h / 2).max(layout.area.top + scale_px(16, dpi)),
-                    right: hcx + halo_w / 2,
-                    bottom: hcy + halo_h / 2,
-                },
-                32.0 * dpi_s,
-                palette.accent,
-                0.045 * t_brand,
-            );
         }
     }
 

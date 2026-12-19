@@ -170,28 +170,7 @@ impl Default for NewTabConfig {
             wallpaper_path: None,
             wallpaper_dim: 0.35,
             wallpaper_blur: 0.0,
-            shortcuts: vec![
-                NewTabShortcut {
-                    id: 1,
-                    title: "GitHub".to_string(),
-                    url: "https://github.com".to_string(),
-                },
-                NewTabShortcut {
-                    id: 2,
-                    title: "Wikipedia".to_string(),
-                    url: "https://www.wikipedia.org".to_string(),
-                },
-                NewTabShortcut {
-                    id: 3,
-                    title: "Google".to_string(),
-                    url: "https://www.google.com".to_string(),
-                },
-                NewTabShortcut {
-                    id: 4,
-                    title: "Rust Docs".to_string(),
-                    url: "https://doc.rust-lang.org".to_string(),
-                },
-            ],
+            shortcuts: Vec::new(),
             hidden_frequent: Vec::new(),
         }
     }

@@ -53,9 +53,7 @@ impl StorageHandle {
         let conn = open_configured_connection(db_path)?;
         init_schema(&conn)?;
 
-        let settings = load_json::<BrowserSettings>(&conn, "settings")?
-            .unwrap_or_default()
-            .migrate();
+        let settings = load_settings_resilient(&conn)?;
         let session = if is_private {
             SessionSnapshot::default()
         } else {
@@ -614,6 +612,37 @@ fn load_json<T: serde::de::DeserializeOwned>(
         )
         .optional()?;
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+fn load_settings_resilient(conn: &Connection) -> rusqlite::Result<BrowserSettings> {
+    if let Some(s) = load_json::<BrowserSettings>(conn, "settings")? {
+        return Ok(s.migrate());
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM kv_store WHERE key = 'settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut fallback = BrowserSettings::default();
+    if let Some(json_str) = raw {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(nt) = val.get("new_tab") {
+                if let Some(sc_val) = nt.get("shortcuts") {
+                    if let Ok(scs) = serde_json::from_value(sc_val.clone()) {
+                        fallback.new_tab.shortcuts = scs;
+                    }
+                }
+                if let Some(hf_val) = nt.get("hidden_frequent") {
+                    if let Ok(hf) = serde_json::from_value(hf_val.clone()) {
+                        fallback.new_tab.hidden_frequent = hf;
+                    }
+                }
+            }
+        }
+    }
+    Ok(fallback.migrate())
 }
 
 fn save_json<T: serde::Serialize>(conn: &Connection, key: &str, val: &T) -> rusqlite::Result<()> {

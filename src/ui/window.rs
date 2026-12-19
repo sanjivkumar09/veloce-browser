@@ -2713,12 +2713,17 @@ impl BrowserApp {
             }
             SettingsCmd::ResetAppearance => {
                 let def = BrowserSettings::default();
+                let saved_shortcuts = self.settings.current.new_tab.shortcuts.clone();
+                let saved_hidden = self.settings.current.new_tab.hidden_frequent.clone();
                 self.settings.current.theme_mode = def.theme_mode;
                 self.settings.current.accent_rgb = def.accent_rgb;
                 self.settings.current.density = def.density;
                 self.settings.current.motion_intensity = def.motion_intensity;
                 self.settings.current.backdrop_style = def.backdrop_style;
+                self.settings.current.tab_shape = def.tab_shape;
                 self.settings.current.new_tab = def.new_tab;
+                self.settings.current.new_tab.shortcuts = saved_shortcuts;
+                self.settings.current.new_tab.hidden_frequent = saved_hidden;
                 self.apply_dwm_theme();
             }
             SettingsCmd::CreateWorkspace => {
