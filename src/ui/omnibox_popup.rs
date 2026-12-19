@@ -19,6 +19,7 @@ pub const WM_APP_OMNIBOX_PICK: u32 = 0x8065;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuggestionKind {
     Search,
+    Navigation,
     Bookmark,
     History,
 }
@@ -287,7 +288,7 @@ unsafe fn paint_popup(hwnd: HWND, w: u32, h: u32, st: &mut PopupState) {
         let icon = match item.kind {
             SuggestionKind::Search => VectorIcon::Search,
             SuggestionKind::Bookmark => VectorIcon::StarFilled,
-            SuggestionKind::History => VectorIcon::Globe,
+            SuggestionKind::History | SuggestionKind::Navigation => VectorIcon::Globe,
         };
         let icon_r = RECT {
             left: row.left + scale_px(8, st.dpi),

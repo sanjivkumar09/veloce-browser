@@ -36,15 +36,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    ClearBrowsingDataCompletedHandler, ContextMenuRequestedEventHandler,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
-    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
-    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
-    WebResourceRequestedEventHandler,
+    ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
+    ContextMenuRequestedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
@@ -127,6 +127,10 @@ pub enum BrowserEvent {
         tab_id: TabId,
         uri: String,
     },
+    FullScreenChanged {
+        tab_id: TabId,
+        is_fullscreen: bool,
+    },
     HistoryChanged {
         tab_id: TabId,
         can_go_back: bool,
@@ -161,6 +165,16 @@ pub enum BrowserEvent {
     AudibleChanged {
         tab_id: TabId,
         is_audible: bool,
+    },
+    DownloadRequested {
+        tab_id: TabId,
+        args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadStartingEventArgs,
+        deferral: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+    },
+    DataCleared {
+        cutoff: i64,
+        history: bool,
+        success: bool,
     },
     DownloadStarted {
         tab_id: TabId,
@@ -199,6 +213,8 @@ impl BrowserEvent {
                 | Self::NewWindowRequested { .. }
                 | Self::ProcessFailed { .. }
                 | Self::AcceleratorKey { .. }
+                | Self::DownloadRequested { .. }
+                | Self::DataCleared { .. }
                 | Self::DownloadStarted { .. }
                 | Self::DownloadStateChanged { .. }
                 | Self::SuspendResult { .. }
@@ -234,6 +250,7 @@ struct EventTokens {
     download_starting: Option<EventRegistrationToken>,
     web_resource_requested: Option<EventRegistrationToken>,
     context_menu: Option<EventRegistrationToken>,
+    fullscreen_changed: Option<EventRegistrationToken>,
 }
 
 pub struct TabController {
@@ -295,6 +312,9 @@ impl TabController {
                     let _ = wv11.remove_ContextMenuRequested(t);
                 }
             }
+            if let Some(t) = self.tokens.fullscreen_changed {
+                let _ = self.webview.remove_ContainsFullScreenElementChanged(t);
+            }
             let _ = self.controller.Close();
         }
     }
@@ -302,10 +322,15 @@ impl TabController {
 
 static NEXT_DOWNLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
+pub fn seed_next_download_id(next_id: u64) {
+    NEXT_DOWNLOAD_ID.fetch_max(next_id.max(1), Ordering::Relaxed);
+}
+
 pub struct WebView2Host {
     hwnd: HWND,
     is_private: bool,
-    download_dir: PathBuf,
+    download_options: std::rc::Rc<std::cell::RefCell<(PathBuf, bool)>>,
+    database_path: PathBuf,
     shield: Arc<ShieldEngine>,
     permissions: Arc<RwLock<PermissionsManager>>,
     env: Option<ICoreWebView2Environment>,
@@ -326,13 +351,18 @@ impl WebView2Host {
         hwnd: HWND,
         is_private: bool,
         download_dir: Option<PathBuf>,
+        database_path: PathBuf,
         shield: Arc<ShieldEngine>,
         permissions: Arc<RwLock<PermissionsManager>>,
     ) -> Self {
         Self {
             hwnd,
             is_private,
-            download_dir: download_dir.unwrap_or_else(default_downloads_dir),
+            download_options: std::rc::Rc::new(std::cell::RefCell::new((
+                download_dir.unwrap_or_else(default_downloads_dir),
+                false,
+            ))),
+            database_path,
             shield,
             permissions,
             env: None,
@@ -387,9 +417,11 @@ impl WebView2Host {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_download_dir(&mut self, dir: PathBuf) {
-        self.download_dir = dir;
+    pub fn set_download_options(&self, dir: Option<&str>, ask: bool) {
+        *self.download_options.borrow_mut() = (
+            dir.map(PathBuf::from).unwrap_or_else(default_downloads_dir),
+            ask,
+        );
     }
 
     /// Returns all known WebView2 process IDs for this environment using WebView2 APIs.
@@ -934,6 +966,33 @@ impl WebView2Host {
             }
         }
 
+        // ContainsFullScreenElementChanged -> HTML5 video / element fullscreen
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler =
+                ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(wv) = sender {
+                        let mut fs = BOOL(0);
+                        if unsafe { wv.ContainsFullScreenElement(&mut fs) }.is_ok() {
+                            push_event(
+                                &events,
+                                hwnd,
+                                BrowserEvent::FullScreenChanged {
+                                    tab_id,
+                                    is_fullscreen: fs.as_bool(),
+                                },
+                            );
+                        }
+                    }
+                    Ok(())
+                }));
+            if unsafe { webview.add_ContainsFullScreenElementChanged(&handler, &mut token) }.is_ok()
+            {
+                tokens.fullscreen_changed = Some(token);
+            }
+        }
+
         // AcceleratorKeyPressed
         {
             let events = Arc::clone(&self.events);
@@ -1039,134 +1098,19 @@ impl WebView2Host {
         // DownloadStarting (ICoreWebView2_4) -> collision-safe path + progress/state tracking
         if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             let events = Arc::clone(&self.events);
-            let dl_dir = self.download_dir.clone();
             let mut token = EventRegistrationToken::default();
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
-                    if let Ok(op) = unsafe { args.DownloadOperation() } {
-                        let mut path_ptr = PWSTR::null();
-                        let raw_path = if unsafe { args.ResultFilePath(&mut path_ptr) }.is_ok() {
-                            take_pwstr(path_ptr)
-                        } else {
-                            "download.bin".to_string()
-                        };
-                        let safe_name = sanitize_filename(&raw_path);
-                        let target_path = unique_download_path(&dl_dir, &safe_name);
-                        let _ = std::fs::create_dir_all(&dl_dir);
-                        let htarget = HSTRING::from(target_path.as_os_str());
-                        unsafe {
-                            let _ = args.SetResultFilePath(&htarget);
-                            let _ = args.SetHandled(true);
-                        }
-
-                        let mut uri_ptr = PWSTR::null();
-                        let source_url = if unsafe { op.Uri(&mut uri_ptr) }.is_ok() {
-                            take_pwstr(uri_ptr)
-                        } else {
-                            String::new()
-                        };
-
-                        let mut total_i64 = 0i64;
-                        let total_bytes = if unsafe { op.TotalBytesToReceive(&mut total_i64) }
-                            .is_ok()
-                            && total_i64 > 0
-                        {
-                            Some(total_i64 as u64)
-                        } else {
-                            None
-                        };
-
-                        let download_id = NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed);
-                        let is_exec = is_potentially_dangerous_filename(&safe_name);
-
-                        // BytesReceivedChanged
-                        {
-                            let ev_p = Arc::clone(&events);
-                            let mut t_bytes = EventRegistrationToken::default();
-                            let bh = BytesReceivedChangedEventHandler::create(Box::new(
-                                move |sender, _| {
-                                    if let Some(dl) = sender {
-                                        let mut rec = 0i64;
-                                        let mut tot = 0i64;
-                                        unsafe {
-                                            let _ = dl.BytesReceived(&mut rec);
-                                            let _ = dl.TotalBytesToReceive(&mut tot);
-                                        }
-                                        push_event(
-                                            &ev_p,
-                                            hwnd,
-                                            BrowserEvent::DownloadProgress {
-                                                download_id,
-                                                bytes_received: rec.max(0) as u64,
-                                                total_bytes: if tot > 0 {
-                                                    Some(tot as u64)
-                                                } else {
-                                                    None
-                                                },
-                                            },
-                                        );
-                                    }
-                                    Ok(())
-                                },
-                            ));
-                            unsafe {
-                                let _ = op.add_BytesReceivedChanged(&bh, &mut t_bytes);
-                            }
-                        }
-
-                        // StateChanged
-                        {
-                            let ev_s = Arc::clone(&events);
-                            let mut t_state = EventRegistrationToken::default();
-                            let sh =
-                                StateChangedEventHandler::create(Box::new(move |sender, _| {
-                                    if let Some(dl) = sender {
-                                        let mut raw_st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
-                                        unsafe {
-                                            let _ = dl.State(&mut raw_st);
-                                        }
-                                        let status = if raw_st
-                                            == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
-                                        {
-                                            DownloadStatus::Completed
-                                        } else if raw_st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
-                                        {
-                                            DownloadStatus::Interrupted
-                                        } else {
-                                            DownloadStatus::InProgress
-                                        };
-                                        push_event(
-                                            &ev_s,
-                                            hwnd,
-                                            BrowserEvent::DownloadStateChanged {
-                                                tab_id,
-                                                download_id,
-                                                status,
-                                            },
-                                        );
-                                    }
-                                    Ok(())
-                                }));
-                            unsafe {
-                                let _ = op.add_StateChanged(&sh, &mut t_state);
-                            }
-                        }
-
-                        push_event(
-                            &events,
-                            hwnd,
-                            BrowserEvent::DownloadStarted {
-                                tab_id,
-                                download_id,
-                                filename: safe_name,
-                                source_url,
-                                target_path,
-                                total_bytes,
-                                is_executable_warning: is_exec,
-                                operation: op,
-                            },
-                        );
-                    }
+                    let deferral = unsafe { args.GetDeferral()? };
+                    push_event(
+                        &events,
+                        hwnd,
+                        BrowserEvent::DownloadRequested {
+                            tab_id,
+                            args,
+                            deferral,
+                        },
+                    );
                 }
                 Ok(())
             }));
@@ -1255,21 +1199,176 @@ impl WebView2Host {
         tokens
     }
 
-    pub fn clear_browsing_data(&self, sel: BrowsingDataSelection, cutoff_epoch_s: i64) -> bool {
-        let Some(tc) = self.controllers.values().next() else {
-            return false;
+    pub unsafe fn start_download(
+        &self,
+        tab_id: TabId,
+        args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadStartingEventArgs,
+    ) -> windows::core::Result<()> {
+        let hwnd = self.hwnd;
+        let events = &self.events;
+        let op = args.DownloadOperation()?;
+        let (dl_dir, ask) = self.download_options.borrow().clone();
+        let mut path_ptr = PWSTR::null();
+        let raw_path = if unsafe { args.ResultFilePath(&mut path_ptr) }.is_ok() {
+            take_pwstr(path_ptr)
+        } else {
+            "download.bin".to_string()
         };
-        let Ok(wv13) = tc.webview.cast::<ICoreWebView2_13>() else {
-            return false;
+        let proposed = unique_download_path(&dl_dir, &sanitize_filename(&raw_path));
+        let target_path = if ask {
+            let Some(path) = crate::ui::file_dialog::choose(
+                hwnd,
+                crate::ui::file_dialog::Picker::SaveDownload,
+                &proposed,
+            )?
+            else {
+                return args.SetCancel(true);
+            };
+            path
+        } else {
+            std::fs::create_dir_all(&dl_dir)?;
+            proposed
         };
-        let Ok(prof) = (unsafe { wv13.Profile() }) else {
-            return false;
-        };
-        let Ok(prof2) = prof.cast::<ICoreWebView2Profile2>() else {
-            return false;
+        let safe_name = target_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        args.SetResultFilePath(&HSTRING::from(target_path.as_os_str()))?;
+        args.SetHandled(true)?;
+        let mut uri_ptr = PWSTR::null();
+        let source_url = if unsafe { op.Uri(&mut uri_ptr) }.is_ok() {
+            take_pwstr(uri_ptr)
+        } else {
+            String::new()
         };
 
+        let mut total_i64 = 0i64;
+        let total_bytes =
+            if unsafe { op.TotalBytesToReceive(&mut total_i64) }.is_ok() && total_i64 > 0 {
+                Some(total_i64 as u64)
+            } else {
+                None
+            };
+
+        let download_id = if self.is_private {
+            NEXT_DOWNLOAD_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            crate::storage::sqlite::StorageHandle::insert_download(
+                &self.database_path,
+                &source_url,
+                &safe_name,
+                &target_path,
+                total_bytes,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64,
+            )
+            .map_err(|e| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string())
+            })?
+        };
+        let is_exec = is_potentially_dangerous_filename(&safe_name);
+
+        // BytesReceivedChanged
+        {
+            let ev_p = Arc::clone(&events);
+            let mut t_bytes = EventRegistrationToken::default();
+            let bh = BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(dl) = sender {
+                    let mut rec = 0i64;
+                    let mut tot = 0i64;
+                    unsafe {
+                        let _ = dl.BytesReceived(&mut rec);
+                        let _ = dl.TotalBytesToReceive(&mut tot);
+                    }
+                    push_event(
+                        &ev_p,
+                        hwnd,
+                        BrowserEvent::DownloadProgress {
+                            download_id,
+                            bytes_received: rec.max(0) as u64,
+                            total_bytes: if tot > 0 { Some(tot as u64) } else { None },
+                        },
+                    );
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = op.add_BytesReceivedChanged(&bh, &mut t_bytes);
+            }
+        }
+
+        // StateChanged
+        {
+            let ev_s = Arc::clone(&events);
+            let mut t_state = EventRegistrationToken::default();
+            let sh = StateChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(dl) = sender {
+                    let mut raw_st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    unsafe {
+                        let _ = dl.State(&mut raw_st);
+                    }
+                    let mut reason = Default::default();
+                    let _ = dl.InterruptReason(&mut reason);
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+                    };
+                    let status = if raw_st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                        DownloadStatus::Completed
+                    } else if raw_st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
+                        if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED {
+                            DownloadStatus::Paused
+                        } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED {
+                            DownloadStatus::Canceled
+                        } else {
+                            DownloadStatus::Interrupted
+                        }
+                    } else {
+                        DownloadStatus::InProgress
+                    };
+                    push_event(
+                        &ev_s,
+                        hwnd,
+                        BrowserEvent::DownloadStateChanged {
+                            tab_id,
+                            download_id,
+                            status,
+                        },
+                    );
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = op.add_StateChanged(&sh, &mut t_state);
+            }
+        }
+
+        push_event(
+            &events,
+            hwnd,
+            BrowserEvent::DownloadStarted {
+                tab_id,
+                download_id,
+                filename: safe_name,
+                source_url,
+                target_path,
+                total_bytes,
+                is_executable_warning: is_exec,
+                operation: op,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn clear_browsing_data(&self, sel: BrowsingDataSelection, cutoff_epoch_s: i64) -> bool {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY;
         let mut kinds: u32 = 0;
+        if sel.history {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0 as u32;
+        }
         if sel.cookies {
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0 as u32;
         }
@@ -1288,25 +1387,94 @@ impl WebView2Host {
         if sel.passwords {
             kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE.0 as u32;
         }
-        if kinds == 0 {
-            return true;
-        }
-
-        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
-        let data_kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(kinds as i32);
-        unsafe {
-            if cutoff_epoch_s <= 0 {
-                prof2.ClearBrowsingData(data_kinds, &handler).is_ok()
-            } else {
-                prof2
-                    .ClearBrowsingDataInTimeRange(
-                        data_kinds,
+        let hwnd = self.hwnd;
+        let events = self.events.clone();
+        let clear = move |view: &ICoreWebView2,
+                          temporary: Option<ICoreWebView2Controller>|
+              -> windows::core::Result<()> {
+            let profile: ICoreWebView2Profile2 =
+                unsafe { view.cast::<ICoreWebView2_13>()?.Profile()?.cast()? };
+            let events = events.clone();
+            let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                if let Some(c) = &temporary {
+                    unsafe {
+                        let _ = c.Close();
+                    }
+                }
+                push_event(
+                    &events,
+                    hwnd,
+                    BrowserEvent::DataCleared {
+                        cutoff: cutoff_epoch_s,
+                        history: sel.history,
+                        success: result.is_ok(),
+                    },
+                );
+                Ok(())
+            }));
+            let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(kinds as i32);
+            unsafe {
+                if cutoff_epoch_s == 0 {
+                    profile.ClearBrowsingData(kinds, &handler)
+                } else {
+                    let end = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64();
+                    profile.ClearBrowsingDataInTimeRange(
+                        kinds,
                         cutoff_epoch_s as f64,
-                        f64::MAX,
+                        end,
                         &handler,
                     )
-                    .is_ok()
+                }
             }
+        };
+        if let Some(tc) = self.controllers.values().next() {
+            return clear(&tc.webview, None).is_ok();
+        }
+        let Some(env) = &self.env else { return false };
+        let events = self.events.clone();
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |result, controller| {
+                let started = controller.as_ref().is_some_and(|c| unsafe {
+                    let _ = c.SetIsVisible(false);
+                    let ok = result.is_ok()
+                        && c.CoreWebView2()
+                            .and_then(|v| clear(&v, Some(c.clone())))
+                            .is_ok();
+                    if !ok {
+                        let _ = c.Close();
+                    }
+                    ok
+                });
+                if !started {
+                    push_event(
+                        &events,
+                        hwnd,
+                        BrowserEvent::DataCleared {
+                            cutoff: cutoff_epoch_s,
+                            history: sel.history,
+                            success: false,
+                        },
+                    );
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            if self.is_private {
+                if let Ok(env10) = env.cast::<ICoreWebView2Environment10>() {
+                    return env10
+                        .CreateCoreWebView2ControllerOptions()
+                        .and_then(|opts| {
+                            opts.SetIsInPrivateModeEnabled(true)?;
+                            env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, &handler)
+                        })
+                        .is_ok();
+                }
+            }
+            env.CreateCoreWebView2Controller(hwnd, &handler).is_ok()
         }
     }
 
@@ -1334,6 +1502,15 @@ impl WebView2Host {
         if let Some(tc) = self.controllers.get(&tab_id) {
             unsafe {
                 let _ = tc.webview.GoForward();
+            }
+        }
+    }
+
+    pub fn exit_fullscreen(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            let hjs = HSTRING::from("if(document.fullscreenElement){document.exitFullscreen();}");
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&hjs, None);
             }
         }
     }
@@ -1458,30 +1635,30 @@ impl WebView2Host {
         self.downloads.insert(id, op);
     }
 
-    pub fn pause_download(&self, id: u64) {
-        if let Some(op) = self.downloads.get(&id) {
-            unsafe {
-                let _ = op.Pause();
-            }
+    pub fn download_bytes(&self, id: u64) -> Option<(u64, Option<u64>)> {
+        let op = self.downloads.get(&id)?;
+        let (mut got, mut total) = (0, 0);
+        unsafe {
+            op.BytesReceived(&mut got).ok()?;
+            op.TotalBytesToReceive(&mut total).ok()?;
         }
+        Some((got.max(0) as u64, (total >= 0).then_some(total as u64)))
     }
-
-    pub fn resume_download(&self, id: u64) {
-        if let Some(op) = self.downloads.get(&id) {
-            unsafe {
-                let _ = op.Resume();
-            }
-        }
+    pub fn pause_download(&self, id: u64) -> bool {
+        self.downloads
+            .get(&id)
+            .is_some_and(|op| unsafe { op.Pause().is_ok() })
     }
-
-    pub fn cancel_download(&self, id: u64) {
-        if let Some(op) = self.downloads.get(&id) {
-            unsafe {
-                let _ = op.Cancel();
-            }
-        }
+    pub fn resume_download(&self, id: u64) -> bool {
+        self.downloads
+            .get(&id)
+            .is_some_and(|op| unsafe { op.Resume().is_ok() })
     }
-
+    pub fn cancel_download(&self, id: u64) -> bool {
+        self.downloads
+            .get(&id)
+            .is_some_and(|op| unsafe { op.Cancel().is_ok() })
+    }
     pub fn try_suspend(&self, tab_id: TabId) -> bool {
         let Some(tc) = self.controllers.get(&tab_id) else {
             return false;

@@ -11,3 +11,5 @@ pub mod settings_window;
 pub mod shield_panel;
 pub mod task_manager;
 pub mod window;
+
+pub mod file_dialog;

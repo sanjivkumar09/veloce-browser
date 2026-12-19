@@ -102,6 +102,8 @@ pub enum InternalHitAction {
     ChooseWallpaper,
     ClearWallpaper,
     ToggleAskWhereToSave,
+    ChooseDownloadFolder,
+    ToggleClearData(crate::core::browsing_data::DataKind),
 }
 
 #[derive(Default)]
@@ -109,13 +111,15 @@ pub enum InternalHitAction {
 pub struct InternalPageState {
     pub settings_cat: SettingsCategory,
     pub settings_search: String,
+    pub clear_selection: crate::core::browsing_data::BrowsingDataSelection,
+    pub clearing: bool,
     pub settings_scroll: i32,
     pub settings_max_scroll: i32,
     pub library_tab: ManagerTab,
     pub library_search: String,
     pub library_scroll: i32,
     pub library_max_scroll: i32,
-    pub library_selected: Option<usize>,
+    pub library_selected: Option<i64>,
     pub bookmark_folder_filter: Option<i64>,
     pub bookmark_sort_az: bool,
     pub folders: Vec<BookmarkFolder>,
@@ -128,6 +132,25 @@ pub struct InternalPageState {
     pub error_message: Option<String>,
     pub hit_rects: Vec<(RECT, InternalHitAction)>,
     pub search_box_rect: RECT,
+}
+
+impl InternalPageState {
+    pub fn row_key(&self, index: usize) -> Option<i64> {
+        match self.library_tab {
+            ManagerTab::Bookmarks => self.bookmarks.get(index).map(|b| b.id),
+            ManagerTab::History => self.history.get(index).map(|v| v.id),
+            ManagerTab::Downloads => self.downloads.get(index).map(|d| d.id as i64),
+            ManagerTab::ProfilesAndImport => None,
+        }
+    }
+    pub fn contains_row(&self, key: i64) -> bool {
+        match self.library_tab {
+            ManagerTab::Bookmarks => self.bookmarks.iter().any(|b| b.id == key),
+            ManagerTab::History => self.history.iter().any(|v| v.id == key),
+            ManagerTab::Downloads => self.downloads.iter().any(|d| d.id as i64 == key),
+            ManagerTab::ProfilesAndImport => false,
+        }
+    }
 }
 
 pub const PROFILE_ICONS: [&str; 6] = ["◉", "◈", "★", "◆", "▲", "●"];
@@ -1102,6 +1125,35 @@ unsafe fn paint_settings_page(
                 );
             }
             section_hdr(d2d, &mut y, "Clear Browsing Data");
+            use crate::core::browsing_data::DataKind::*;
+            for (kind, title, desc) in [
+                (
+                    History,
+                    "Browsing history",
+                    "Visited pages and address suggestions from history",
+                ),
+                (Cookies, "Cookies", "Sign out of websites in this profile"),
+                (
+                    Cache,
+                    "Cached files",
+                    "Saved copies of images and other page resources",
+                ),
+                (
+                    SiteStorage,
+                    "Site storage",
+                    "Local website data and offline content",
+                ),
+            ] {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    title,
+                    desc,
+                    *st.clear_selection.value_mut(kind),
+                    InternalHitAction::ToggleClearData(kind),
+                );
+            }
             let pill_h = scale_px(32, dpi);
             if y + pill_h > main_r.top && y < main_r.bottom {
                 draw_pill_btn(
@@ -1130,7 +1182,7 @@ unsafe fn paint_settings_page(
                         right: left + scale_px(352, dpi),
                         bottom: y + pill_h,
                     },
-                    "Clear All Data",
+                    "Clear Selected · All Time",
                     false,
                     true,
                     dpi_s,
@@ -1152,10 +1204,10 @@ unsafe fn paint_settings_page(
                 d2d,
                 &mut y,
                 hit_rects,
-                "Download Location",
+                "Download Location · Change…",
                 dir_str,
                 true,
-                InternalHitAction::SelectSettingsCat(SettingsCategory::Downloads),
+                InternalHitAction::ChooseDownloadFolder,
             );
             toggle_row(
                 d2d,
@@ -1521,12 +1573,15 @@ unsafe fn paint_library_page(
 
     let sel_bm = st
         .library_selected
-        .and_then(|i| st.bookmarks.get(i))
+        .and_then(|id| st.bookmarks.iter().find(|v| v.id == id))
         .cloned();
-    let sel_he = st.library_selected.and_then(|i| st.history.get(i)).cloned();
+    let sel_he = st
+        .library_selected
+        .and_then(|id| st.history.iter().find(|v| v.id == id))
+        .cloned();
     let sel_dl = st
         .library_selected
-        .and_then(|i| st.downloads.get(i))
+        .and_then(|id| st.downloads.iter().find(|v| v.id as i64 == id))
         .cloned();
     let sort_az = st.bookmark_sort_az;
 
@@ -1567,7 +1622,7 @@ unsafe fn paint_library_page(
     match lib_tab {
         ManagerTab::Bookmarks => {
             add_top_btn(
-                "+ Bookmark Page",
+                "+ Add bookmark…",
                 126,
                 false,
                 InternalHitAction::Library(ManagerAction::BookmarkCurrentPage),
@@ -1651,42 +1706,53 @@ unsafe fn paint_library_page(
         }
         ManagerTab::Downloads => {
             if let Some(dl) = sel_dl {
-                add_top_btn(
-                    "Pause",
-                    72,
-                    false,
-                    InternalHitAction::Library(ManagerAction::PauseDownload(dl.id)),
-                );
-                add_top_btn(
-                    "Resume",
-                    78,
-                    false,
-                    InternalHitAction::Library(ManagerAction::ResumeDownload(dl.id)),
-                );
-                add_top_btn(
-                    "Open File",
-                    88,
-                    false,
-                    InternalHitAction::Library(ManagerAction::OpenDownloadFile(dl.id)),
-                );
-                add_top_btn(
-                    "Show Folder",
-                    98,
-                    false,
-                    InternalHitAction::Library(ManagerAction::ShowDownloadInFolder(dl.id)),
-                );
-                add_top_btn(
-                    "Cancel",
-                    76,
-                    true,
-                    InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
-                );
-                add_top_btn(
-                    "Remove",
-                    78,
-                    true,
-                    InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
-                );
+                match dl.status {
+                    DownloadStatus::InProgress => add_top_btn(
+                        "Pause",
+                        72,
+                        false,
+                        InternalHitAction::Library(ManagerAction::PauseDownload(dl.id)),
+                    ),
+                    DownloadStatus::Paused => add_top_btn(
+                        "Resume",
+                        78,
+                        false,
+                        InternalHitAction::Library(ManagerAction::ResumeDownload(dl.id)),
+                    ),
+                    DownloadStatus::Completed => {
+                        add_top_btn(
+                            "Open file",
+                            88,
+                            false,
+                            InternalHitAction::Library(ManagerAction::OpenDownloadFile(dl.id)),
+                        );
+                        add_top_btn(
+                            "Show in folder",
+                            116,
+                            false,
+                            InternalHitAction::Library(ManagerAction::ShowDownloadInFolder(dl.id)),
+                        );
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    dl.status,
+                    DownloadStatus::InProgress | DownloadStatus::Paused
+                ) {
+                    add_top_btn(
+                        "Cancel",
+                        76,
+                        true,
+                        InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
+                    );
+                } else {
+                    add_top_btn(
+                        "Remove",
+                        78,
+                        true,
+                        InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
+                    );
+                }
             }
         }
         ManagerTab::ProfilesAndImport => {}
@@ -1767,7 +1833,7 @@ unsafe fn paint_library_page(
             right,
             bottom: ry + row_h,
         };
-        let sel = st.library_selected == Some(i);
+        let sel = st.library_selected.is_some() && st.library_selected == st.row_key(i);
         d2d.fill_rounded_rect(
             rr,
             8.0 * dpi_s,

@@ -44,7 +44,6 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::core::bookmarks::{export_netscape_html, parse_netscape_html};
 use crate::core::branding::BRANDING;
-use crate::core::browsing_data::BrowsingDataSelection;
 use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::downloads::{default_downloads_dir, DownloadRecord, DownloadStatus};
 use crate::core::favicon_cache::FaviconCache;
@@ -71,6 +70,7 @@ use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome_d2d, pt_in_rect, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::d2d::D2dRenderer;
+use crate::ui::file_dialog::{choose, Picker};
 use crate::ui::find_bar::{
     FindBar, FindHit, WM_APP_FIND_CHANGED, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
 };
@@ -173,6 +173,8 @@ pub struct BrowserApp {
     ntp_last_removed: Option<(usize, crate::core::settings::NewTabShortcut)>,
     resizing_sidebar: bool,
     fullscreen: bool,
+    browser_fullscreen: bool,
+    web_fullscreen: bool,
     saved_placement: WINDOWPLACEMENT,
     saved_style: isize,
     dpi: u32,
@@ -199,6 +201,15 @@ impl BrowserApp {
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             w!("Segoe UI"),
         )
+    }
+
+    unsafe fn notice(&self, title: &str, message: &str) {
+        MessageBoxW(
+            self.hwnd,
+            &windows::core::HSTRING::from(message),
+            &windows::core::HSTRING::from(title),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
 
     unsafe fn apply_dwm_theme(&self) {
@@ -253,19 +264,20 @@ impl BrowserApp {
             return;
         }
         let mut items = Vec::new();
-        items.push(OmniboxSuggestion {
-            title: format!(
-                "Search {} for \"{}\"",
-                self.settings.current.search_engine.label(),
-                trimmed
-            ),
-            url: match resolve_omnibox_input(trimmed, self.settings.current.search_engine) {
-                NavigationTarget::Url(u) | NavigationTarget::Search { url: u, .. } => u,
-                NavigationTarget::Blocked { .. } => String::new(),
-            },
-            kind: SuggestionKind::Search,
-        });
-        items.retain(|s| !s.url.is_empty());
+        let engine = self.settings.current.search_engine;
+        match resolve_omnibox_input(trimmed, engine) {
+            NavigationTarget::Url(url) => items.push(OmniboxSuggestion {
+                title: format!("Go to {url}"),
+                url,
+                kind: SuggestionKind::Navigation,
+            }),
+            NavigationTarget::Search { url, .. } => items.push(OmniboxSuggestion {
+                title: format!("Search {} for \"{trimmed}\"", engine.label()),
+                url,
+                kind: SuggestionKind::Search,
+            }),
+            NavigationTarget::Blocked { .. } => {}
+        }
 
         for b in self.storage.query_bookmarks(trimmed, None, 3, 0) {
             if items.len() >= 8 {
@@ -381,6 +393,11 @@ impl BrowserApp {
                 })
                 .cloned()
                 .collect();
+        }
+        if let Some(key) = self.internal_state.library_selected {
+            if !self.internal_state.contains_row(key) {
+                self.internal_state.library_selected = None;
+            }
         }
     }
 
@@ -557,6 +574,10 @@ impl BrowserApp {
                     .trigger_ntp_entrance(self.settings.current.motion_intensity, now_inst);
                 self.ensure_anim_timer();
             }
+        }
+        if self.web_fullscreen {
+            self.web_fullscreen = false;
+            self.sync_fullscreen_state();
         }
         self.relayout();
         if should_focus_web && !self.find_bar.visible {
@@ -747,53 +768,83 @@ impl BrowserApp {
         self.navigate_active_tab(target_url);
     }
 
-    unsafe fn toggle_fullscreen(&mut self) {
+    unsafe fn enter_native_fullscreen(&mut self) {
+        if self.fullscreen {
+            return;
+        }
+        let _ = GetWindowPlacement(self.hwnd, &mut self.saved_placement);
+        self.saved_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+            self.hwnd,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        );
+        let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi);
+        SetWindowLongPtrW(
+            self.hwnd,
+            GWL_STYLE,
+            (self.saved_style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | (WS_POPUP.0 as isize),
+        );
+        let r = mi.rcMonitor;
+        let _ = SetWindowPos(
+            self.hwnd,
+            HWND_TOP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        self.fullscreen = true;
+    }
+
+    unsafe fn exit_native_fullscreen(&mut self) {
         if !self.fullscreen {
-            let _ = GetWindowPlacement(self.hwnd, &mut self.saved_placement);
-            self.saved_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
-            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
-                cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-                self.hwnd,
-                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-            );
-            let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor, &mut mi);
-            SetWindowLongPtrW(
-                self.hwnd,
-                GWL_STYLE,
-                (self.saved_style & !(WS_OVERLAPPEDWINDOW.0 as isize)) | (WS_POPUP.0 as isize),
-            );
-            let r = mi.rcMonitor;
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOP,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
-            self.fullscreen = true;
-        } else {
-            SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_style);
-            let _ = SetWindowPlacement(self.hwnd, &self.saved_placement);
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOP,
-                0,
-                0,
-                0,
-                0,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                    | SWP_NOZORDER
-                    | SWP_FRAMECHANGED,
-            );
-            self.fullscreen = false;
+            return;
+        }
+        SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.saved_style);
+        let _ = SetWindowPlacement(self.hwnd, &self.saved_placement);
+        let _ = SetWindowPos(
+            self.hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_FRAMECHANGED,
+        );
+        self.fullscreen = false;
+    }
+
+    unsafe fn sync_fullscreen_state(&mut self) {
+        let want = self.browser_fullscreen || self.web_fullscreen;
+        if want && !self.fullscreen {
+            self.enter_native_fullscreen();
+        } else if !want && self.fullscreen {
+            self.exit_native_fullscreen();
         }
         self.relayout();
+    }
+
+    unsafe fn toggle_fullscreen(&mut self) {
+        if self.browser_fullscreen {
+            self.browser_fullscreen = false;
+            if self.web_fullscreen {
+                self.web_fullscreen = false;
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.exit_fullscreen(t.id);
+                }
+            }
+        } else {
+            self.browser_fullscreen = true;
+        }
+        self.sync_fullscreen_state();
     }
 
     fn spawn_browser_process(&self, extra_args: &[&str]) {
@@ -1173,6 +1224,28 @@ impl BrowserApp {
                 self.settings.current.new_tab.wallpaper_path = None;
                 self.apply_settings_change();
             }
+            InternalHitAction::ToggleClearData(kind) => {
+                let checked = self.internal_state.clear_selection.value_mut(kind);
+                *checked = !*checked;
+            }
+            InternalHitAction::ChooseDownloadFolder => {
+                let current = self
+                    .settings
+                    .current
+                    .download_dir
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(default_downloads_dir);
+                match choose(self.hwnd, Picker::Folder, &current) {
+                    Ok(Some(path)) => {
+                        self.settings.current.download_dir =
+                            Some(path.to_string_lossy().into_owned());
+                        self.apply_settings_change();
+                    }
+                    Ok(None) => {}
+                    Err(err) => self.notice("Download folder", &err.to_string()),
+                }
+            }
             InternalHitAction::ToggleAskWhereToSave => {
                 self.settings.current.ask_where_to_save = !self.settings.current.ask_where_to_save;
                 self.apply_settings_change();
@@ -1181,7 +1254,15 @@ impl BrowserApp {
                 self.handle_settings_cmd(cmd);
             }
             InternalHitAction::SelectLibraryTab(tab) => {
-                self.internal_state.library_tab = tab;
+                let host = match tab {
+                    ManagerTab::Bookmarks => "bookmarks",
+                    ManagerTab::History => "history",
+                    ManagerTab::Downloads => "downloads",
+                    ManagerTab::ProfilesAndImport => "profiles",
+                };
+                self.internal_state.library_search.clear();
+                self.internal_search_focused = false;
+                self.navigate_active_tab(BRANDING.internal_url(host));
                 self.internal_state.library_selected = None;
                 self.internal_state.library_scroll = 0;
                 self.refresh_internal_data();
@@ -1196,7 +1277,8 @@ impl BrowserApp {
                 self.refresh_internal_data();
             }
             InternalHitAction::SelectLibraryRow(idx) => {
-                if self.internal_state.library_selected == Some(idx) {
+                let key = self.internal_state.row_key(idx);
+                if key.is_some() && self.internal_state.library_selected == key {
                     match self.internal_state.library_tab {
                         ManagerTab::Bookmarks => {
                             if let Some(b) = self.internal_state.bookmarks.get(idx).cloned() {
@@ -1216,7 +1298,7 @@ impl BrowserApp {
                         ManagerTab::ProfilesAndImport => {}
                     }
                 } else {
-                    self.internal_state.library_selected = Some(idx);
+                    self.internal_state.library_selected = key;
                 }
             }
             InternalHitAction::RenameBookmark(id) => {
@@ -1915,7 +1997,15 @@ impl BrowserApp {
                     return true;
                 }
             }
-            if self.fullscreen {
+            if self.web_fullscreen {
+                self.web_fullscreen = false;
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.exit_fullscreen(t.id);
+                }
+                self.sync_fullscreen_state();
+                return true;
+            }
+            if self.browser_fullscreen {
                 self.toggle_fullscreen();
                 return true;
             }
@@ -1965,9 +2055,10 @@ impl BrowserApp {
         if pure_ctrl && shift && vk == 0x2E {
             // Ctrl+Shift+Delete -> Privacy & Security (Clear Browsing Data)
             self.open_or_focus_settings();
-            if let Some(ref sw) = self.settings_win {
-                sw.set_category(SettingsCategory::PrivacySecurity);
-            }
+            self.internal_state.settings_cat = SettingsCategory::PrivacySecurity;
+            self.internal_state.settings_search.clear();
+            self.internal_state.settings_scroll = 0;
+            self.relayout();
             return true;
         }
         if pure_ctrl && !shift && matches!(vk, 0x6B | 0x6D | 0x60) {
@@ -2232,6 +2323,18 @@ impl BrowserApp {
                 BrowserEvent::FindResult { found } => {
                     self.find_bar.set_last_found(Some(found));
                 }
+                BrowserEvent::FullScreenChanged {
+                    tab_id,
+                    is_fullscreen,
+                } => {
+                    if self.tabs.active_tab().map(|t| t.id) == Some(tab_id) {
+                        self.web_fullscreen = is_fullscreen;
+                        self.sync_fullscreen_state();
+                        if is_fullscreen {
+                            self.webview.focus_webview(tab_id);
+                        }
+                    }
+                }
                 BrowserEvent::DocumentTitleChanged { tab_id, title } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         tab.title = if title.is_empty() {
@@ -2264,6 +2367,10 @@ impl BrowserApp {
                         tab.is_crashed = true;
                         tab.is_loading = false;
                     }
+                    if self.tabs.active_tab().map(|t| t.id) == Some(tab_id) && self.web_fullscreen {
+                        self.web_fullscreen = false;
+                        self.sync_fullscreen_state();
+                    }
                     needs_paint = true;
                 }
                 BrowserEvent::AcceleratorKey { key } => {
@@ -2272,6 +2379,50 @@ impl BrowserApp {
                 BrowserEvent::AudibleChanged { tab_id, is_audible } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         tab.is_audible = is_audible;
+                    }
+                }
+                BrowserEvent::DataCleared {
+                    cutoff,
+                    history,
+                    success,
+                } => {
+                    self.internal_state.clearing = false;
+                    let message = if !success {
+                        "WebView2 could not clear the selected data. Please try again."
+                    } else if history
+                        && !self.profile.is_private
+                        && !self.storage.clear_history_since(cutoff)
+                    {
+                        "Website data was cleared, but local history could not be cleared."
+                    } else {
+                        "The selected browsing data has been cleared."
+                    };
+                    if history && success {
+                        let hidden = &self.settings.current.new_tab.hidden_frequent;
+                        self.frequent_cache = self
+                            .storage
+                            .frequent_sites(8)
+                            .into_iter()
+                            .filter(|(u, _)| !hidden.contains(u))
+                            .take(4)
+                            .collect();
+                        self.refresh_internal_data();
+                        self.relayout();
+                    }
+                    self.notice("Clear browsing data", message);
+                }
+                BrowserEvent::DownloadRequested {
+                    tab_id,
+                    args,
+                    deferral,
+                } => {
+                    let result = self.webview.start_download(tab_id, &args);
+                    if result.is_err() {
+                        let _ = args.SetCancel(true);
+                    }
+                    let _ = deferral.Complete();
+                    if let Err(err) = result {
+                        self.notice("Download failed", &err.to_string());
                     }
                 }
                 BrowserEvent::DownloadStarted {
@@ -2328,10 +2479,19 @@ impl BrowserApp {
                     status,
                 } => {
                     if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == download_id) {
+                        if let Some((received, total)) = self.webview.download_bytes(download_id) {
+                            dl.bytes_received = received;
+                            dl.total_bytes = total.or(dl.total_bytes);
+                        }
                         dl.status = status;
                         self.storage.upsert_download_async(dl, now_epoch_s());
                     }
-                    if status != DownloadStatus::InProgress {
+                    if matches!(
+                        status,
+                        DownloadStatus::Completed
+                            | DownloadStatus::Canceled
+                            | DownloadStatus::Interrupted
+                    ) {
                         if let Some(tab) = self.tabs.get_mut(tab_id) {
                             tab.active_downloads = tab.active_downloads.saturating_sub(1);
                         }
@@ -2426,6 +2586,10 @@ impl BrowserApp {
             }
         }
         self.refresh_manager_if_open();
+        self.webview.set_download_options(
+            self.settings.current.download_dir.as_deref(),
+            self.settings.current.ask_where_to_save,
+        );
         self.settings.mark_dirty(now_ms());
         self.relayout();
 
@@ -2586,22 +2750,27 @@ impl BrowserApp {
                 self.settings.current.site_permissions.clear();
             }
             SettingsCmd::ClearBrowsingData(range) => {
-                let cutoff = range.cutoff_epoch_s(now_epoch_s());
-                let _ = self
-                    .webview
-                    .clear_browsing_data(BrowsingDataSelection::default(), cutoff);
-                if !self.profile.is_private {
-                    let _ = self.storage.clear_history_since(cutoff);
-                    let hidden = &self.settings.current.new_tab.hidden_frequent;
-                    self.frequent_cache = self
-                        .storage
-                        .frequent_sites(8)
-                        .into_iter()
-                        .filter(|(u, _)| !hidden.iter().any(|h| h == u))
-                        .take(4)
-                        .collect();
+                if self.internal_state.clearing {
+                    return;
                 }
-                self.refresh_manager_if_open();
+                let selection = self.internal_state.clear_selection;
+                if !(selection.history
+                    || selection.cookies
+                    || selection.cache
+                    || selection.site_storage)
+                {
+                    self.notice("Clear browsing data", "Select at least one data type.");
+                    return;
+                }
+                let cutoff = range.cutoff_epoch_s(now_epoch_s());
+                self.internal_state.clearing = self.webview.clear_browsing_data(selection, cutoff);
+                if !self.internal_state.clearing {
+                    self.notice(
+                        "Clear browsing data",
+                        "The browser engine is unavailable. Please try again.",
+                    );
+                }
+                return;
             }
         }
         self.apply_settings_change();
@@ -2714,11 +2883,28 @@ impl BrowserApp {
                 return;
             }
             ManagerAction::BookmarkCurrentPage => {
-                if let Some(t) = self.tabs.active_tab() {
-                    if t.url != VELOCE_NEWTAB_URL {
-                        self.storage
-                            .upsert_bookmark(&t.url, &t.title, None, now_epoch_s());
-                        self.manager_status = format!("Bookmarked {}", t.title);
+                if let Some((title, url)) = crate::ui::internal_pages::prompt_shortcut_dialog(
+                    self.hwnd,
+                    "Add bookmark",
+                    "",
+                    "",
+                    self.palette,
+                    self.font,
+                ) {
+                    let saved = self.storage.upsert_bookmark(
+                        &url,
+                        &title,
+                        self.internal_state.bookmark_folder_filter,
+                        now_epoch_s(),
+                    );
+                    self.manager_status = if saved {
+                        format!("Saved {title}.")
+                    } else {
+                        "Could not save bookmark.".into()
+                    };
+                    if saved && self.settings.current.show_bookmarks_bar {
+                        self.bookmarks_cache = self.storage.list_bookmarks(10);
+                        self.relayout();
                     }
                 }
             }
@@ -2744,19 +2930,43 @@ impl BrowserApp {
                 self.manager_status = "Bookmark deleted.".into();
             }
             ManagerAction::ExportBookmarksHtml => {
-                let all = self.storage.query_bookmarks("", None, 5000, 0);
-                let html = export_netscape_html(&all);
-                let out = default_downloads_dir().join("veloce_bookmarks.html");
-                match std::fs::write(&out, html) {
-                    Ok(_) => {
-                        self.manager_status =
-                            format!("Exported {} bookmarks to {}", all.len(), out.display())
+                let proposed = default_downloads_dir().join("veloce_bookmarks.html");
+                let out = match choose(self.hwnd, Picker::SaveBookmarks, &proposed) {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(e) => {
+                        self.notice("Export bookmarks", &e.to_string());
+                        return;
                     }
-                    Err(e) => self.manager_status = format!("Export failed: {e}"),
-                }
+                };
+                self.manager_status = match self.storage.query_bookmarks_checked(
+                    "",
+                    None,
+                    false,
+                    i64::MAX as usize,
+                    0,
+                ) {
+                    Err(e) => format!("Export failed: {e}"),
+                    Ok(mut all) => {
+                        all.retain(|b| crate::core::navigation::is_safe_navigation_uri(&b.url));
+                        match std::fs::write(&out, export_netscape_html(&all)) {
+                            Ok(()) => {
+                                format!("Exported {} bookmarks to {}", all.len(), out.display())
+                            }
+                            Err(e) => format!("Export failed: {e}"),
+                        }
+                    }
+                };
             }
             ManagerAction::ImportBookmarksHtml => {
-                let src = default_downloads_dir().join("veloce_bookmarks.html");
+                let src = match choose(self.hwnd, Picker::OpenBookmarks, &default_downloads_dir()) {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return,
+                    Err(e) => {
+                        self.notice("Import bookmarks", &e.to_string());
+                        return;
+                    }
+                };
                 match std::fs::read_to_string(&src) {
                     Ok(raw) => {
                         let (items, skipped) = parse_netscape_html(&raw);
@@ -2772,9 +2982,7 @@ impl BrowserApp {
                         self.manager_status =
                             format!("Imported {count} bookmarks (skipped {skipped} unsafe).");
                     }
-                    Err(_) => {
-                        self.manager_status = format!("Place bookmarks HTML at {}", src.display())
-                    }
+                    Err(e) => self.manager_status = format!("Import failed: {e}"),
                 }
             }
             ManagerAction::DeleteHistory(id) => {
@@ -2790,20 +2998,34 @@ impl BrowserApp {
                 self.manager_status = "Cleared all browsing history.".into();
             }
             ManagerAction::PauseDownload(id) => {
-                self.webview.pause_download(id);
+                if !self.webview.pause_download(id) {
+                    return;
+                }
                 if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == id) {
                     dl.status = DownloadStatus::Paused;
                 }
             }
-            ManagerAction::ResumeDownload(id) => self.webview.resume_download(id),
+            ManagerAction::ResumeDownload(id) => {
+                if self.webview.resume_download(id) {
+                    if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == id) {
+                        dl.status = DownloadStatus::InProgress;
+                    }
+                }
+            }
             ManagerAction::CancelDownload(id) => {
-                self.webview.cancel_download(id);
+                if !self.webview.cancel_download(id) {
+                    return;
+                }
                 if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == id) {
                     dl.status = DownloadStatus::Canceled;
                 }
             }
             ManagerAction::OpenDownloadFile(id) => {
-                if let Some(dl) = self.downloads.iter().find(|d| d.id == id) {
+                if let Some(dl) = self
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id && d.status == DownloadStatus::Completed)
+                {
                     let wide: Vec<u16> = dl
                         .target_path
                         .as_os_str()
@@ -3200,16 +3422,22 @@ pub fn run_browser(
         let permissions = Arc::new(RwLock::new(PermissionsManager::from_rules(
             &initial_settings.site_permissions,
         )));
+        crate::engine::webview2::seed_next_download_id(storage.max_download_id().saturating_add(1));
         let webview = WebView2Host::new(
             hwnd,
             profile.is_private,
             dl_dir,
+            profile.database_path.clone(),
             Arc::clone(&shield),
             Arc::clone(&permissions),
         );
         let mut webview = webview;
         webview.set_preferred_color_scheme(initial_settings.theme_mode);
         webview.set_search_engine(initial_settings.search_engine);
+        webview.set_download_options(
+            initial_settings.download_dir.as_deref(),
+            initial_settings.ask_where_to_save,
+        );
         let _ = webview.init_environment(&profile.webview_user_data_dir);
 
         let profile_registry = ProfileRegistry::default();
@@ -3281,6 +3509,8 @@ pub fn run_browser(
             ntp_last_removed: None,
             resizing_sidebar: false,
             fullscreen: false,
+            browser_fullscreen: false,
+            web_fullscreen: false,
             saved_placement: WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -4143,6 +4373,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     if matches!(kind, InternalPageKind::Library(_)) {
+                        app.internal_state.library_scroll = 0;
                         app.refresh_internal_data();
                     }
                     let _ = InvalidateRect(hwnd, None, false);

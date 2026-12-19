@@ -33,6 +33,7 @@ enum StorageCmd {
         status: String,
         started_at: i64,
     },
+    ClearHistory(i64, mpsc::SyncSender<bool>),
     Shutdown,
 }
 
@@ -138,6 +139,10 @@ impl StorageHandle {
                                 ],
                             );
                         }
+                        StorageCmd::ClearHistory(since, reply) => {
+                            let ok = conn.execute("DELETE FROM history WHERE visited_at >= ?1", [since]).is_ok();
+                            let _ = reply.send(ok);
+                        }
                         StorageCmd::Shutdown => break,
                     }
                 }
@@ -216,6 +221,34 @@ impl StorageHandle {
         });
     }
 
+    pub fn insert_download(
+        db: &Path,
+        url: &str,
+        filename: &str,
+        path: &Path,
+        total: Option<u64>,
+        started_at: i64,
+    ) -> rusqlite::Result<u64> {
+        let conn = open_configured_connection(db)?;
+        conn.execute("INSERT INTO downloads (url, filename, target_path, total_bytes, received_bytes, status, started_at) VALUES (?1, ?2, ?3, ?4, 0, 'downloading', ?5)",
+            params![url, filename, path.to_string_lossy(), total, started_at])?;
+        Ok(conn.last_insert_rowid() as u64)
+    }
+
+    pub fn max_download_id(&self) -> u64 {
+        if self.is_private {
+            return 0;
+        }
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return 0;
+        };
+        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM downloads", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as u64
+    }
+
     pub fn query_downloads_checked(
         &self,
         query: &str,
@@ -235,7 +268,7 @@ impl StorageHandle {
             let status_s: String = r.get(6)?;
             let status = match status_s.as_str() {
                 "completed" => DownloadStatus::Completed,
-                "paused" => DownloadStatus::Paused,
+                "paused" => DownloadStatus::Interrupted,
                 "interrupted" => DownloadStatus::Interrupted,
                 "canceled" => DownloadStatus::Canceled,
                 _ => DownloadStatus::Interrupted,
@@ -469,14 +502,11 @@ impl StorageHandle {
     }
 
     pub fn clear_history_since(&self, min_epoch_s: i64) -> bool {
-        let Ok(conn) = Connection::open(&self.db_path) else {
-            return false;
-        };
-        conn.execute(
-            "DELETE FROM history WHERE visited_at >= ?1",
-            params![min_epoch_s],
-        )
-        .is_ok()
+        let (reply, result) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCmd::ClearHistory(min_epoch_s, reply))
+            .is_ok()
+            && result.recv().unwrap_or(false)
     }
 
     pub fn frequent_sites(&self, limit: usize) -> Vec<(String, String)> {
@@ -638,5 +668,58 @@ mod tests {
 
         let (store2, _, _) = StorageHandle::open(&db, true).unwrap();
         assert!(store2.query_history("", 10, 0).is_empty());
+    }
+
+    #[test]
+    fn preserves_download_history_across_restarts_without_id_collision() {
+        let dir = std::env::temp_dir().join("veloce_dl_restart_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let db = dir.join("dl_veloce.db");
+        let _ = std::fs::remove_file(&db);
+
+        {
+            let (mut store, _, _) = StorageHandle::open(&db, false).unwrap();
+            let id1 = store.max_download_id().saturating_add(1);
+            let rec1 = DownloadRecord {
+                id: id1,
+                filename: "first.txt".to_string(),
+                source_url: "http://127.0.0.1/first.txt".to_string(),
+                target_path: dir.join("first.txt"),
+                bytes_received: 5,
+                total_bytes: Some(5),
+                speed_bps: 0,
+                status: DownloadStatus::Completed,
+                started_ms: 100,
+                is_executable_warning: false,
+            };
+            store.upsert_download_async(&rec1, 1000);
+            store.shutdown();
+        }
+
+        {
+            let (mut store, _, _) = StorageHandle::open(&db, false).unwrap();
+            let id2 = store.max_download_id().saturating_add(1);
+            assert!(id2 > 1);
+            let rec2 = DownloadRecord {
+                id: id2,
+                filename: "second.txt".to_string(),
+                source_url: "http://127.0.0.1/second.txt".to_string(),
+                target_path: dir.join("second.txt"),
+                bytes_received: 6,
+                total_bytes: Some(6),
+                speed_bps: 0,
+                status: DownloadStatus::Completed,
+                started_ms: 200,
+                is_executable_warning: false,
+            };
+            store.upsert_download_async(&rec2, 2000);
+            store.shutdown();
+        }
+
+        let (store3, _, _) = StorageHandle::open(&db, false).unwrap();
+        let rows = store3.query_downloads_checked("", 10, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].filename, "second.txt");
+        assert_eq!(rows[1].filename, "first.txt");
     }
 }

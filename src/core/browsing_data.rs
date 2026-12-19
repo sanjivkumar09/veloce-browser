@@ -28,7 +28,7 @@ impl ClearTimeRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 #[allow(dead_code)]
 pub struct BrowsingDataSelection {
     pub history: bool,
@@ -38,4 +38,37 @@ pub struct BrowsingDataSelection {
     pub downloads: bool,
     pub autofill: bool,
     pub passwords: bool,
+}
+
+impl Default for BrowsingDataSelection {
+    fn default() -> Self {
+        Self {
+            history: true,
+            cookies: true,
+            cache: true,
+            site_storage: true,
+            downloads: false,
+            autofill: false,
+            passwords: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataKind {
+    History,
+    Cookies,
+    Cache,
+    SiteStorage,
+}
+
+impl BrowsingDataSelection {
+    pub fn value_mut(&mut self, kind: DataKind) -> &mut bool {
+        match kind {
+            DataKind::History => &mut self.history,
+            DataKind::Cookies => &mut self.cookies,
+            DataKind::Cache => &mut self.cache,
+            DataKind::SiteStorage => &mut self.site_storage,
+        }
+    }
 }
