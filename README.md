@@ -47,3 +47,9 @@ cargo test
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [PERFORMANCE.md](PERFORMANCE.md), [SECURITY.md](SECURITY.md), and [ROADMAP.md](ROADMAP.md) for details.
+
+
+## Phase 5 Highlights
+- Built-in **Veloce Shield** (`adblock-rust` v0.13.9) with `Off` / `Balanced` / `Strict` modes, per-site exclusions, native Shield popup panel, and HTTPS filter-list updates.
+- Centralized **Site Permission Manager** with origin-scoped `Persistent` / `SessionOnly` rules and private-mode isolation.
+- **Clear Browsing Data** controls backed by `ICoreWebView2Profile2` and SQLite history pruning.

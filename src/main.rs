@@ -69,6 +69,15 @@ fn main() {
                 }
             }
             "--bench-exit" => bench.exit_after_load = true,
+            "--bench-shield" => {
+                if let Some(m) = args.next() {
+                    bench.shield_mode = match m.to_ascii_lowercase().as_str() {
+                        "off" => Some(crate::core::shield::ShieldMode::Off),
+                        "strict" => Some(crate::core::shield::ShieldMode::Strict),
+                        _ => Some(crate::core::shield::ShieldMode::Balanced),
+                    };
+                }
+            }
             _ if !arg.starts_with('-') => initial_urls.push(arg),
             _ => {}
         }

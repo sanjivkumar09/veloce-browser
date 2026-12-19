@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
@@ -29,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::bookmarks::{export_netscape_html, parse_netscape_html};
+use crate::core::browsing_data::BrowsingDataSelection;
 use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::downloads::{default_downloads_dir, DownloadRecord, DownloadStatus};
 use crate::core::favicon_cache::FaviconCache;
@@ -36,12 +38,14 @@ use crate::core::history::BookmarkEntry;
 use crate::core::importer::{parse_chromium_bookmarks_json, read_chromium_history};
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
 use crate::core::performance::{CpuSampler, StartupMetrics};
+use crate::core::permissions::PermissionsManager;
 use crate::core::profile::{ProfilePaths, ProfileRegistry};
 use crate::core::resource_manager::{query_system_memory, ResourceManager, TabResourceAction};
 use crate::core::session::SessionSnapshot;
 use crate::core::settings::{
     BrowserSettings, DebouncedSettings, SidebarMode, StartupBehavior, TabLayoutMode,
 };
+use crate::core::shield::{extract_host_str, fetch_https_filter_list, ShieldEngine};
 use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
 use crate::core::theme::{ThemePalette, ACCENT_PRESETS};
@@ -59,7 +63,10 @@ use crate::ui::manager_window::{
 use crate::ui::new_tab::{paint_new_tab, NewTabHit, NewTabLayout, WallpaperCache};
 use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
 use crate::ui::settings_window::{
-    SettingsCmd, SettingsWindow, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_CMD,
+    SettingsCategory, SettingsCmd, SettingsWindow, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_CMD,
+};
+use crate::ui::shield_panel::{
+    ShieldCmd, ShieldPanelSnapshot, ShieldPanelWindow, WM_APP_SHIELD_CLOSED, WM_APP_SHIELD_CMD,
 };
 use crate::ui::task_manager::{
     TaskManagerRow, TaskManagerSnapshot, TaskManagerWindow, TmAction, WM_APP_TM_CLOSED,
@@ -68,6 +75,7 @@ use crate::ui::task_manager::{
 
 const TIMER_LIFECYCLE: usize = 1;
 const WM_APP_POST_INIT: u32 = 0x8040;
+const WM_APP_FILTER_RULES: u32 = 0x8041;
 pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
 
 #[derive(Debug, Clone, Default)]
@@ -78,6 +86,7 @@ pub struct BenchConfig {
     pub suspend_wait_ms: Option<u64>,
     pub close_cycles: usize,
     pub exit_after_load: bool,
+    pub shield_mode: Option<crate::core::shield::ShieldMode>,
 }
 
 pub struct BrowserApp {
@@ -96,11 +105,14 @@ pub struct BrowserApp {
     downloads: Vec<DownloadRecord>,
     muted_tabs: std::collections::HashSet<TabId>,
     webview: WebView2Host,
+    shield: Arc<ShieldEngine>,
+    permissions: Arc<RwLock<PermissionsManager>>,
     omnibox: Omnibox,
     find_bar: FindBar,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
     settings_win: Option<SettingsWindow>,
+    shield_win: Option<ShieldPanelWindow>,
     task_manager: Option<TaskManagerWindow>,
     manager_win: Option<ManagerWindow>,
     manager_tab: ManagerTab,
@@ -1305,8 +1317,146 @@ impl BrowserApp {
                 self.open_or_focus_task_manager();
                 return;
             }
+            SettingsCmd::SetShieldMode(m) => {
+                self.settings.current.shield.mode = m;
+                self.shield
+                    .update_config(self.settings.current.shield.clone());
+                self.refresh_shield_panel_if_open();
+            }
+            SettingsCmd::UpdateFilterLists => {
+                let hwnd_raw = self.hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    if let Ok(rules) =
+                        fetch_https_filter_list("https://easylist.to/easylist/easylist.txt")
+                    {
+                        let ptr = Box::into_raw(Box::new(rules)) as usize;
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                HWND(hwnd_raw as *mut core::ffi::c_void),
+                                WM_APP_FILTER_RULES,
+                                WPARAM(ptr),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                });
+                return;
+            }
+            SettingsCmd::RevokeAllPermissions => {
+                if let Ok(mut perms) = self.permissions.write() {
+                    perms.clear_all();
+                }
+                self.settings.current.site_permissions.clear();
+            }
+            SettingsCmd::ClearBrowsingData(range) => {
+                let cutoff = range.cutoff_epoch_s(now_epoch_s());
+                let _ = self
+                    .webview
+                    .clear_browsing_data(BrowsingDataSelection::default(), cutoff);
+                if !self.profile.is_private {
+                    let _ = self.storage.clear_history_since(cutoff);
+                    self.frequent_cache = self.storage.frequent_sites(4);
+                }
+                self.refresh_manager_if_open();
+            }
         }
         self.apply_settings_change();
+    }
+
+    fn build_shield_snapshot(&self) -> ShieldPanelSnapshot {
+        let (host, tab_id) = match self.tabs.active_tab() {
+            Some(t) => (
+                extract_host_str(&t.url).unwrap_or_else(|| t.url.clone()),
+                Some(t.id),
+            ),
+            None => (String::from("New Tab"), None),
+        };
+        let site_disabled = self.settings.current.shield.is_site_disabled(&host);
+        let counts = tab_id
+            .map(|id| self.shield.tab_counts(id))
+            .unwrap_or_default();
+        ShieldPanelSnapshot {
+            host,
+            mode: self.settings.current.shield.mode,
+            site_disabled,
+            counts,
+        }
+    }
+
+    unsafe fn open_or_toggle_shield_panel(&mut self) {
+        if let Some(sw) = self.shield_win.take() {
+            sw.close();
+            return;
+        }
+        let mut pt = POINT {
+            x: self.chrome_layout.shield_rect.left,
+            y: self.chrome_layout.shield_rect.bottom + 4,
+        };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let font = CreateFontW(
+            -scale_px(13, self.chrome_layout.dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Segoe UI"),
+        );
+        let snap = self.build_shield_snapshot();
+        if let Ok(win) = ShieldPanelWindow::open(self.hwnd, pt.x, pt.y, snap, self.palette, font) {
+            self.shield_win = Some(win);
+        }
+    }
+
+    unsafe fn refresh_shield_panel_if_open(&self) {
+        if let Some(ref win) = self.shield_win {
+            win.update(self.build_shield_snapshot(), self.palette);
+        }
+    }
+
+    unsafe fn handle_shield_cmd(&mut self, cmd: ShieldCmd) {
+        match cmd {
+            ShieldCmd::ToggleSite(_enabled) => {
+                let host = self
+                    .tabs
+                    .active_tab()
+                    .and_then(|t| extract_host_str(&t.url))
+                    .unwrap_or_default();
+                if !host.is_empty() {
+                    self.settings.current.shield.toggle_site(&host);
+                    self.shield
+                        .update_config(self.settings.current.shield.clone());
+                    self.apply_settings_change();
+                    if let Some(t) = self.tabs.active_tab() {
+                        self.webview.reload(t.id);
+                    }
+                }
+            }
+            ShieldCmd::SetMode(m) => {
+                self.settings.current.shield.mode = m;
+                self.shield
+                    .update_config(self.settings.current.shield.clone());
+                self.apply_settings_change();
+            }
+            ShieldCmd::OpenPrivacySettings => {
+                if let Some(sw) = self.shield_win.take() {
+                    sw.close();
+                }
+                self.open_or_focus_settings();
+                if let Some(ref sw) = self.settings_win {
+                    sw.set_category(SettingsCategory::PrivacySecurity);
+                }
+                return;
+            }
+        }
+        self.refresh_shield_panel_if_open();
     }
 
     unsafe fn handle_manager_action(&mut self, action: ManagerAction) {
@@ -1595,11 +1745,13 @@ impl BrowserApp {
                 }
             }
             close_cycle_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            std::thread::sleep(std::time::Duration::from_millis(1500));
         }
 
         let after_metrics = self
             .cpu_sampler
             .sample(&self.webview.webview2_process_pids());
+        let shield_m = self.shield.metrics();
         let median_switch = if switch_latencies_ms.is_empty() {
             0.0
         } else {
@@ -1625,6 +1777,11 @@ impl BrowserApp {
             "close_cycle_total_ms": close_cycle_ms,
             "after_working_set_mb": (after_metrics.total_working_set_bytes as f64) / (1024.0 * 1024.0),
             "after_private_mb": (after_metrics.total_private_bytes as f64) / (1024.0 * 1024.0),
+            "shield_mode": self.settings.current.shield.mode.label(),
+            "shield_checked": shield_m.total_checked,
+            "shield_blocked_ads": shield_m.total_blocked_ads,
+            "shield_blocked_trackers": shield_m.total_blocked_trackers,
+            "shield_avg_match_us": shield_m.avg_match_us(),
         });
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1742,7 +1899,21 @@ pub fn run_browser(
         let frequent_cache = Vec::new();
 
         let dl_dir = initial_settings.download_dir.as_ref().map(PathBuf::from);
-        let webview = WebView2Host::new(hwnd, profile.is_private, dl_dir);
+        let mut initial_settings = initial_settings;
+        if let Some(m) = bench.shield_mode {
+            initial_settings.shield.mode = m;
+        }
+        let shield = ShieldEngine::new_arc(initial_settings.shield.clone());
+        let permissions = Arc::new(RwLock::new(PermissionsManager::from_rules(
+            &initial_settings.site_permissions,
+        )));
+        let webview = WebView2Host::new(
+            hwnd,
+            profile.is_private,
+            dl_dir,
+            Arc::clone(&shield),
+            Arc::clone(&permissions),
+        );
         let _ = webview.init_environment(&profile.webview_user_data_dir);
 
         let profile_registry = ProfileRegistry::default();
@@ -1774,11 +1945,14 @@ pub fn run_browser(
             downloads: Vec::new(),
             muted_tabs: std::collections::HashSet::new(),
             webview,
+            shield,
+            permissions,
             omnibox,
             find_bar,
             chrome_layout,
             new_tab_layout: None,
             settings_win: None,
+            shield_win: None,
             task_manager: None,
             manager_win: None,
             manager_tab: ManagerTab::Bookmarks,
@@ -2126,6 +2300,7 @@ unsafe extern "system" fn wnd_proc(
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
+                ChromeHit::Shield => app.open_or_toggle_shield_panel(),
                 ChromeHit::Bookmark => {
                     if let Some(t) = app.tabs.active_tab() {
                         app.storage.toggle_bookmark_async(
@@ -2282,6 +2457,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_BROWSER_EVENT => {
             app.process_browser_events();
+            app.refresh_shield_panel_if_open();
             LRESULT(0)
         }
         WM_APP_OMNIBOX_SUBMIT => {
@@ -2321,6 +2497,22 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_SETTINGS_CLOSED => {
             app.settings_win = None;
+            LRESULT(0)
+        }
+        WM_APP_SHIELD_CMD => {
+            let cmd_box = Box::from_raw(wparam.0 as *mut ShieldCmd);
+            app.handle_shield_cmd(*cmd_box);
+            LRESULT(0)
+        }
+        WM_APP_SHIELD_CLOSED => {
+            app.shield_win = None;
+            LRESULT(0)
+        }
+        WM_APP_FILTER_RULES => {
+            let rules = Box::from_raw(wparam.0 as *mut Vec<String>);
+            app.shield.apply_downloaded_rules(*rules);
+            app.settings.current.shield.last_updated_epoch_s = Some(now_epoch_s());
+            app.apply_settings_change();
             LRESULT(0)
         }
         WM_APP_MGR_CMD => {
@@ -2391,6 +2583,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            if let Some(shw) = app.shield_win.take() {
+                shw.close();
+            }
             if let Some(mw) = app.manager_win.take() {
                 mw.close();
             }

@@ -34,3 +34,18 @@ All external webpage content is treated as **untrusted**. Veloce Browser enforce
    - Passwords, authentication tokens, cookies, and full query strings are **never** written to diagnostic logs.
 8. **Renderer Crash Isolation**:
    - `ProcessFailed` events on `ICoreWebView2` are handled per-tab: the affected tab transitions to an error/crashed state without terminating the host browser process or other tabs.
+
+
+## Phase 5: Veloce Shield & Privacy Hardening
+- **Request-Level Content Blocking (`adblock-rust` v0.13.9)**:
+  - Integrates `adblock::Engine` (`FilterSet` + `Engine::new_with_filter_set`) with WebView2 `AddWebResourceRequestedFilter("*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)` and `WebResourceRequested`, returning HTTP `403` via `CreateWebResourceResponse` for blocked advertising and tracking requests.
+  - **Modes**: `Off`, `Balanced` (default, compatibility-first), and `Strict` (additional telemetry/tracker blocking). Top-level `document` navigations are never blocked in `Off` or `Balanced` modes.
+  - **No MITM Proxy / No Security Weakening**: TLS certificate validation, Chromium site isolation, and WebView2 sandboxing remain unmodified.
+  - **HTTPS Filter Updates**: `fetch_https_filter_list` enforces `https://` (`--proto =https --tlsv1.2 --max-filesize 10485760`), runs off the UI thread, and keeps the previous compiled snapshot intact if download or parsing fails.
+  - **Engine Limitation**: WebView2 `WebResourceRequested` intercepts page-initiated subresources (`script`, `image`, `xmlhttprequest`, `subdocument`, etc.); background service-worker fetches outside active `ICoreWebView2` tab contexts are not intercepted by this handler.
+- **Origin-Specific Permissions (`PermissionsManager`)**:
+  - Supports `Ask` (`DefaultPrompt`), `Allow`, and `Deny` per `(origin, PermissionKind)` with `Persistent` vs `SessionOnly` scope.
+  - Private browsing windows enforce `is_private = true` so private permission decisions never persist to normal profile settings.
+- **Browsing Data Clearing (`ICoreWebView2Profile2`)**:
+  - Supports clearing Cookies, Disk Cache, Site Storage (DOM), Download History, Autofill, and Passwords via `ClearBrowsingData` / `ClearBrowsingDataInTimeRange` scoped strictly to the active WebView2 profile, plus SQLite history deletion (`clear_history_since`).
+- **Honest Scope**: Phishing protection, malware scanning, and anti-fingerprinting are not claimed or implemented in Phase 5.

@@ -97,6 +97,10 @@ pub enum SettingsCmd {
     TogglePinActiveTab,
     ResetShortcuts,
     OpenTaskManager,
+    SetShieldMode(crate::core::shield::ShieldMode),
+    UpdateFilterLists,
+    RevokeAllPermissions,
+    ClearBrowsingData(crate::core::browsing_data::ClearTimeRange),
 }
 
 pub struct SettingsWindow {
@@ -211,6 +215,19 @@ impl SettingsWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub unsafe fn set_category(&self, cat: SettingsCategory) {
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut SettingsWinState;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        st.active_cat = cat;
+        let mut rc = RECT::default();
+        let _ = GetClientRect(self.hwnd, &mut rc);
+        st.rebuild_layout((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
+        let _ = InvalidateRect(self.hwnd, None, false);
     }
 
     pub unsafe fn sync(
@@ -625,6 +642,68 @@ impl SettingsWinState {
                 }
             }
             SettingsCategory::PrivacySecurity => {
+                let third = (cw - gap * 2) / 3;
+                for (i, m) in crate::core::shield::ShieldMode::ALL.iter().enumerate() {
+                    add_btn(
+                        SettingsCmd::SetShieldMode(*m),
+                        &format!("Shield: {}", m.label()),
+                        self.settings.shield.mode == *m,
+                        cx + i as i32 * (third + gap),
+                        third,
+                        y,
+                    );
+                }
+                y += btn_h + gap;
+                add_btn(
+                    SettingsCmd::UpdateFilterLists,
+                    "Update Filter Lists (HTTPS)",
+                    false,
+                    cx,
+                    cw.min(260),
+                    y,
+                );
+                y += btn_h + gap;
+                add_btn(
+                    SettingsCmd::RevokeAllPermissions,
+                    "Revoke All Site Permissions",
+                    false,
+                    cx,
+                    cw.min(260),
+                    y,
+                );
+                y += btn_h + gap;
+                let half = (cw - gap) / 2;
+                add_btn(
+                    SettingsCmd::ClearBrowsingData(
+                        crate::core::browsing_data::ClearTimeRange::LastHour,
+                    ),
+                    "Clear Data (Last Hour)",
+                    false,
+                    cx,
+                    half.min(240),
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::ClearBrowsingData(
+                        crate::core::browsing_data::ClearTimeRange::AllTime,
+                    ),
+                    "Clear Data (All Time)",
+                    false,
+                    cx + half.min(240) + gap,
+                    half.min(240),
+                    y,
+                );
+                let updated_lbl = if let Some(ts) = self.settings.shield.last_updated_epoch_s {
+                    format!("Filter Lists Last Updated (epoch): {}", ts)
+                } else {
+                    "Filter Lists: Built-in default ruleset active".to_string()
+                };
+                self.info_lines.push(updated_lbl);
+                self.info_lines.push(format!(
+                    "Saved Site Permission Rules: {} | Site Shield Exclusions: {}",
+                    self.settings.site_permissions.len(),
+                    self.settings.shield.disabled_sites.len()
+                ));
                 self.info_lines
                     .push("TLS Certificate Validation: Enabled (WebView2 Evergreen)".into());
                 self.info_lines

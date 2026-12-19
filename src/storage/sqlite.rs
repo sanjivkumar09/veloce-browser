@@ -10,7 +10,7 @@ use crate::core::session::SessionSnapshot;
 use crate::core::settings::BrowserSettings;
 
 enum StorageCmd {
-    SaveSettings(BrowserSettings),
+    SaveSettings(Box<BrowserSettings>),
     SaveSession(SessionSnapshot),
     RecordVisit {
         url: String,
@@ -120,7 +120,7 @@ impl StorageHandle {
         if self.is_private {
             return;
         }
-        let _ = self.tx.send(StorageCmd::SaveSettings(settings));
+        let _ = self.tx.send(StorageCmd::SaveSettings(Box::new(settings)));
     }
 
     pub fn save_session_async(&self, session: SessionSnapshot) {

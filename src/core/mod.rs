@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod browsing_data;
 pub mod diagnostics;
 pub mod downloads;
 pub mod favicon_cache;
@@ -11,6 +12,7 @@ pub mod profile;
 pub mod resource_manager;
 pub mod session;
 pub mod settings;
+pub mod shield;
 pub mod shortcuts;
 pub mod tab;
 pub mod theme;

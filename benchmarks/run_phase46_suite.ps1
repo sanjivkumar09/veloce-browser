@@ -47,7 +47,8 @@ foreach ($sc in $scenarios) {
     $outJson = "benchmarks\results\veloce_$($sc.Name).json"
     Remove-Item $outJson -ErrorAction SilentlyContinue
     $prof = "bench46_$($sc.Name)"
-    $argStr = "--profile $prof --url $u1 --url $u2 --url $u3 --bench-tabs $($sc.Tabs) $($sc.Extra) --test-bench-output $outJson --bench-exit"
+    $urlsArg = if ($sc.Tabs -eq 1) { "--url $u1" } else { "--url $u1 --url $u2 --url $u3 --bench-tabs $($sc.Tabs)" }
+    $argStr = "--profile $prof $urlsArg $($sc.Extra) --test-bench-output $outJson --bench-exit"
     $p = Start-Process -FilePath $Exe -ArgumentList $argStr -PassThru
     $p.WaitForExit(35000) | Out-Null
     if (-not $p.HasExited) { cmd /c "taskkill /F /T /PID $($p.Id) >nul 2>&1" }

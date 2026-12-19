@@ -1,9 +1,9 @@
-use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
-    Ellipse, FillRect, GetStockObject, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, NULL_BRUSH, PS_SOLID, TRANSPARENT,
+    Ellipse, FillRect, GetStockObject, LineTo, MoveToEx, Polygon, RoundRect, SelectObject,
+    SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, NULL_BRUSH, PS_SOLID, TRANSPARENT,
 };
 
 use crate::core::favicon_cache::FaviconCache;
@@ -29,6 +29,7 @@ pub enum ChromeHit {
     Forward,
     ReloadOrStop,
     SiteInfo,
+    Shield,
     Bookmark,
     Downloads,
     DevTools,
@@ -60,6 +61,7 @@ pub struct ChromeLayout {
     pub forward_rect: RECT,
     pub reload_rect: RECT,
     pub site_info_rect: RECT,
+    pub shield_rect: RECT,
     pub omnibox_outer_rect: RECT,
     pub omnibox_edit_rect: RECT,
     pub bookmark_rect: RECT,
@@ -109,6 +111,7 @@ impl ChromeLayout {
             forward_rect: RECT::default(),
             reload_rect: RECT::default(),
             site_info_rect: RECT::default(),
+            shield_rect: RECT::default(),
             omnibox_outer_rect: RECT::default(),
             omnibox_edit_rect: RECT::default(),
             bookmark_rect: RECT::default(),
@@ -416,13 +419,19 @@ impl ChromeLayout {
             right: layout.omnibox_outer_rect.left + scale_px(4, dpi) + site_w,
             bottom: btn_top + btn_h - scale_px(2, dpi),
         };
+        layout.shield_rect = RECT {
+            left: layout.site_info_rect.right + scale_px(2, dpi),
+            top: btn_top + scale_px(2, dpi),
+            right: layout.site_info_rect.right + scale_px(2, dpi) + site_w,
+            bottom: btn_top + btn_h - scale_px(2, dpi),
+        };
 
         let inset_y = scale_px(5, dpi);
         layout.omnibox_edit_rect = RECT {
-            left: layout.site_info_rect.right + scale_px(4, dpi),
+            left: layout.shield_rect.right + scale_px(4, dpi),
             top: layout.omnibox_outer_rect.top + inset_y,
             right: (layout.omnibox_outer_rect.right - scale_px(10, dpi))
-                .max(layout.site_info_rect.right + 20),
+                .max(layout.shield_rect.right + 20),
             bottom: layout.omnibox_outer_rect.bottom - inset_y,
         };
 
@@ -504,6 +513,9 @@ impl ChromeLayout {
         }
         if pt_in_rect(self.site_info_rect, x, y) {
             return ChromeHit::SiteInfo;
+        }
+        if pt_in_rect(self.shield_rect, x, y) {
+            return ChromeHit::Shield;
         }
         if pt_in_rect(self.bookmark_rect, x, y) {
             return ChromeHit::Bookmark;
@@ -948,6 +960,19 @@ pub unsafe fn paint_chrome(
         .map(|t| t.url.starts_with("https://"))
         .unwrap_or(false);
     draw_site_info_icon(hdc, layout.site_info_rect, is_https, palette, layout.dpi);
+    let shield_active = settings.shield.mode != crate::core::shield::ShieldMode::Off
+        && active_tab
+            .and_then(|t| crate::core::shield::extract_host_str(&t.url))
+            .map(|h| !settings.shield.is_site_disabled(&h))
+            .unwrap_or(true);
+    draw_shield_icon(
+        hdc,
+        layout.shield_rect,
+        shield_active,
+        hover == ChromeHit::Shield,
+        palette,
+        layout.dpi,
+    );
 
     if settings.show_bookmark_btn {
         draw_icon_btn(
@@ -1285,6 +1310,72 @@ unsafe fn draw_site_info_icon(
         let r = scale_px(4, dpi);
         let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
     }
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old);
+    let _ = DeleteObject(pen);
+}
+
+unsafe fn draw_shield_icon(
+    hdc: HDC,
+    rect: RECT,
+    active: bool,
+    hovered: bool,
+    palette: &ThemePalette,
+    dpi: u32,
+) {
+    if rect.right <= rect.left {
+        return;
+    }
+    if hovered {
+        draw_round_box(
+            hdc,
+            rect,
+            scale_px(5, dpi),
+            palette.tab_hover_bg,
+            palette.omnibox_border,
+        );
+    }
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    let w = scale_px(5, dpi);
+    let h_top = scale_px(5, dpi);
+    let h_mid = scale_px(1, dpi);
+    let h_bot = scale_px(6, dpi);
+    let color = if active {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    let pen = CreatePen(PS_SOLID, scale_px(1, dpi).max(1), COLORREF(color));
+    let old = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let pts = [
+        POINT {
+            x: cx,
+            y: cy - h_top,
+        },
+        POINT {
+            x: cx + w,
+            y: cy - h_top + scale_px(2, dpi),
+        },
+        POINT {
+            x: cx + w,
+            y: cy + h_mid,
+        },
+        POINT {
+            x: cx,
+            y: cy + h_bot,
+        },
+        POINT {
+            x: cx - w,
+            y: cy + h_mid,
+        },
+        POINT {
+            x: cx - w,
+            y: cy - h_top + scale_px(2, dpi),
+        },
+    ];
+    let _ = Polygon(hdc, &pts);
     SelectObject(hdc, old_b);
     SelectObject(hdc, old);
     let _ = DeleteObject(pen);

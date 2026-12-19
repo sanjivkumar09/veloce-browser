@@ -2,14 +2,19 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
 };
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
-    ICoreWebView2Environment8, ICoreWebView2Settings4, ICoreWebView2_15, ICoreWebView2_16,
-    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    ICoreWebView2Environment8, ICoreWebView2Profile2, ICoreWebView2Settings4, ICoreWebView2_13,
+    ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
@@ -20,29 +25,37 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
     COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler,
+    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::core::{Interface, HSTRING, PWSTR};
+use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::IStream;
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::core::browsing_data::BrowsingDataSelection;
 use crate::core::downloads::{
     default_downloads_dir, is_potentially_dangerous_filename, sanitize_filename,
     unique_download_path, DownloadStatus,
 };
 use crate::core::navigation::is_safe_navigation_uri;
 use crate::core::permissions::{PermissionDecision, PermissionKind, PermissionsManager};
+use crate::core::shield::{ShieldDecision, ShieldEngine};
 use crate::core::tab::TabId;
 
 pub const WM_APP_BROWSER_EVENT: u32 = 0x8001;
@@ -214,6 +227,7 @@ struct EventTokens {
     audible_changed: Option<EventRegistrationToken>,
     favicon_changed: Option<EventRegistrationToken>,
     download_starting: Option<EventRegistrationToken>,
+    web_resource_requested: Option<EventRegistrationToken>,
 }
 
 pub struct TabController {
@@ -267,6 +281,9 @@ impl TabController {
                     let _ = wv4.remove_DownloadStarting(t);
                 }
             }
+            if let Some(t) = self.tokens.web_resource_requested {
+                let _ = self.webview.remove_WebResourceRequested(t);
+            }
             let _ = self.controller.Close();
         }
     }
@@ -278,6 +295,8 @@ pub struct WebView2Host {
     hwnd: HWND,
     is_private: bool,
     download_dir: PathBuf,
+    shield: Arc<ShieldEngine>,
+    permissions: Arc<RwLock<PermissionsManager>>,
     env: Option<ICoreWebView2Environment>,
     browser_pid: Option<u32>,
     controllers: HashMap<TabId, TabController>,
@@ -288,11 +307,19 @@ pub struct WebView2Host {
 
 impl WebView2Host {
     #[allow(clippy::arc_with_non_send_sync)]
-    pub fn new(hwnd: HWND, is_private: bool, download_dir: Option<PathBuf>) -> Self {
+    pub fn new(
+        hwnd: HWND,
+        is_private: bool,
+        download_dir: Option<PathBuf>,
+        shield: Arc<ShieldEngine>,
+        permissions: Arc<RwLock<PermissionsManager>>,
+    ) -> Self {
         Self {
             hwnd,
             is_private,
             download_dir: download_dir.unwrap_or_else(default_downloads_dir),
+            shield,
+            permissions,
             env: None,
             browser_pid: None,
             controllers: HashMap::new(),
@@ -672,19 +699,28 @@ impl WebView2Host {
             }
         }
 
-        // PermissionRequested
+        // PermissionRequested -> evaluate origin-specific & default policies
         {
+            let perms = Arc::clone(&self.permissions);
             let mut token = EventRegistrationToken::default();
             let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
                     let mut user_initiated = BOOL(0);
+                    let mut uri_ptr = PWSTR::null();
                     unsafe {
                         let _ = args.PermissionKind(&mut raw_kind);
                         let _ = args.IsUserInitiated(&mut user_initiated);
+                        let _ = args.Uri(&mut uri_ptr);
                     }
+                    let origin_uri = take_pwstr(uri_ptr);
                     let kind = map_permission_kind(raw_kind);
-                    let decision = PermissionsManager::evaluate(kind, user_initiated.as_bool());
+                    let decision = perms
+                        .read()
+                        .map(|m| m.evaluate_for_origin(&origin_uri, kind, user_initiated.as_bool()))
+                        .unwrap_or_else(|_| {
+                            PermissionsManager::evaluate(kind, user_initiated.as_bool())
+                        });
                     let state = match decision {
                         PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
                         PermissionDecision::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
@@ -942,7 +978,122 @@ impl WebView2Host {
             }
         }
 
+        // WebResourceRequested -> Veloce Shield ad & tracker filtering
+        if let Some(env_clone) = self.env.clone() {
+            let shield = Arc::clone(&self.shield);
+            let mut token = EventRegistrationToken::default();
+            unsafe {
+                let _ = webview
+                    .AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            }
+            let handler =
+                WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let Ok(req) = (unsafe { args.Request() }) else {
+                        return Ok(());
+                    };
+                    let mut uri_ptr = PWSTR::null();
+                    if unsafe { req.Uri(&mut uri_ptr) }.is_err() {
+                        return Ok(());
+                    }
+                    let req_uri = take_pwstr(uri_ptr);
+
+                    let source_uri = sender
+                        .and_then(|wv| {
+                            let mut s_ptr = PWSTR::null();
+                            unsafe { wv.Source(&mut s_ptr) }
+                                .ok()
+                                .map(|_| take_pwstr(s_ptr))
+                        })
+                        .unwrap_or_else(|| req_uri.clone());
+
+                    let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                    unsafe {
+                        let _ = args.ResourceContext(&mut ctx);
+                    }
+                    let res_type = map_resource_context(ctx);
+
+                    if let ShieldDecision::Block(_) =
+                        shield.evaluate_request(tab_id, &req_uri, &source_uri, res_type)
+                    {
+                        if let Ok(resp) = unsafe {
+                            env_clone.CreateWebResourceResponse(
+                                None,
+                                403,
+                                w!("Blocked by Veloce Shield"),
+                                w!(""),
+                            )
+                        } {
+                            unsafe {
+                                let _ = args.SetResponse(&resp);
+                            }
+                        }
+                    }
+                    Ok(())
+                }));
+            if unsafe { webview.add_WebResourceRequested(&handler, &mut token) }.is_ok() {
+                tokens.web_resource_requested = Some(token);
+            }
+        }
+
         tokens
+    }
+
+    pub fn clear_browsing_data(&self, sel: BrowsingDataSelection, cutoff_epoch_s: i64) -> bool {
+        let Some(tc) = self.controllers.values().next() else {
+            return false;
+        };
+        let Ok(wv13) = tc.webview.cast::<ICoreWebView2_13>() else {
+            return false;
+        };
+        let Ok(prof) = (unsafe { wv13.Profile() }) else {
+            return false;
+        };
+        let Ok(prof2) = prof.cast::<ICoreWebView2Profile2>() else {
+            return false;
+        };
+
+        let mut kinds: u32 = 0;
+        if sel.cookies {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES.0 as u32;
+        }
+        if sel.cache {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0 as u32;
+        }
+        if sel.site_storage {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE.0 as u32;
+        }
+        if sel.downloads {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0 as u32;
+        }
+        if sel.autofill {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL.0 as u32;
+        }
+        if sel.passwords {
+            kinds |= COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE.0 as u32;
+        }
+        if kinds == 0 {
+            return true;
+        }
+
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(())));
+        let data_kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(kinds as i32);
+        unsafe {
+            if cutoff_epoch_s <= 0 {
+                prof2.ClearBrowsingData(data_kinds, &handler).is_ok()
+            } else {
+                prof2
+                    .ClearBrowsingDataInTimeRange(
+                        data_kinds,
+                        cutoff_epoch_s as f64,
+                        f64::MAX,
+                        &handler,
+                    )
+                    .is_ok()
+            }
+        }
     }
 
     pub fn navigate(&self, tab_id: TabId, url: &str) {
@@ -1205,6 +1356,19 @@ fn push_event(events: &Arc<Mutex<EventQueue>>, hwnd: HWND, event: BrowserEvent) 
     }
     unsafe {
         let _ = PostMessageW(hwnd, WM_APP_BROWSER_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn map_resource_context(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    match ctx {
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "document",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST => "xmlhttprequest",
+        c if c == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        _ => "other",
     }
 }
 

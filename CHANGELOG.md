@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.5.0] - 2026-12-19 (Phase 5)
+### Added
+- **Veloce Shield Content Blocker** (`src/core/shield.rs`): `adblock-rust` (`adblock v0.13.9`) integrated with WebView2 `WebResourceRequested` (`AddWebResourceRequestedFilter` + `CreateWebResourceResponse` 403) supporting `Off`, `Balanced`, and `Strict` modes, per-site exclusions, real per-tab ad/tracker block counts, and background HTTPS filter-list updates (`curl.exe --proto =https --tlsv1.2 --max-filesize 10485760`).
+- **Veloce Shield Toolbar Icon & Native Panel** (`src/ui/chrome.rs`, `src/ui/shield_panel.rs`): Shield icon inside the omnibox opening a compact native `ShieldPanelWindow` with host status, real ad/tracker block counts, per-site toggle, mode selector, and shortcut to Privacy & Security settings.
+- **Origin-Specific Site Permission Manager** (`src/core/permissions.rs`): `Ask` / `Allow` / `Deny` rules per `(origin, PermissionKind)` with `Persistent` vs `SessionOnly` scopes and strict private-mode isolation.
+- **Browsing Data Controls** (`src/core/browsing_data.rs`, `src/engine/webview2.rs`): `ICoreWebView2Profile2::ClearBrowsingData` / `ClearBrowsingDataInTimeRange` + SQLite history clearing for Last Hour / All Time.
+- **Privacy & Security Settings Controls** (`src/ui/settings_window.rs`): Interactive Shield mode toggles, HTTPS filter-list update button, `Revoke All Site Permissions`, and `Clear Data (Last Hour / All Time)`.
+- **Phase 5 Benchmark Suite** (`benchmarks/run_phase5_suite.ps1`): Fixed 1-tab URL count, added 5/10/20-tab Veloce vs Chrome vs Edge comparisons, 1.5s settling for 50-cycle recovery, and Shield Off/Balanced/Strict overhead measurement.
+
 ## [0.4.0] - 2026-12-19 (Phase 4)
 ### Added
 - Native Library & Profiles Manager (`Ctrl+Shift+O` Bookmarks, `Ctrl+H` History, `Ctrl+J` Downloads, Profiles & Import).

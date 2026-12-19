@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::navigation::SearchEngine;
+use crate::core::permissions::OriginPermissionRule;
 use crate::core::resource_manager::PerformanceProfile;
+use crate::core::shield::ShieldConfig;
 use crate::core::shortcuts::ShortcutMap;
 use crate::core::theme::{ThemeMode, UiDensity, ACCENT_PRESETS};
 
@@ -146,6 +148,8 @@ pub struct BrowserSettings {
     pub history_retention_days: u32,
     pub password_autosave_enabled: bool,
     pub general_autofill_enabled: bool,
+    pub shield: ShieldConfig,
+    pub site_permissions: Vec<OriginPermissionRule>,
     pub new_tab: NewTabConfig,
     pub shortcuts: ShortcutMap,
 }
@@ -180,6 +184,8 @@ impl Default for BrowserSettings {
             history_retention_days: 90,
             password_autosave_enabled: false,
             general_autofill_enabled: false,
+            shield: ShieldConfig::default(),
+            site_permissions: Vec::new(),
             new_tab: NewTabConfig::default(),
             shortcuts: ShortcutMap::default(),
         }
