@@ -316,6 +316,8 @@ pub struct WebView2Host {
     events: Arc<Mutex<EventQueue>>,
     preferred_color_scheme: ThemeMode,
     search_engine: Arc<Mutex<SearchEngine>>,
+    visible_tab_id: Option<TabId>,
+    last_bounds: Option<RECT>,
 }
 
 impl WebView2Host {
@@ -345,6 +347,8 @@ impl WebView2Host {
                 ThemeMode::System
             },
             search_engine: Arc::new(Mutex::new(SearchEngine::default())),
+            visible_tab_id: None,
+            last_bounds: None,
         }
     }
 
@@ -571,6 +575,18 @@ impl WebView2Host {
                 tokens,
             },
         );
+        if visible {
+            if let Some(prev) = self.visible_tab_id.replace(tab_id) {
+                if prev != tab_id {
+                    if let Some(prev_tc) = self.controllers.get(&prev) {
+                        unsafe {
+                            let _ = prev_tc.controller.SetIsVisible(false);
+                        }
+                    }
+                }
+            }
+            self.last_bounds = Some(bounds);
+        }
         Some(initial_url)
     }
 
@@ -1451,20 +1467,52 @@ impl WebView2Host {
         }
     }
 
-    pub fn set_active_tab(&self, active_id: Option<TabId>, bounds: RECT, hide_all: bool) {
-        for (&id, tc) in &self.controllers {
-            let show = !hide_all && active_id == Some(id);
-            unsafe {
-                if show {
-                    let _ = tc.controller.SetBounds(bounds);
+    pub fn set_active_tab(&mut self, active_id: Option<TabId>, bounds: RECT, hide_all: bool) {
+        let target_visible = if hide_all { None } else { active_id };
+        let prev_visible = self.visible_tab_id;
+        let bounds_changed = self.last_bounds.map(|b| {
+            b.left != bounds.left
+                || b.top != bounds.top
+                || b.right != bounds.right
+                || b.bottom != bounds.bottom
+        }) != Some(false);
+
+        // Show the new active controller FIRST so there is never an empty blank frame.
+        if let Some(tid) = target_visible {
+            if let Some(tc) = self.controllers.get(&tid) {
+                unsafe {
+                    if prev_visible != Some(tid) || bounds_changed {
+                        let _ = tc.controller.SetBounds(bounds);
+                    }
+                    if prev_visible != Some(tid) {
+                        let _ = tc.controller.SetIsVisible(true);
+                    }
                 }
-                let _ = tc.controller.SetIsVisible(show);
             }
+        }
+
+        // Then hide only the previously visible controller (O(1) instead of scanning all tabs).
+        if let Some(prev_id) = prev_visible {
+            if Some(prev_id) != target_visible {
+                if let Some(prev_tc) = self.controllers.get(&prev_id) {
+                    unsafe {
+                        let _ = prev_tc.controller.SetIsVisible(false);
+                    }
+                }
+            }
+        }
+
+        self.visible_tab_id = target_visible;
+        if target_visible.is_some() {
+            self.last_bounds = Some(bounds);
         }
     }
 
     pub fn close_tab(&mut self, tab_id: TabId) {
         self.pending_tabs.remove(&tab_id);
+        if self.visible_tab_id == Some(tab_id) {
+            self.visible_tab_id = None;
+        }
         if let Some(tc) = self.controllers.remove(&tab_id) {
             tc.teardown();
         }
@@ -1472,6 +1520,7 @@ impl WebView2Host {
 
     pub fn close_all(&mut self) {
         self.pending_tabs.clear();
+        self.visible_tab_id = None;
         for (_, tc) in self.controllers.drain() {
             tc.teardown();
         }

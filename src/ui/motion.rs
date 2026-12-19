@@ -91,8 +91,11 @@ impl Tween {
 
 pub struct MotionState {
     pub hover_t: Tween,
+    pub press_t: Tween,
+    pub tab_hover_t: Tween,
     pub omnibox_focus_t: Tween,
     pub active_tab_x: Tween,
+    pub active_tab_w: Tween,
     pub sidebar_w: Tween,
     pub ntp_entrance_t: Tween,
     pub theme_t: Tween,
@@ -105,8 +108,11 @@ impl MotionState {
     pub fn new(initial_sidebar_w: f32) -> Self {
         Self {
             hover_t: Tween::settled(0.0),
+            press_t: Tween::settled(0.0),
+            tab_hover_t: Tween::settled(0.0),
             omnibox_focus_t: Tween::settled(0.0),
             active_tab_x: Tween::settled(0.0),
+            active_tab_w: Tween::settled(0.0),
             sidebar_w: Tween::settled(initial_sidebar_w),
             ntp_entrance_t: Tween::settled(1.0),
             theme_t: Tween::settled(1.0),
@@ -119,6 +125,28 @@ impl MotionState {
     pub fn trigger_hover(&mut self, active: bool, intensity: MotionIntensity, now: Instant) {
         let scale = intensity.duration_scale();
         self.hover_t.retarget(
+            if active { 1.0 } else { 0.0 },
+            110.0,
+            Easing::EaseOutCubic,
+            now,
+            scale,
+        );
+    }
+
+    pub fn trigger_press(&mut self, active: bool, intensity: MotionIntensity, now: Instant) {
+        let scale = intensity.duration_scale();
+        self.press_t.retarget(
+            if active { 1.0 } else { 0.0 },
+            90.0,
+            Easing::EaseOutCubic,
+            now,
+            scale,
+        );
+    }
+
+    pub fn trigger_tab_hover(&mut self, active: bool, intensity: MotionIntensity, now: Instant) {
+        let scale = intensity.duration_scale();
+        self.tab_hover_t.retarget(
             if active { 1.0 } else { 0.0 },
             120.0,
             Easing::EaseOutCubic,
@@ -136,26 +164,29 @@ impl MotionState {
         let scale = intensity.duration_scale();
         self.omnibox_focus_t.retarget(
             if focused { 1.0 } else { 0.0 },
-            160.0,
+            180.0,
             Easing::EaseOutCubic,
             now,
             scale,
         );
     }
 
-    #[allow(dead_code)]
-    pub fn trigger_active_tab_x(
+    pub fn trigger_active_tab_rect(
         &mut self,
         target_x: f32,
+        target_w: f32,
         intensity: MotionIntensity,
         now: Instant,
     ) {
         let scale = intensity.duration_scale();
-        if (self.active_tab_x.to - 0.0).abs() < 0.01 && !self.active_tab_x.is_active(now) {
+        if (self.active_tab_w.to - 0.0).abs() < 0.01 && !self.active_tab_w.is_active(now) {
             self.active_tab_x = Tween::settled(target_x);
+            self.active_tab_w = Tween::settled(target_w);
         } else {
             self.active_tab_x
-                .retarget(target_x, 190.0, Easing::EaseOutCubic, now, scale);
+                .retarget(target_x, 150.0, Easing::EaseOutCubic, now, scale);
+            self.active_tab_w
+                .retarget(target_w, 150.0, Easing::EaseOutCubic, now, scale);
         }
     }
 
@@ -239,8 +270,11 @@ impl MotionState {
 
     pub fn has_active(&self, now: Instant) -> bool {
         self.hover_t.is_active(now)
+            || self.press_t.is_active(now)
+            || self.tab_hover_t.is_active(now)
             || self.omnibox_focus_t.is_active(now)
             || self.active_tab_x.is_active(now)
+            || self.active_tab_w.is_active(now)
             || self.sidebar_w.is_active(now)
             || self.ntp_entrance_t.is_active(now)
             || self.theme_t.is_active(now)

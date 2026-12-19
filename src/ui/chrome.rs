@@ -572,7 +572,8 @@ impl ChromeLayout {
             if cr.right > cr.left && pt_in_rect(*cr, x, y) {
                 return ChromeHit::TabClose(*tab_idx);
             }
-            if pt_in_rect(*tr, x, y) {
+            let hit_top = if self.tab_strip_height > 0 { 0 } else { tr.top };
+            if x >= tr.left && x < tr.right && y >= hit_top && y < tr.bottom {
                 return ChromeHit::Tab(*tab_idx);
             }
         }
@@ -1601,6 +1602,7 @@ pub unsafe fn paint_chrome_d2d(
     bookmarks: &[BookmarkEntry],
     favicons: &FaviconCache,
     hover: ChromeHit,
+    pressed_hit: Option<ChromeHit>,
     focused_hit: Option<ChromeHit>,
     palette: &ThemePalette,
     is_private: bool,
@@ -1745,6 +1747,8 @@ pub unsafe fn paint_chrome_d2d(
     let compact_icons =
         layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons;
     let hover_t = motion.hover_t.value_at(now);
+    let tab_hover_t = motion.tab_hover_t.value_at(now);
+    let press_t = motion.press_t.value_at(now);
 
     for &(tab_idx, tr, cr) in &layout.tab_entries {
         let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
@@ -1793,8 +1797,11 @@ pub unsafe fn paint_chrome_d2d(
                     1.0,
                 );
             }
+        } else if pressed_hit == Some(ChromeHit::Tab(tab_idx)) {
+            let bg = lerp_colorref(strip_bg, palette.pressed_bg, press_t.max(0.75));
+            d2d.fill_rounded_rect(draw_tr, corner, bg, 1.0);
         } else if is_hover {
-            let bg = lerp_colorref(strip_bg, palette.tab_hover_bg, hover_t.max(0.65));
+            let bg = lerp_colorref(strip_bg, palette.tab_hover_bg, tab_hover_t.max(0.25));
             d2d.fill_rounded_rect(draw_tr, corner, bg, 1.0);
         }
 
@@ -1957,6 +1964,26 @@ pub unsafe fn paint_chrome_d2d(
         );
     }
 
+    // Smooth animated tab selection underline in horizontal tab strip
+    if layout.tab_strip_height > 0 && motion.active_tab_w.value_at(now) > 8.0 {
+        let ind_x = motion.active_tab_x.value_at(now) as i32;
+        let ind_w = motion.active_tab_w.value_at(now) as i32;
+        let pad_x = scale_px(12, layout.dpi).min(ind_w / 4);
+        if ind_w > pad_x * 2 + 4 {
+            d2d.fill_rounded_rect(
+                RECT {
+                    left: ind_x + pad_x,
+                    top: layout.tab_strip_height - scale_px(3, layout.dpi),
+                    right: ind_x + ind_w - pad_x,
+                    bottom: layout.tab_strip_height - scale_px(1, layout.dpi),
+                },
+                1.0 * dpi_s,
+                palette.accent,
+                0.75,
+            );
+        }
+    }
+
     // 6. Toolbar buttons
     let active_tab = tab_mgr.active_tab();
     let can_back = active_tab.map(|t| t.can_go_back).unwrap_or(false);
@@ -1968,20 +1995,25 @@ pub unsafe fn paint_chrome_d2d(
             if r.right <= r.left {
                 return;
             }
+            let prs = pressed_hit == Some(hit) && enabled;
             let hov = hover == hit && enabled;
             let foc = focused_hit == Some(hit);
-            if hov {
-                d2d.fill_rounded_rect(r, 7.0 * dpi_s, palette.tab_hover_bg, 1.0);
+            if prs {
+                let bg = lerp_colorref(palette.toolbar_bg, palette.pressed_bg, press_t.max(0.75));
+                d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, 1.0);
+            } else if hov {
+                let bg = lerp_colorref(palette.toolbar_bg, palette.hover_bg, hover_t.max(0.25));
+                d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, 1.0);
             }
             if foc {
                 d2d.stroke_rounded_rect(r, 7.0 * dpi_s, palette.focus_ring, 1.0, 1.5);
             }
             let fg = col_override.unwrap_or(if enabled {
-                palette.text_primary
+                palette.icon_primary
             } else {
-                palette.text_muted
+                palette.text_disabled
             });
-            d2d.draw_icon(ic, r, fg, if enabled { 1.0 } else { 0.42 }, dpi_s);
+            d2d.draw_icon(ic, r, fg, if enabled { 1.0 } else { 0.45 }, dpi_s);
         };
 
     draw_tb_icon(

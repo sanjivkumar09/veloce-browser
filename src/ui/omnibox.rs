@@ -3,13 +3,15 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HDC, HFONT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, SendMessageW,
     SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOP, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS,
-    WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_SETFOCUS, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 
 const EM_SETSEL: u32 = 0x00B1;
@@ -25,6 +27,8 @@ pub const WM_APP_OMNIBOX_ARROW: u32 = 0x8006;
 pub struct Omnibox {
     hwnd: HWND,
     bg_brush: Option<windows::Win32::Graphics::Gdi::HBRUSH>,
+    last_rect: Option<RECT>,
+    last_visible: Option<bool>,
 }
 
 impl Omnibox {
@@ -52,6 +56,8 @@ impl Omnibox {
         Ok(Self {
             hwnd,
             bg_brush: None,
+            last_rect: None,
+            last_visible: None,
         })
     }
 
@@ -59,26 +65,51 @@ impl Omnibox {
         self.hwnd
     }
 
-    pub unsafe fn set_bounds(&self, rect: RECT, visible: bool) {
+    pub unsafe fn set_bounds(&mut self, rect: RECT, visible: bool) {
+        let vis_changed = self.last_visible != Some(visible);
+        let rect_changed = self.last_rect.map(|r| {
+            r.left != rect.left
+                || r.top != rect.top
+                || r.right != rect.right
+                || r.bottom != rect.bottom
+        }) != Some(false);
+
+        if !vis_changed && !rect_changed {
+            return;
+        }
+
+        self.last_visible = Some(visible);
         if visible {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOP,
-                rect.left,
-                rect.top,
-                (rect.right - rect.left).max(10),
-                (rect.bottom - rect.top).max(10),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        } else {
+            if vis_changed {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            if rect_changed || vis_changed {
+                self.last_rect = Some(rect);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOP,
+                    rect.left,
+                    rect.top,
+                    (rect.right - rect.left).max(10),
+                    (rect.bottom - rect.top).max(10),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        } else if vis_changed {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
     }
 
     pub unsafe fn set_text(&self, text: &str) {
+        if self.get_text() == text {
+            return;
+        }
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(self.hwnd, windows::core::PCWSTR(wide.as_ptr()));
+    }
+
+    pub fn is_focused(&self) -> bool {
+        unsafe { GetFocus() == self.hwnd }
     }
 
     pub unsafe fn get_text(&self) -> String {
@@ -107,6 +138,7 @@ impl Omnibox {
         self.bg_brush = Some(CreateSolidBrush(windows::Win32::Foundation::COLORREF(
             palette.omnibox_bg,
         )));
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, true);
     }
 
     pub unsafe fn handle_ctlcolor(&self, hdc: HDC, palette: &ThemePalette) -> LRESULT {
@@ -146,6 +178,7 @@ unsafe extern "system" fn omnibox_subclass_proc(
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut core::ffi::c_void);
     match msg {
+        WM_ERASEBKGND => return LRESULT(1),
         WM_SETFOCUS => {
             let _ = PostMessageW(parent, WM_APP_OMNIBOX_FOCUS, WPARAM(1), LPARAM(0));
         }
