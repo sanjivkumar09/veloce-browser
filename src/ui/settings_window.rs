@@ -30,9 +30,10 @@ use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle};
 pub const WM_APP_SETTINGS_CMD: u32 = 0x8020;
 pub const WM_APP_SETTINGS_CLOSED: u32 = 0x8021;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
     General,
+    #[default]
     Appearance,
     TabsAndWorkspaces,
     Performance,
@@ -110,10 +111,12 @@ pub enum SettingsCmd {
     ClearBrowsingData(crate::core::browsing_data::ClearTimeRange),
 }
 
+#[allow(dead_code)]
 pub struct SettingsWindow {
     hwnd: HWND,
 }
 
+#[allow(dead_code)]
 struct SettingsWinState {
     browser_hwnd: HWND,
     search_hwnd: HWND,
@@ -132,6 +135,7 @@ struct SettingsWinState {
     d2d: Option<D2dRenderer>,
 }
 
+#[allow(dead_code)]
 impl SettingsWindow {
     pub unsafe fn open(
         browser_hwnd: HWND,
@@ -838,6 +842,7 @@ impl SettingsWinState {
     }
 }
 
+#[allow(dead_code)]
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -955,6 +960,7 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 }
 
+#[allow(dead_code)]
 unsafe fn paint_settings_win_d2d(hwnd: HWND, w: i32, h: i32, st: &mut SettingsWinState) {
     let p = st.palette;
     let dpi = st.dpi;

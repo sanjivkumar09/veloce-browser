@@ -352,8 +352,10 @@ impl ChromeLayout {
             let row_h = scale_px(28, dpi);
             let close_sz = scale_px(16, dpi);
             let mut seen_groups: Vec<TabGroupId> = Vec::new();
-            for &tab_idx in &visible_indices {
+            let mut overflow = false;
+            for &tab_idx in visible_indices.iter().skip(tab_scroll_offset) {
                 if sy + row_h > height - scale_px(40, dpi) {
+                    overflow = true;
                     break;
                 }
                 let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
@@ -402,6 +404,7 @@ impl ChromeLayout {
                 layout.tab_entries.push((tab_idx, tr, cr));
                 sy += row_h + scale_px(3, dpi);
             }
+            layout.overflow_active = overflow || tab_scroll_offset > 0;
 
             layout.new_tab_rect = RECT {
                 left: pad,

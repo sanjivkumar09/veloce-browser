@@ -10,6 +10,7 @@ pub enum DownloadStatus {
 }
 
 impl DownloadStatus {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::InProgress => "Downloading",
@@ -22,6 +23,7 @@ impl DownloadStatus {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct DownloadRecord {
     pub id: u64,
     pub filename: String,
@@ -36,6 +38,7 @@ pub struct DownloadRecord {
 }
 
 impl DownloadRecord {
+    #[allow(dead_code)]
     pub fn progress_percent(&self) -> Option<u32> {
         let total = self.total_bytes?;
         if total == 0 {
@@ -44,6 +47,7 @@ impl DownloadRecord {
         Some(((self.bytes_received.saturating_mul(100)) / total).min(100) as u32)
     }
 
+    #[allow(dead_code)]
     pub fn eta_seconds(&self) -> Option<u64> {
         let total = self.total_bytes?;
         if self.speed_bps == 0 || self.bytes_received >= total {

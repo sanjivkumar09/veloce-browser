@@ -200,7 +200,7 @@ impl Default for ShortcutMap {
         );
         m.insert(
             BrowserCommand::ToggleSidebar,
-            KeyBinding::new(true, false, false, b'B' as u16),
+            KeyBinding::new(true, true, false, b'B' as u16),
         );
         m.insert(
             BrowserCommand::OpenSettings,
@@ -338,6 +338,16 @@ mod tests {
         assert_eq!(
             map.match_key(true, false, false, b'T' as u16),
             Some(BrowserCommand::NewTab)
+        );
+    }
+
+    #[test]
+    fn ctrl_b_does_not_conflict_with_rich_text_editors() {
+        let map = ShortcutMap::default();
+        assert_eq!(map.match_key(true, false, false, b'B' as u16), None);
+        assert_eq!(
+            map.match_key(true, true, false, b'B' as u16),
+            Some(BrowserCommand::ToggleSidebar)
         );
     }
 }

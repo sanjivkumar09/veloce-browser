@@ -72,7 +72,7 @@ use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome_d2d, pt_in_rect, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::find_bar::{
-    FindBar, FindHit, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
+    FindBar, FindHit, WM_APP_FIND_CHANGED, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
 };
 use crate::ui::internal_pages::{
     hit_test_internal_page, paint_internal_page_d2d, prompt_text_dialog, InternalHitAction,
@@ -84,7 +84,9 @@ use crate::ui::manager_window::{
 };
 use crate::ui::motion::MotionState;
 use crate::ui::new_tab::{paint_new_tab_d2d, NewTabHit, NewTabLayout, WallpaperCache};
-use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
+use crate::ui::omnibox::{
+    Omnibox, WM_APP_FORWARD_SHORTCUT, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT,
+};
 use crate::ui::omnibox_popup::{
     OmniboxPopup, OmniboxSuggestion, SuggestionKind, WM_APP_OMNIBOX_PICK,
 };
@@ -384,12 +386,10 @@ impl BrowserApp {
 
     unsafe fn open_internal_page(&mut self, host: &str) {
         let url = BRANDING.internal_url(host);
-        if let Some(kind) = InternalPageKind::from_url(&url) {
-            if let InternalPageKind::Library(tab) = kind {
-                self.internal_state.library_tab = tab;
-                self.internal_state.library_selected = None;
-                self.internal_state.library_scroll = 0;
-            }
+        if let Some(InternalPageKind::Library(tab)) = InternalPageKind::from_url(&url) {
+            self.internal_state.library_tab = tab;
+            self.internal_state.library_selected = None;
+            self.internal_state.library_scroll = 0;
         }
         self.refresh_internal_data();
         if let Some(idx) = self
@@ -561,6 +561,8 @@ impl BrowserApp {
         self.relayout();
         if should_focus_web && !self.find_bar.visible {
             self.webview.focus_webview(tab_id);
+        } else if !should_focus_web && !self.omnibox.is_focused() && !self.find_bar.visible {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.hwnd);
         }
         self.sync_omnibox_and_title();
     }
@@ -1140,6 +1142,39 @@ impl BrowserApp {
             }
             InternalHitAction::SetLightVariant(v) => {
                 self.settings.current.light_variant = v;
+                self.apply_settings_change();
+            }
+            InternalHitAction::ChooseWallpaper => {
+                let cur = self
+                    .settings
+                    .current
+                    .new_tab
+                    .wallpaper_path
+                    .clone()
+                    .unwrap_or_default();
+                if let Some(path) = prompt_text_dialog(
+                    self.hwnd,
+                    "New-Tab Wallpaper",
+                    "Local image path (PNG/JPG/BMP):",
+                    &cur,
+                    self.palette,
+                    self.font,
+                ) {
+                    let trimmed = path.trim();
+                    self.settings.current.new_tab.wallpaper_path = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                    self.apply_settings_change();
+                }
+            }
+            InternalHitAction::ClearWallpaper => {
+                self.settings.current.new_tab.wallpaper_path = None;
+                self.apply_settings_change();
+            }
+            InternalHitAction::ToggleAskWhereToSave => {
+                self.settings.current.ask_where_to_save = !self.settings.current.ask_where_to_save;
                 self.apply_settings_change();
             }
             InternalHitAction::Settings(cmd) => {
@@ -1838,6 +1873,7 @@ impl BrowserApp {
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+        let pure_ctrl = ctrl && !alt;
 
         if vk == 0x75 && !ctrl && !shift && !alt {
             // F6: Cycle keyboard focus between Omnibox and Chrome controls
@@ -1871,10 +1907,78 @@ impl BrowserApp {
                     self.webview.focus_webview(t.id);
                 }
                 let _ = InvalidateRect(self.hwnd, None, false);
-            } else if self.fullscreen {
+                return true;
+            }
+            if let Some(ref mut popup) = self.omnibox_popup {
+                if popup.is_visible() {
+                    popup.hide();
+                    return true;
+                }
+            }
+            if self.fullscreen {
                 self.toggle_fullscreen();
-            } else if let Some(tab) = self.tabs.active_tab() {
-                self.webview.stop(tab.id);
+                return true;
+            }
+            if let Some(tab) = self.tabs.active_tab() {
+                if tab.is_loading {
+                    self.webview.stop(tab.id);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if alt && !ctrl && !shift && vk == b'D' as u16 {
+            if !self.fullscreen {
+                self.omnibox.focus_and_select_all();
+            }
+            return true;
+        }
+        if vk == 0x74 && !alt {
+            // F5 / Ctrl+F5 -> Reload
+            if let Some(tab) = self.tabs.active_tab() {
+                self.webview.reload(tab.id);
+            }
+            return true;
+        }
+        if pure_ctrl && !shift && (b'1' as u16..=b'9' as u16).contains(&vk) {
+            let active_ws = self.tabs.active_workspace_id();
+            let ws_tabs: Vec<usize> = self
+                .tabs
+                .tabs()
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.workspace_id == active_ws)
+                .map(|(i, _)| i)
+                .collect();
+            if !ws_tabs.is_empty() {
+                let target_ws_pos = if vk == b'9' as u16 {
+                    ws_tabs.len() - 1
+                } else {
+                    (vk - b'1' as u16) as usize
+                };
+                if let Some(&abs_idx) = ws_tabs.get(target_ws_pos) {
+                    self.activate_tab(abs_idx);
+                }
+            }
+            return true;
+        }
+        if pure_ctrl && shift && vk == 0x2E {
+            // Ctrl+Shift+Delete -> Privacy & Security (Clear Browsing Data)
+            self.open_or_focus_settings();
+            if let Some(ref sw) = self.settings_win {
+                sw.set_category(SettingsCategory::PrivacySecurity);
+            }
+            return true;
+        }
+        if pure_ctrl && !shift && matches!(vk, 0x6B | 0x6D | 0x60) {
+            if let Some(t) = self.tabs.active_tab() {
+                let cur = self.webview.get_zoom(t.id);
+                let next = match vk {
+                    0x6B => cur + 0.1,
+                    0x6D => cur - 0.1,
+                    _ => 1.0,
+                };
+                self.webview.set_zoom(t.id, next);
             }
             return true;
         }
@@ -1883,7 +1987,7 @@ impl BrowserApp {
             .settings
             .current
             .shortcuts
-            .match_key(ctrl, shift, alt, vk)
+            .match_key(pure_ctrl, shift, alt, vk)
         else {
             return false;
         };
@@ -2126,8 +2230,7 @@ impl BrowserApp {
                     }
                 }
                 BrowserEvent::FindResult { found } => {
-                    self.find_bar.last_found = Some(found);
-                    needs_paint = true;
+                    self.find_bar.set_last_found(Some(found));
                 }
                 BrowserEvent::DocumentTitleChanged { tab_id, title } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -2290,6 +2393,10 @@ impl BrowserApp {
 
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
+        self.omnibox.set_placeholder(&format!(
+            "Search {} or enter address...",
+            self.settings.current.search_engine.label()
+        ));
         self.find_bar.update_theme(&self.palette);
         self.webview
             .set_preferred_color_scheme(self.settings.current.theme_mode);
@@ -2999,6 +3106,10 @@ pub fn run_browser(
 
         let mut omnibox = Omnibox::create(hwnd, font)?;
         omnibox.update_theme(&palette);
+        omnibox.set_placeholder(&format!(
+            "Search {} or enter address...",
+            initial_settings.search_engine.label()
+        ));
         let omnibox_popup = OmniboxPopup::create(hwnd, palette, dpi).ok();
         let d2d = D2dRenderer::new().ok();
         let motion = MotionState::new(initial_settings.sidebar_width as f32);
@@ -3077,14 +3188,12 @@ pub fn run_browser(
                 };
                 if let Some(rules) = rules {
                     let ptr = Box::into_raw(Box::new(rules)) as usize;
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            HWND(hwnd_raw as *mut core::ffi::c_void),
-                            WM_APP_FILTER_RULES,
-                            WPARAM(ptr),
-                            LPARAM(0),
-                        );
-                    }
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        HWND(hwnd_raw as *mut core::ffi::c_void),
+                        WM_APP_FILTER_RULES,
+                        WPARAM(ptr),
+                        LPARAM(0),
+                    );
                 }
             });
         }
@@ -4011,6 +4120,16 @@ unsafe extern "system" fn wnd_proc(
                         0x08 => {
                             target.pop();
                         }
+                        0x7F => {
+                            // Ctrl+Backspace clears search
+                            target.clear();
+                        }
+                        0x16 => {
+                            // Ctrl+V paste from clipboard text
+                            if let Ok(text) = read_clipboard_text(hwnd) {
+                                target.push_str(&text);
+                            }
+                        }
                         0x1B => {
                             target.clear();
                             app.internal_search_focused = false;
@@ -4033,17 +4152,44 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL => {
+            if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                if let Some(t) = app.tabs.active_tab() {
+                    let z = app.webview.get_zoom(t.id) + if delta > 0 { 0.1 } else { -0.1 };
+                    app.webview.set_zoom(t.id, z);
+                }
+                return LRESULT(0);
+            }
+            if app.chrome_layout.sidebar_width > 0 {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt.x >= 0 && pt.x < app.chrome_layout.sidebar_width {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let max_off = app.tabs.tabs().len().saturating_sub(1);
+                    if delta < 0 && app.chrome_layout.overflow_active {
+                        app.tab_scroll_offset = (app.tab_scroll_offset + 1).min(max_off);
+                    } else if delta > 0 {
+                        app.tab_scroll_offset = app.tab_scroll_offset.saturating_sub(1);
+                    }
+                    app.relayout();
+                    return LRESULT(0);
+                }
+            }
             if let Some(kind) = app.active_internal_page() {
                 let delta = ((wparam.0 >> 16) as i16) as i32;
                 let step = -delta / 3;
                 match kind {
                     InternalPageKind::Settings => {
+                        let max_s = app.internal_state.settings_max_scroll.max(0);
                         app.internal_state.settings_scroll =
-                            (app.internal_state.settings_scroll + step).max(0);
+                            (app.internal_state.settings_scroll + step).clamp(0, max_s);
                     }
                     InternalPageKind::Library(_) => {
+                        let max_s = app.internal_state.library_max_scroll.max(0);
                         app.internal_state.library_scroll =
-                            (app.internal_state.library_scroll + step).max(0);
+                            (app.internal_state.library_scroll + step).clamp(0, max_s);
                     }
                     InternalPageKind::Profiles => {}
                 }
@@ -4062,6 +4208,9 @@ unsafe extern "system" fn wnd_proc(
             app.omnibox.set_font(app.font);
             app.find_bar.set_font(app.font);
             let _ = DeleteObject(old_font);
+            if let Some(ref mut d2d) = app.d2d {
+                d2d.invalidate_target();
+            }
 
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
@@ -4126,6 +4275,22 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        0x020C => {
+            // WM_XBUTTONUP: Mouse Back (XBUTTON1 = 1) and Forward (XBUTTON2 = 2)
+            let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            if let Some(tab) = app.tabs.active_tab() {
+                if xbtn == 1 {
+                    app.webview.go_back(tab.id);
+                } else if xbtn == 2 {
+                    app.webview.go_forward(tab.id);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_APP_FORWARD_SHORTCUT => {
+            app.handle_shortcut(wparam.0 as u16);
+            LRESULT(0)
+        }
         WM_APP_BROWSER_EVENT => {
             app.process_browser_events();
             app.refresh_shield_panel_if_open();
@@ -4186,6 +4351,15 @@ unsafe extern "system" fn wnd_proc(
                 popup.hide();
             }
             app.navigate_active_tab(*url);
+            LRESULT(0)
+        }
+        WM_APP_FIND_CHANGED => {
+            let q = app.find_bar.get_query();
+            if q.is_empty() {
+                app.find_bar.set_last_found(None);
+            } else if let Some(t) = app.tabs.active_tab() {
+                app.webview.find_in_page(t.id, &q, false);
+            }
             LRESULT(0)
         }
         WM_APP_FIND_NEXT => {
@@ -4323,6 +4497,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CLOSE => {
             app.stop_anim_timer();
+            app.find_bar.destroy();
             if let Some(pop) = app.omnibox_popup.take() {
                 pop.destroy();
             }
@@ -4382,4 +4557,30 @@ fn now_epoch_s() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+unsafe fn read_clipboard_text(hwnd: HWND) -> Result<String, ()> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    if OpenClipboard(hwnd).is_err() {
+        return Err(());
+    }
+    let res = (|| {
+        let handle = GetClipboardData(CF_UNICODETEXT).map_err(|_| ())?;
+        let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+        if ptr.is_null() {
+            return Err(());
+        }
+        let mut len = 0usize;
+        while len < 512 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        let _ = GlobalUnlock(HGLOBAL(handle.0));
+        Ok(s)
+    })();
+    let _ = CloseClipboard();
+    res
 }

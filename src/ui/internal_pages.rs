@@ -73,6 +73,7 @@ impl InternalPageKind {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum ProfileAction {
     CreateProfile,
     RenameProfile(String),
@@ -98,16 +99,22 @@ pub enum InternalHitAction {
     FocusSearch,
     ToggleShowWorkspaceSwitcher,
     SetLightVariant(LightThemeVariant),
+    ChooseWallpaper,
+    ClearWallpaper,
+    ToggleAskWhereToSave,
 }
 
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct InternalPageState {
     pub settings_cat: SettingsCategory,
     pub settings_search: String,
     pub settings_scroll: i32,
+    pub settings_max_scroll: i32,
     pub library_tab: ManagerTab,
     pub library_search: String,
     pub library_scroll: i32,
+    pub library_max_scroll: i32,
     pub library_selected: Option<usize>,
     pub bookmark_folder_filter: Option<i64>,
     pub bookmark_sort_az: bool,
@@ -121,18 +128,6 @@ pub struct InternalPageState {
     pub error_message: Option<String>,
     pub hit_rects: Vec<(RECT, InternalHitAction)>,
     pub search_box_rect: RECT,
-}
-
-impl Default for SettingsCategory {
-    fn default() -> Self {
-        Self::Appearance
-    }
-}
-
-impl Default for ManagerTab {
-    fn default() -> Self {
-        Self::Bookmarks
-    }
 }
 
 pub const PROFILE_ICONS: [&str; 6] = ["◉", "◈", "★", "◆", "▲", "●"];
@@ -208,6 +203,7 @@ pub fn hit_test_internal_page(st: &InternalPageState, x: i32, y: i32) -> Option<
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_search_box(
     d2d: &mut D2dRenderer,
     r: RECT,
@@ -250,6 +246,7 @@ unsafe fn draw_search_box(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_pill_btn(
     d2d: &mut D2dRenderer,
     r: RECT,
@@ -289,6 +286,7 @@ unsafe fn draw_pill_btn(
     hit_rects.push((r, action));
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_toggle_switch(
     d2d: &mut D2dRenderer,
     r: RECT,
@@ -811,10 +809,28 @@ unsafe fn paint_settings_page(
                 d2d,
                 &mut y,
                 hit_rects,
-                "Show Downloads & DevTools Buttons",
-                "Quick-access buttons in the top-right toolbar",
+                "Show Downloads Button",
+                "Quick-access downloads button in the toolbar",
                 settings.show_downloads_btn,
                 InternalHitAction::Settings(SettingsCmd::ToggleDownloadsBtn),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show DevTools Button",
+                "Quick-access developer tools button in the toolbar",
+                settings.show_devtools_btn,
+                InternalHitAction::Settings(SettingsCmd::ToggleDevToolsBtn),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Show Task Manager Button",
+                "Quick-access process and tab memory monitor button",
+                settings.show_task_manager_btn,
+                InternalHitAction::Settings(SettingsCmd::ToggleTaskMgrBtn),
             );
 
             section_hdr(d2d, &mut y, "New-Tab Customization");
@@ -845,6 +861,15 @@ unsafe fn paint_settings_page(
                 d2d,
                 &mut y,
                 hit_rects,
+                "Show Brand Mark on New Tab",
+                "Display the Veloce emblem above the clock",
+                settings.new_tab.show_brand,
+                InternalHitAction::Settings(SettingsCmd::ToggleNewTabBrand),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
                 "Show Clock on New Tab",
                 "Display local time above the new-tab search box",
                 settings.new_tab.show_clock,
@@ -859,18 +884,113 @@ unsafe fn paint_settings_page(
                 settings.new_tab.show_shortcuts,
                 InternalHitAction::Settings(SettingsCmd::ToggleNewTabShortcuts),
             );
-        }
-        SettingsCategory::Search => {
-            section_hdr(d2d, &mut y, "Search Engine");
             toggle_row(
                 d2d,
                 &mut y,
                 hit_rects,
-                "Google (Permanent Default)",
-                "https://www.google.com/search?q=...",
-                true,
-                InternalHitAction::SelectSettingsCat(SettingsCategory::Search),
+                "Show Frequent Sites on New Tab",
+                "Display top visited sites below shortcuts (hidden in Private mode)",
+                settings.new_tab.show_frequent,
+                InternalHitAction::Settings(SettingsCmd::ToggleNewTabFrequent),
             );
+
+            section_hdr(d2d, &mut y, "Wallpaper & Reset");
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left: px,
+                        top: y,
+                        right: px + scale_px(156, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Choose Wallpaper...",
+                    settings.new_tab.wallpaper_path.is_some(),
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::ChooseWallpaper,
+                );
+                px += scale_px(164, dpi);
+                if settings.new_tab.wallpaper_path.is_some() {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + scale_px(124, dpi),
+                            bottom: y + pill_h,
+                        },
+                        "Clear Wallpaper",
+                        false,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::ClearWallpaper,
+                    );
+                    px += scale_px(132, dpi);
+                }
+                for dim in [0u8, 15, 35, 55] {
+                    let sel = ((settings.new_tab.wallpaper_dim * 100.0).round() as i32
+                        - dim as i32)
+                        .abs()
+                        <= 5;
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + scale_px(78, dpi),
+                            bottom: y + pill_h,
+                        },
+                        &format!("Dim {dim}%"),
+                        sel,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetWallpaperDim(dim)),
+                    );
+                    px += scale_px(84, dpi);
+                }
+            }
+            y += pill_h + scale_px(12, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + scale_px(160, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Reset Appearance",
+                    false,
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::ResetAppearance),
+                );
+            }
+            y += pill_h + scale_px(18, dpi);
+        }
+        SettingsCategory::Search => {
+            section_hdr(d2d, &mut y, "Default Search Engine");
+            for eng in SearchEngine::ALL {
+                toggle_row(
+                    d2d,
+                    &mut y,
+                    hit_rects,
+                    eng.label(),
+                    "Used for omnibox queries and the New-Tab search bar",
+                    settings.search_engine == eng,
+                    InternalHitAction::Settings(SettingsCmd::SetSearchEngine(eng)),
+                );
+            }
         }
         SettingsCategory::General => {
             section_hdr(d2d, &mut y, "On Startup");
@@ -1037,9 +1157,38 @@ unsafe fn paint_settings_page(
                 true,
                 InternalHitAction::SelectSettingsCat(SettingsCategory::Downloads),
             );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Ask Where to Save Each File",
+                "Prompt for filename and destination before downloading",
+                settings.ask_where_to_save,
+                InternalHitAction::ToggleAskWhereToSave,
+            );
         }
         SettingsCategory::Shortcuts => {
             section_hdr(d2d, &mut y, "Keyboard Shortcuts");
+            let pill_h = scale_px(32, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + scale_px(210, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Restore Default Shortcuts",
+                    false,
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::ResetShortcuts),
+                );
+            }
+            y += pill_h + scale_px(14, dpi);
             for cmd in BrowserCommand::ALL {
                 let sc_label = settings
                     .shortcuts
@@ -1115,6 +1264,49 @@ unsafe fn paint_settings_page(
             );
         }
     }
+
+    let content_end_unscrolled = y + st.settings_scroll.max(0);
+    let view_h = (main_r.bottom - main_r.top).max(1);
+    let total_h = (content_end_unscrolled - main_r.top + scale_px(24, dpi)).max(view_h);
+    st.settings_max_scroll = (total_h - view_h).max(0);
+    draw_scrollbar_thumb(
+        d2d,
+        main_r,
+        st.settings_scroll,
+        total_h,
+        dpi,
+        dpi_s,
+        palette,
+    );
+}
+
+unsafe fn draw_scrollbar_thumb(
+    d2d: &D2dRenderer,
+    viewport: RECT,
+    scroll: i32,
+    total_h: i32,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+) {
+    let view_h = (viewport.bottom - viewport.top).max(1);
+    if total_h <= view_h {
+        return;
+    }
+    let max_scroll = (total_h - view_h).max(1);
+    let ratio = (view_h as f32 / total_h as f32).clamp(0.08, 1.0);
+    let thumb_h = ((view_h as f32 * ratio) as i32).max(scale_px(28, dpi));
+    let track_h = (view_h - thumb_h - scale_px(8, dpi)).max(1);
+    let frac = (scroll.clamp(0, max_scroll) as f32) / (max_scroll as f32);
+    let top = viewport.top + scale_px(4, dpi) + (track_h as f32 * frac) as i32;
+    let w_bar = scale_px(6, dpi);
+    let r = RECT {
+        left: viewport.right - w_bar - scale_px(4, dpi),
+        top,
+        right: viewport.right - scale_px(4, dpi),
+        bottom: top + thumb_h,
+    };
+    d2d.fill_rounded_rect(r, 3.0 * dpi_s, palette.text_muted, 0.42);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1687,6 +1879,22 @@ unsafe fn paint_library_page(
             .push((rr, InternalHitAction::SelectLibraryRow(i)));
         ry += row_h + scale_px(6, dpi);
     }
+
+    let total_rows_h = count as i32 * (row_h + scale_px(6, dpi));
+    let view_h = (main_r.bottom - list_top).max(1);
+    st.library_max_scroll = (total_rows_h - view_h + scale_px(24, dpi)).max(0);
+    draw_scrollbar_thumb(
+        d2d,
+        RECT {
+            top: list_top,
+            ..main_r
+        },
+        st.library_scroll,
+        total_rows_h + scale_px(24, dpi),
+        dpi,
+        dpi_s,
+        palette,
+    );
 }
 
 unsafe fn paint_profiles_page(
@@ -2165,7 +2373,7 @@ unsafe extern "system" fn prompt_wnd_proc(
             LRESULT(st.edit_brush.0 as isize)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             if id == 1 {
                 let len = GetWindowTextLengthW(st.edit_hwnd);
                 let mut buf = vec![0u16; (len + 1) as usize];
@@ -2389,6 +2597,12 @@ pub unsafe fn prompt_shortcut_dialog(
     )
     .ok()?;
     SendMessageW(name_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let _ = windows::Win32::UI::Shell::SetWindowSubclass(
+        name_hwnd,
+        Some(dlg_edit_subclass_proc),
+        10,
+        0,
+    );
 
     let lbl2 = CreateWindowExW(
         Default::default(),
@@ -2436,6 +2650,8 @@ pub unsafe fn prompt_shortcut_dialog(
     )
     .ok()?;
     SendMessageW(url_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let _ =
+        windows::Win32::UI::Shell::SetWindowSubclass(url_hwnd, Some(dlg_edit_subclass_proc), 11, 0);
 
     let err_hwnd = CreateWindowExW(
         Default::default(),
@@ -2569,6 +2785,20 @@ unsafe fn draw_rounded_gdi_box(hdc: HDC, r: RECT, radius: i32, fill_rgb: u32, bo
     let _ = DeleteObject(brush);
 }
 
+unsafe extern "system" fn dlg_edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if let Some(res) = crate::ui::omnibox::handle_edit_ctrl_shortcuts(hwnd, msg, wparam) {
+        return res;
+    }
+    windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn shortcut_dlg_proc(
     hwnd: HWND,
     msg: u32,
@@ -2687,7 +2917,7 @@ unsafe extern "system" fn shortcut_dlg_proc(
             LRESULT(st.edit_brush.0 as isize)
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if id == 1 {
                 st.dirty = true;

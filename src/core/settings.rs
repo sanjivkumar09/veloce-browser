@@ -222,19 +222,6 @@ impl BrowserSettings {
         if self.schema_version < SETTINGS_SCHEMA_VERSION {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
         }
-        // Google is the permanent search provider.
-        self.search_engine = SearchEngine::Google;
-        if self
-            .homepage
-            .trim()
-            .eq_ignore_ascii_case("https://duckduckgo.com")
-            || self
-                .homepage
-                .trim()
-                .eq_ignore_ascii_case("https://duckduckgo.com/")
-        {
-            self.homepage = "https://www.google.com".to_string();
-        }
         let mut next_id = self
             .new_tab
             .shortcuts

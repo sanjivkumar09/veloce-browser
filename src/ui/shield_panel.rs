@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
     PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     GWLP_USERDATA, IDC_ARROW, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN,
-    WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_POPUPWINDOW,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_POPUPWINDOW,
 };
 
 use crate::core::shield::{ShieldDiagnostics, ShieldMode, TabShieldCounts};
@@ -35,6 +35,14 @@ pub struct ShieldPanelSnapshot {
     pub diagnostics: ShieldDiagnostics,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShieldHover {
+    None,
+    ToggleSite,
+    Mode(ShieldMode),
+    PrivacySettings,
+}
+
 struct ShieldPanelState {
     browser_hwnd: HWND,
     snap: ShieldPanelSnapshot,
@@ -42,6 +50,7 @@ struct ShieldPanelState {
     #[allow(dead_code)]
     font: HFONT,
     dpi: u32,
+    hover: ShieldHover,
     toggle_site_rect: RECT,
     mode_rects: [(ShieldMode, RECT); 3],
     privacy_settings_rect: RECT,
@@ -113,6 +122,7 @@ impl ShieldPanelWindow {
             palette,
             font,
             dpi,
+            hover: ShieldHover::None,
             toggle_site_rect: RECT::default(),
             mode_rects: [
                 (ShieldMode::Off, RECT::default()),
@@ -172,6 +182,26 @@ unsafe extern "system" fn shield_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let next = if pt_in_rect(st.toggle_site_rect, x, y) {
+                ShieldHover::ToggleSite
+            } else if pt_in_rect(st.privacy_settings_rect, x, y) {
+                ShieldHover::PrivacySettings
+            } else {
+                st.mode_rects
+                    .iter()
+                    .find(|(_, r)| pt_in_rect(*r, x, y))
+                    .map(|(m, _)| ShieldHover::Mode(*m))
+                    .unwrap_or(ShieldHover::None)
+            };
+            if next != st.hover {
+                st.hover = next;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -397,7 +427,12 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
     } else {
         "Disable Shield for This Site"
     };
-    d2d.fill_rounded_rect(st.toggle_site_rect, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+    let toggle_bg = if st.hover == ShieldHover::ToggleSite {
+        p.hover_bg
+    } else {
+        p.omnibox_bg
+    };
+    d2d.fill_rounded_rect(st.toggle_site_rect, 7.0 * dpi_s, toggle_bg, 1.0);
     d2d.stroke_rounded_rect(st.toggle_site_rect, 7.0 * dpi_s, p.omnibox_border, 1.0, 1.0);
     d2d.draw_text_scaled(
         toggle_lbl,
@@ -411,8 +446,11 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
 
     for (m, r) in st.mode_rects {
         let sel = st.snap.mode == m;
+        let hov = st.hover == ShieldHover::Mode(m);
         let (bg, fg) = if sel {
             (p.accent, 0x00FFFFFF)
+        } else if hov {
+            (p.hover_bg, p.text_primary)
         } else {
             (p.omnibox_bg, p.text_primary)
         };
@@ -439,7 +477,12 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
         );
     }
 
-    d2d.fill_rounded_rect(st.privacy_settings_rect, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+    let priv_bg = if st.hover == ShieldHover::PrivacySettings {
+        p.hover_bg
+    } else {
+        p.omnibox_bg
+    };
+    d2d.fill_rounded_rect(st.privacy_settings_rect, 7.0 * dpi_s, priv_bg, 1.0);
     d2d.stroke_rounded_rect(
         st.privacy_settings_rect,
         7.0 * dpi_s,

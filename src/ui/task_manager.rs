@@ -8,8 +8,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, KillTimer,
     LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, SW_SHOW, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::core::performance::ProcessTreeMetrics;
@@ -58,6 +58,8 @@ struct TaskManagerState {
     font: HFONT,
     dpi: u32,
     selected_row: Option<usize>,
+    hover_row: Option<usize>,
+    hover_btn: Option<TmAction>,
     row_rects: Vec<RECT>,
     btn_rects: [(TmAction, &'static str, RECT); 5],
     d2d: Option<D2dRenderer>,
@@ -117,6 +119,8 @@ impl TaskManagerWindow {
             font,
             dpi,
             selected_row: Some(0),
+            hover_row: None,
+            hover_btn: None,
             row_rects: Vec::new(),
             btn_rects: [
                 (TmAction::Activate, "Activate", RECT::default()),
@@ -198,6 +202,22 @@ unsafe extern "system" fn tm_wnd_proc(
         }
         WM_TIMER => {
             let _ = PostMessageW(st.browser_hwnd, WM_APP_TM_REFRESH, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let h_row = st.row_rects.iter().position(|r| pt_in_rect(*r, x, y));
+            let h_btn = st
+                .btn_rects
+                .iter()
+                .find(|(_, _, r)| pt_in_rect(*r, x, y))
+                .map(|(a, _, _)| *a);
+            if h_row != st.hover_row || h_btn != st.hover_btn {
+                st.hover_row = h_row;
+                st.hover_btn = h_btn;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -384,8 +404,11 @@ unsafe fn paint_task_manager_d2d(hwnd: HWND, w: i32, h: i32, st: &mut TaskManage
     for (i, rr) in row_items {
         let row = &st.snapshot.rows[i];
         let selected = st.selected_row == Some(i);
+        let hovered = st.hover_row == Some(i);
         if selected {
             d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.accent, 1.0);
+        } else if hovered {
+            d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.hover_bg, 1.0);
         } else if i % 2 == 1 {
             d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.surface_subtle, 1.0);
         }
@@ -406,7 +429,14 @@ unsafe fn paint_task_manager_d2d(hwnd: HWND, w: i32, h: i32, st: &mut TaskManage
 
     for slot in &st.btn_rects {
         let is_close = slot.0 == TmAction::CloseTab;
-        let bg = if is_close { p.danger } else { p.omnibox_bg };
+        let is_hov = st.hover_btn == Some(slot.0);
+        let bg = if is_close {
+            p.danger
+        } else if is_hov {
+            p.hover_bg
+        } else {
+            p.omnibox_bg
+        };
         let fg = if is_close { 0x00FFFFFF } else { p.text_primary };
         d2d.fill_rounded_rect(slot.2, 7.0 * dpi_s, bg, 1.0);
         d2d.stroke_rounded_rect(

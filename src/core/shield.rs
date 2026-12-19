@@ -276,6 +276,7 @@ pub struct ShieldMetrics {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct ShieldDiagnostics {
     pub mode: ShieldMode,
     pub active_rules: usize,
@@ -377,6 +378,7 @@ impl ShieldEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn evaluate_request(
         &self,
         tab_id: TabId,

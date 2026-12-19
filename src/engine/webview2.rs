@@ -1638,24 +1638,26 @@ fn map_permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> PermissionKind {
 
 fn is_browser_shortcut(vk: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F11, VK_F12, VK_F5, VK_LEFT, VK_MENU,
-        VK_RIGHT, VK_SHIFT,
+        GetKeyState, VK_CONTROL, VK_D, VK_DELETE, VK_ESCAPE, VK_F11, VK_F12, VK_F5, VK_F6, VK_LEFT,
+        VK_MENU, VK_RIGHT, VK_SHIFT,
     };
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+    let pure_ctrl = ctrl && !alt;
 
-    if vk == VK_F11.0 as u32
+    if (vk == VK_F11.0 as u32
         || vk == VK_F12.0 as u32
         || vk == VK_F5.0 as u32
-        || (vk == VK_ESCAPE.0 as u32 && !ctrl && !alt)
+        || vk == VK_F6.0 as u32)
+        && !alt
     {
         return true;
     }
-    if shift && vk == VK_ESCAPE.0 as u32 {
+    if vk == VK_ESCAPE.0 as u32 && !ctrl && !alt {
         return true;
     }
-    if ctrl
+    if pure_ctrl
         && matches!(
             vk as u16,
             x if x == b'T' as u16
@@ -1663,7 +1665,6 @@ fn is_browser_shortcut(vk: u32) -> bool {
                 || x == b'L' as u16
                 || x == b'R' as u16
                 || x == 0x09
-                || x == b'I' as u16
                 || x == b'N' as u16
                 || x == b'H' as u16
                 || x == b'J' as u16
@@ -1671,16 +1672,20 @@ fn is_browser_shortcut(vk: u32) -> bool {
                 || x == b'D' as u16
                 || x == b'F' as u16
                 || x == b'P' as u16
-                || x == b'B' as u16
-                || x == b'0' as u16
+                || (x == b'B' as u16 && shift)
+                || (b'0' as u16..=b'9' as u16).contains(&x)
+                || (x == VK_DELETE.0 && shift)
                 || x == 0xBB
                 || x == 0xBC
                 || x == 0xBD
+                || x == 0x60
+                || x == 0x6B
+                || x == 0x6D
         )
     {
         return true;
     }
-    if alt && matches!(vk as u16, x if x == VK_D.0 || x == VK_LEFT.0 || x == VK_RIGHT.0) {
+    if alt && !ctrl && matches!(vk as u16, x if x == VK_D.0 || x == VK_LEFT.0 || x == VK_RIGHT.0) {
         return true;
     }
     false

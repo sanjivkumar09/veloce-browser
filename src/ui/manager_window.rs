@@ -30,8 +30,9 @@ pub const WM_APP_MGR_CMD: u32 = 0x8030;
 pub const WM_APP_MGR_REFRESH: u32 = 0x8031;
 pub const WM_APP_MGR_CLOSED: u32 = 0x8032;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ManagerTab {
+    #[default]
     Bookmarks,
     History,
     Downloads,
@@ -57,6 +58,7 @@ impl ManagerTab {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum ManagerAction {
     SwitchTab(ManagerTab),
     SearchChanged(String),
@@ -83,6 +85,7 @@ pub enum ManagerAction {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct ManagerSnapshot {
     pub is_private: bool,
     pub active_profile: String,
@@ -93,6 +96,7 @@ pub struct ManagerSnapshot {
     pub status_message: String,
 }
 
+#[allow(dead_code)]
 struct ManagerWinState {
     browser_hwnd: HWND,
     search_hwnd: HWND,
@@ -111,10 +115,12 @@ struct ManagerWinState {
     d2d: Option<D2dRenderer>,
 }
 
+#[allow(dead_code)]
 pub struct ManagerWindow {
     hwnd: HWND,
 }
 
+#[allow(dead_code)]
 impl ManagerWindow {
     pub unsafe fn open(
         browser_hwnd: HWND,
@@ -250,6 +256,7 @@ impl ManagerWindow {
     }
 }
 
+#[allow(dead_code)]
 impl ManagerWinState {
     unsafe fn rebuild_layout(&mut self, w: i32, h: i32) {
         let dpi = self.dpi;
@@ -374,6 +381,7 @@ impl ManagerWinState {
     }
 }
 
+#[allow(dead_code)]
 unsafe extern "system" fn mgr_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -508,6 +516,7 @@ unsafe extern "system" fn mgr_wnd_proc(
     }
 }
 
+#[allow(dead_code)]
 unsafe fn paint_manager_win_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ManagerWinState) {
     let p = st.palette;
     let dpi = st.dpi;

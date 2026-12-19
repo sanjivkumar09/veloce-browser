@@ -285,8 +285,10 @@ pub struct ThemePalette {
 }
 
 /// Authoritative ThemeManager resolving semantic design tokens for Light, Dark, System, and Private modes.
+#[allow(dead_code)]
 pub struct ThemeManager;
 
+#[allow(dead_code)]
 impl ThemeManager {
     pub fn resolve(mode: ThemeMode, accent_rgb: u32, is_private: bool) -> ThemePalette {
         ThemePalette::resolve_with_private(mode, accent_rgb, is_private)
@@ -305,6 +307,7 @@ impl ThemeManager {
 }
 
 impl ThemePalette {
+    #[allow(dead_code)]
     pub fn resolve(mode: ThemeMode, accent_rgb: u32) -> Self {
         Self::resolve_with_private(mode, accent_rgb, false)
     }

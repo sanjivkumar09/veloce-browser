@@ -3,6 +3,7 @@
 /// Keeps the existing Veloce identity, data directory names, internal URL scheme,
 /// and profile paths temporarily for backward compatibility until a final name
 /// is provided by the owner.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct BrandingConfig {
     /// Human-facing application display name (e.g. "Veloce").
@@ -61,6 +62,7 @@ impl BrandingConfig {
         }
     }
 
+    #[allow(dead_code)]
     pub fn tool_window_title(&self, tool_name: &str) -> String {
         format!("{} {tool_name}", self.display_name)
     }
@@ -80,7 +82,7 @@ pub unsafe fn load_brand_icon(size_px: i32) -> windows::Win32::UI::WindowsAndMes
     };
     LoadImageW(
         hinst,
-        PCWSTR(1usize as *const u16),
+        PCWSTR(std::ptr::dangling::<u16>()),
         IMAGE_ICON,
         size_px.max(16),
         size_px.max(16),
