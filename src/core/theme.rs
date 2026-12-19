@@ -2,6 +2,53 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+impl UiDensity {
+    pub const ALL: [UiDensity; 2] = [Self::Compact, Self::Comfortable];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+        }
+    }
+
+    pub fn tab_strip_height_dp(self) -> i32 {
+        match self {
+            Self::Compact => 30,
+            Self::Comfortable => 36,
+        }
+    }
+
+    pub fn toolbar_height_dp(self) -> i32 {
+        match self {
+            Self::Compact => 36,
+            Self::Comfortable => 42,
+        }
+    }
+
+    pub fn font_size_dp(self) -> i32 {
+        match self {
+            Self::Compact => 12,
+            Self::Comfortable => 13,
+        }
+    }
+
+    pub fn corner_radius_dp(self) -> i32 {
+        match self {
+            Self::Compact => 5,
+            Self::Comfortable => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     #[default]
     System,

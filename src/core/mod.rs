@@ -9,5 +9,7 @@ pub mod profile;
 pub mod resource_manager;
 pub mod session;
 pub mod settings;
+pub mod shortcuts;
 pub mod tab;
 pub mod theme;
+pub mod workspace;

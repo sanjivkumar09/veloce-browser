@@ -272,12 +272,14 @@ impl ResourceManager {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn evaluate_tab(
         &self,
         tab: &TabRecord,
         now_ms: u64,
         profile: PerformanceProfile,
         sleep_override_secs: Option<u64>,
+        auto_discard: bool,
         pressure: MemoryPressureLevel,
         exclusions: &[String],
     ) -> TabResourceAction {
@@ -304,6 +306,9 @@ impl ResourceManager {
                 }
             }
             TabLifecycleState::Suspended => {
+                if !auto_discard {
+                    return TabResourceAction::KeepRunning(None);
+                }
                 let discard_ms = profile
                     .default_discard_after_sleep_seconds()
                     .saturating_mul(1000);
@@ -369,6 +374,7 @@ mod tests {
                 900_000,
                 PerformanceProfile::UltraSaver,
                 None,
+                false,
                 MemoryPressureLevel::Critical,
                 &[]
             ),
@@ -383,6 +389,7 @@ mod tests {
                 900_000,
                 PerformanceProfile::UltraSaver,
                 None,
+                false,
                 MemoryPressureLevel::Normal,
                 &exclusions
             ),
@@ -395,12 +402,42 @@ mod tests {
                 40_000,
                 PerformanceProfile::UltraSaver,
                 None,
+                false,
                 MemoryPressureLevel::Normal,
                 &[]
             ),
             TabResourceAction::Suspend
         );
 
+        // Suspended tabs remain non-destructively suspended when auto_discard is false.
+        tab.state = TabLifecycleState::Suspended;
+        assert_eq!(
+            mgr.evaluate_tab(
+                &tab,
+                900_000,
+                PerformanceProfile::UltraSaver,
+                None,
+                false,
+                MemoryPressureLevel::Critical,
+                &[]
+            ),
+            TabResourceAction::KeepRunning(None)
+        );
+        // When opt-in auto_discard is true, long-idle suspended tabs can be discarded.
+        assert_eq!(
+            mgr.evaluate_tab(
+                &tab,
+                900_000,
+                PerformanceProfile::UltraSaver,
+                None,
+                true,
+                MemoryPressureLevel::Critical,
+                &[]
+            ),
+            TabResourceAction::Discard
+        );
+
+        tab.state = TabLifecycleState::Background;
         mgr.record_suspend_attempt(TabId(1), false);
         mgr.record_suspend_attempt(TabId(1), false);
         mgr.record_suspend_attempt(TabId(1), false);
@@ -410,6 +447,7 @@ mod tests {
                 900_000,
                 PerformanceProfile::UltraSaver,
                 None,
+                false,
                 MemoryPressureLevel::Normal,
                 &[]
             ),

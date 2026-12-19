@@ -11,42 +11,47 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F11, VK_F12, VK_F5, VK_I, VK_L, VK_LEFT, VK_MENU,
-    VK_R, VK_RIGHT, VK_SHIFT, VK_T, VK_TAB, VK_W,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA,
-    GWL_STYLE, HWND_TOP, IDC_ARROW, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT,
-    WM_APP, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CW_USEDEFAULT,
+    GWLP_USERDATA, GWL_STYLE, HWND_TOP, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CREATE,
+    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::favicon_cache::FaviconCache;
+use crate::core::history::BookmarkEntry;
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
-use crate::core::performance::{CpuSampler, ProcessTreeMetrics, StartupMetrics};
+use crate::core::performance::{CpuSampler, StartupMetrics};
 use crate::core::profile::ProfilePaths;
 use crate::core::resource_manager::{query_system_memory, ResourceManager, TabResourceAction};
 use crate::core::session::SessionSnapshot;
-use crate::core::settings::{BrowserSettings, DebouncedSettings, StartupBehavior};
+use crate::core::settings::{
+    BrowserSettings, DebouncedSettings, SidebarMode, StartupBehavior, TabLayoutMode,
+};
+use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
-use crate::core::theme::ThemePalette;
+use crate::core::theme::{ThemePalette, ACCENT_PRESETS};
+use crate::core::workspace::WORKSPACE_ICONS;
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::new_tab::{paint_new_tab, NewTabHit, NewTabLayout, WallpaperCache};
 use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
-use crate::ui::settings_panel::{paint_settings_panel, SettingsAction, SettingsPanelLayout};
+use crate::ui::settings_window::{
+    SettingsCmd, SettingsWindow, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_CMD,
+};
 use crate::ui::task_manager::{
     TaskManagerRow, TaskManagerSnapshot, TaskManagerWindow, TmAction, WM_APP_TM_CLOSED,
     WM_APP_TM_COMMAND, WM_APP_TM_REFRESH,
 };
 
 const TIMER_LIFECYCLE: usize = 1;
-const WM_APP_INIT_COMPLETE: u32 = WM_APP + 10;
 
 pub struct BrowserApp {
     hwnd: HWND,
@@ -57,27 +62,31 @@ pub struct BrowserApp {
     tabs: TabManager,
     resource_mgr: ResourceManager,
     favicons: FaviconCache,
+    wallpaper: WallpaperCache,
+    bookmarks_cache: Vec<BookmarkEntry>,
+    frequent_cache: Vec<(String, String)>,
     webview: WebView2Host,
     omnibox: Omnibox,
     chrome_layout: ChromeLayout,
-    settings_open: bool,
-    settings_layout: Option<SettingsPanelLayout>,
+    new_tab_layout: Option<NewTabLayout>,
+    settings_win: Option<SettingsWindow>,
     task_manager: Option<TaskManagerWindow>,
     cpu_sampler: CpuSampler,
     hover: ChromeHit,
+    tab_scroll_offset: usize,
     dragging_tab: Option<usize>,
+    resizing_sidebar: bool,
     fullscreen: bool,
     saved_placement: WINDOWPLACEMENT,
     saved_style: isize,
     dpi: u32,
     font: HFONT,
     startup_metrics: StartupMetrics,
-    cached_process_metrics: ProcessTreeMetrics,
 }
 
 impl BrowserApp {
-    unsafe fn create_font(dpi: u32) -> HFONT {
-        let height = -scale_px(13, dpi);
+    unsafe fn create_font(dpi: u32, dp: i32) -> HFONT {
+        let height = -scale_px(dp, dpi);
         CreateFontW(
             height,
             0,
@@ -106,58 +115,72 @@ impl BrowserApp {
         );
     }
 
+    fn is_showing_native_new_tab(&self) -> bool {
+        self.tabs
+            .active_tab()
+            .map(|t| t.url == "about:blank" || t.url == "veloce://newtab")
+            .unwrap_or(true)
+    }
+
     unsafe fn relayout(&mut self) {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
 
-        self.chrome_layout =
-            ChromeLayout::compute(w, self.dpi, self.tabs.tabs().len(), self.fullscreen);
+        self.chrome_layout = ChromeLayout::compute(
+            w,
+            h,
+            self.dpi,
+            &self.tabs,
+            &self.settings.current,
+            &self.bookmarks_cache,
+            self.tab_scroll_offset,
+            self.fullscreen,
+        );
         self.omnibox
             .set_bounds(self.chrome_layout.omnibox_edit_rect, !self.fullscreen);
 
-        let web_right = if self.settings_open && !self.fullscreen {
-            let panel =
-                SettingsPanelLayout::compute(w, h, self.chrome_layout.total_height, self.dpi);
-            let left = panel.panel_rect.left;
-            self.settings_layout = Some(panel);
-            left
-        } else {
-            self.settings_layout = None;
-            w
+        let web_bounds = RECT {
+            left: self.chrome_layout.sidebar_width,
+            top: self.chrome_layout.top_chrome_height,
+            right: w.max(self.chrome_layout.sidebar_width + 1),
+            bottom: h.max(self.chrome_layout.top_chrome_height + 1),
         };
 
-        let web_bounds = RECT {
-            left: 0,
-            top: self.chrome_layout.total_height,
-            right: web_right.max(1),
-            bottom: h.max(self.chrome_layout.total_height + 1),
-        };
+        let show_native_ntp = self.is_showing_native_new_tab();
+        if show_native_ntp {
+            self.new_tab_layout = Some(NewTabLayout::compute(
+                web_bounds,
+                self.dpi,
+                &self.settings.current.new_tab,
+                self.tabs.workspaces(),
+                &self.frequent_cache,
+            ));
+        } else {
+            self.new_tab_layout = None;
+        }
+
         let active_id = self.tabs.active_tab().map(|t| t.id);
-        self.webview.set_active_tab(active_id, web_bounds, false);
+        self.webview
+            .set_active_tab(active_id, web_bounds, show_native_ntp);
         let _ = InvalidateRect(self.hwnd, None, false);
     }
 
     unsafe fn web_bounds(&self) -> RECT {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
-        let right = self
-            .settings_layout
-            .as_ref()
-            .map(|p| p.panel_rect.left)
-            .unwrap_or(rc.right);
         RECT {
-            left: 0,
-            top: self.chrome_layout.total_height,
-            right: right.max(1),
-            bottom: rc.bottom.max(self.chrome_layout.total_height + 1),
+            left: self.chrome_layout.sidebar_width,
+            top: self.chrome_layout.top_chrome_height,
+            right: rc.right.max(self.chrome_layout.sidebar_width + 1),
+            bottom: rc.bottom.max(self.chrome_layout.top_chrome_height + 1),
         }
     }
 
     unsafe fn sync_omnibox_and_title(&self) {
         if let Some(tab) = self.tabs.active_tab() {
-            let display_url = if tab.url == "about:blank" {
+            let display_url = if tab.url == "about:blank" || tab.url == "veloce://newtab" {
                 ""
             } else {
                 &tab.url
@@ -186,7 +209,11 @@ impl BrowserApp {
                 tab.state = TabLifecycleState::Active;
             }
             let url = tab.url.clone();
-            if self.webview.has_environment() && !self.webview.has_controller(tab_id) {
+            if url != "about:blank"
+                && url != "veloce://newtab"
+                && self.webview.has_environment()
+                && !self.webview.has_controller(tab_id)
+            {
                 tab.state = TabLifecycleState::Loading;
                 self.webview.ensure_tab_controller(tab_id, url);
             }
@@ -198,7 +225,7 @@ impl BrowserApp {
     unsafe fn open_new_tab(&mut self, url: String, focus_omnibox: bool) {
         let now = now_ms();
         let tab_id = self.tabs.open_tab(url.clone(), true, now);
-        if self.webview.has_environment() {
+        if url != "about:blank" && url != "veloce://newtab" && self.webview.has_environment() {
             self.webview.ensure_tab_controller(tab_id, url);
         }
         self.relayout();
@@ -206,6 +233,21 @@ impl BrowserApp {
         if focus_omnibox && !self.fullscreen {
             self.omnibox.focus_and_select_all();
         }
+    }
+
+    unsafe fn navigate_active_tab(&mut self, target_url: String) {
+        if let Some(tab) = self.tabs.active_tab_mut() {
+            let id = tab.id;
+            tab.url = target_url.clone();
+            tab.is_loading = true;
+            tab.is_crashed = false;
+            if self.webview.has_controller(id) {
+                self.webview.navigate(id, &target_url);
+            } else if self.webview.has_environment() {
+                self.webview.ensure_tab_controller(id, target_url);
+            }
+        }
+        self.relayout();
     }
 
     unsafe fn close_tab_at(&mut self, index: usize) {
@@ -237,7 +279,7 @@ impl BrowserApp {
         };
         if let Some(tab) = self.tabs.get(tab_id) {
             let url = tab.url.clone();
-            if self.webview.has_environment() {
+            if url != "about:blank" && self.webview.has_environment() {
                 self.webview.ensure_tab_controller(tab_id, url);
             }
         }
@@ -245,7 +287,7 @@ impl BrowserApp {
         self.sync_omnibox_and_title();
     }
 
-    unsafe fn discard_tab_by_id(&mut self, tab_id: TabId) {
+    unsafe fn discard_tab_by_id(&mut self, tab_id: TabId, confirm_with_user: bool) {
         let Some(tab) = self.tabs.get(tab_id) else {
             return;
         };
@@ -255,6 +297,17 @@ impl BrowserApp {
             .is_some()
         {
             return;
+        }
+        if confirm_with_user {
+            let res = MessageBoxW(
+                self.hwnd,
+                w!("Discard this tab? Its WebView2 renderer will be unloaded and unsaved page state or scroll position will be lost."),
+                w!("Confirm Tab Discard"),
+                MB_YESNO | MB_ICONWARNING,
+            );
+            if res != IDYES {
+                return;
+            }
         }
         self.webview.close_tab(tab_id);
         if let Some(t) = self.tabs.get_mut(tab_id) {
@@ -297,19 +350,7 @@ impl BrowserApp {
                 return;
             }
         };
-
-        if let Some(tab) = self.tabs.active_tab_mut() {
-            let id = tab.id;
-            tab.url = target_url.clone();
-            tab.is_loading = true;
-            tab.is_crashed = false;
-            if self.webview.has_controller(id) {
-                self.webview.navigate(id, &target_url);
-            } else if self.webview.has_environment() {
-                self.webview.ensure_tab_controller(id, target_url);
-            }
-        }
-        let _ = InvalidateRect(self.hwnd, None, false);
+        self.navigate_active_tab(target_url);
     }
 
     unsafe fn toggle_fullscreen(&mut self) {
@@ -362,8 +403,8 @@ impl BrowserApp {
     }
 
     fn build_task_manager_snapshot(&mut self) -> TaskManagerSnapshot {
-        let metrics = self.cpu_sampler.sample();
-        self.cached_process_metrics = metrics;
+        let wv_pids = self.webview.webview2_process_pids();
+        let metrics = self.cpu_sampler.sample(&wv_pids);
         let sys_mem = query_system_memory();
         let now = now_ms();
 
@@ -414,32 +455,28 @@ impl BrowserApp {
         }
     }
 
+    unsafe fn open_or_focus_settings(&mut self) {
+        if let Some(ref sw) = self.settings_win {
+            let _ = SetForegroundWindow(sw.hwnd());
+            return;
+        }
+        if let Ok(sw) = SettingsWindow::open(
+            self.hwnd,
+            self.settings.current.clone(),
+            self.tabs.workspaces().to_vec(),
+            self.palette,
+            self.font,
+        ) {
+            self.settings_win = Some(sw);
+        }
+    }
+
     unsafe fn handle_shortcut(&mut self, vk: u16) -> bool {
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
 
-        if shift && vk == VK_ESCAPE.0 {
-            self.open_or_focus_task_manager();
-            return true;
-        }
-        if vk == VK_F11.0 {
-            self.toggle_fullscreen();
-            return true;
-        }
-        if vk == VK_F12.0 || (ctrl && shift && vk == VK_I.0) {
-            if let Some(tab) = self.tabs.active_tab() {
-                self.webview.open_devtools(tab.id);
-            }
-            return true;
-        }
-        if vk == VK_F5.0 || (ctrl && vk == VK_R.0) {
-            if let Some(tab) = self.tabs.active_tab() {
-                self.webview.reload(tab.id);
-            }
-            return true;
-        }
-        if vk == VK_ESCAPE.0 {
+        if vk == 0x1B && !ctrl && !shift && !alt {
             if self.fullscreen {
                 self.toggle_fullscreen();
             } else if let Some(tab) = self.tabs.active_tab() {
@@ -447,53 +484,75 @@ impl BrowserApp {
             }
             return true;
         }
-        if ctrl && shift && vk == VK_T.0 {
-            self.reopen_closed_tab();
-            return true;
-        }
-        if ctrl && vk == VK_T.0 {
-            self.open_new_tab("about:blank".to_string(), true);
-            return true;
-        }
-        if ctrl && vk == VK_W.0 {
-            if let Some(idx) = self.tabs.active_index() {
-                self.close_tab_at(idx);
-            }
-            return true;
-        }
-        if (ctrl && vk == VK_L.0) || (alt && vk == VK_D.0) {
-            if !self.fullscreen {
-                self.omnibox.focus_and_select_all();
-            }
-            return true;
-        }
-        if ctrl && vk == VK_TAB.0 {
-            let now = now_ms();
-            let switched = if shift {
-                self.tabs.prev_tab(now)
-            } else {
-                self.tabs.next_tab(now)
-            };
-            if switched.is_some() {
+
+        let Some(cmd) = self
+            .settings
+            .current
+            .shortcuts
+            .match_key(ctrl, shift, alt, vk)
+        else {
+            return false;
+        };
+
+        match cmd {
+            BrowserCommand::NewTab => self.open_new_tab("about:blank".to_string(), true),
+            BrowserCommand::CloseTab => {
                 if let Some(idx) = self.tabs.active_index() {
-                    self.activate_tab(idx);
+                    self.close_tab_at(idx);
                 }
             }
-            return true;
-        }
-        if alt && vk == VK_LEFT.0 {
-            if let Some(tab) = self.tabs.active_tab() {
-                self.webview.go_back(tab.id);
+            BrowserCommand::ReopenClosedTab => self.reopen_closed_tab(),
+            BrowserCommand::FocusOmnibox => {
+                if !self.fullscreen {
+                    self.omnibox.focus_and_select_all();
+                }
             }
-            return true;
-        }
-        if alt && vk == VK_RIGHT.0 {
-            if let Some(tab) = self.tabs.active_tab() {
-                self.webview.go_forward(tab.id);
+            BrowserCommand::Reload => {
+                if let Some(tab) = self.tabs.active_tab() {
+                    self.webview.reload(tab.id);
+                }
             }
-            return true;
+            BrowserCommand::NextTab => {
+                if self.tabs.next_tab(now_ms()).is_some() {
+                    if let Some(idx) = self.tabs.active_index() {
+                        self.activate_tab(idx);
+                    }
+                }
+            }
+            BrowserCommand::PrevTab => {
+                if self.tabs.prev_tab(now_ms()).is_some() {
+                    if let Some(idx) = self.tabs.active_index() {
+                        self.activate_tab(idx);
+                    }
+                }
+            }
+            BrowserCommand::ToggleFullscreen => self.toggle_fullscreen(),
+            BrowserCommand::OpenDevTools => {
+                if let Some(tab) = self.tabs.active_tab() {
+                    self.webview.open_devtools(tab.id);
+                }
+            }
+            BrowserCommand::OpenTaskManager => self.open_or_focus_task_manager(),
+            BrowserCommand::ToggleSidebar => {
+                self.settings.current.tab_layout = match self.settings.current.tab_layout {
+                    TabLayoutMode::Horizontal => TabLayoutMode::Vertical,
+                    TabLayoutMode::Vertical => TabLayoutMode::Horizontal,
+                };
+                self.apply_settings_change();
+            }
+            BrowserCommand::OpenSettings => self.open_or_focus_settings(),
+            BrowserCommand::Back => {
+                if let Some(tab) = self.tabs.active_tab() {
+                    self.webview.go_back(tab.id);
+                }
+            }
+            BrowserCommand::Forward => {
+                if let Some(tab) = self.tabs.active_tab() {
+                    self.webview.go_forward(tab.id);
+                }
+            }
         }
-        false
+        true
     }
 
     unsafe fn process_browser_events(&mut self) {
@@ -510,7 +569,9 @@ impl BrowserApp {
                     if let Some(tab) = self.tabs.active_tab() {
                         let id = tab.id;
                         let url = tab.url.clone();
-                        self.webview.ensure_tab_controller(id, url);
+                        if url != "about:blank" && url != "veloce://newtab" {
+                            self.webview.ensure_tab_controller(id, url);
+                        }
                     }
                 }
                 BrowserEvent::EnvironmentReady(Err(err)) => {
@@ -522,7 +583,8 @@ impl BrowserApp {
                 }
                 BrowserEvent::ControllerReady { tab_id, controller } => {
                     let bounds = self.web_bounds();
-                    let visible = self.tabs.active_tab().map(|t| t.id) == Some(tab_id);
+                    let visible = self.tabs.active_tab().map(|t| t.id) == Some(tab_id)
+                        && !self.is_showing_native_new_tab();
                     if self
                         .webview
                         .attach_controller(tab_id, controller, bounds, visible)
@@ -666,10 +728,118 @@ impl BrowserApp {
             self.settings.current.theme_mode,
             self.settings.current.accent_rgb,
         );
+        let old_font = self.font;
+        self.font = BrowserApp::create_font(self.dpi, self.settings.current.density.font_size_dp());
+        self.omnibox.set_font(self.font);
+        let _ = DeleteObject(old_font);
+
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
         self.settings.mark_dirty(now_ms());
-        let _ = InvalidateRect(self.hwnd, None, false);
+        self.relayout();
+
+        if let Some(ref sw) = self.settings_win {
+            sw.sync(
+                self.settings.current.clone(),
+                self.tabs.workspaces().to_vec(),
+                self.palette,
+            );
+        }
+    }
+
+    unsafe fn handle_settings_cmd(&mut self, cmd: SettingsCmd) {
+        match cmd {
+            SettingsCmd::SetTheme(m) => self.settings.current.theme_mode = m,
+            SettingsCmd::SetAccent(rgb) => self.settings.current.accent_rgb = rgb,
+            SettingsCmd::SetDensity(d) => self.settings.current.density = d,
+            SettingsCmd::SetTabLayout(tl) => self.settings.current.tab_layout = tl,
+            SettingsCmd::SetSidebarMode(sm) => self.settings.current.sidebar_mode = sm,
+            SettingsCmd::ToggleBookmarksBar => {
+                self.settings.current.show_bookmarks_bar =
+                    !self.settings.current.show_bookmarks_bar;
+                if self.settings.current.show_bookmarks_bar {
+                    self.bookmarks_cache = self.storage.list_bookmarks(10);
+                }
+            }
+            SettingsCmd::ToggleBookmarkBtn => {
+                self.settings.current.show_bookmark_btn = !self.settings.current.show_bookmark_btn;
+            }
+            SettingsCmd::ToggleDownloadsBtn => {
+                self.settings.current.show_downloads_btn =
+                    !self.settings.current.show_downloads_btn;
+            }
+            SettingsCmd::ToggleDevToolsBtn => {
+                self.settings.current.show_devtools_btn = !self.settings.current.show_devtools_btn;
+            }
+            SettingsCmd::ToggleTaskMgrBtn => {
+                self.settings.current.show_task_manager_btn =
+                    !self.settings.current.show_task_manager_btn;
+            }
+            SettingsCmd::ToggleProfileBtn => {
+                self.settings.current.show_profile_btn = !self.settings.current.show_profile_btn;
+            }
+            SettingsCmd::ResetToolbar => self.settings.current.reset_toolbar_defaults(),
+            SettingsCmd::SetSearchEngine(e) => self.settings.current.search_engine = e,
+            SettingsCmd::SetStartup(s) => self.settings.current.startup_behavior = s,
+            SettingsCmd::SetPerfProfile(p) => {
+                self.settings.current.performance_profile = p;
+                self.settings.current.suspend_after_seconds = p.default_sleep_seconds();
+            }
+            SettingsCmd::ToggleSleepTabs => {
+                self.settings.current.suspend_background_tabs =
+                    !self.settings.current.suspend_background_tabs;
+            }
+            SettingsCmd::ToggleAutoDiscard => {
+                self.settings.current.auto_discard_suspended_tabs =
+                    !self.settings.current.auto_discard_suspended_tabs;
+            }
+            SettingsCmd::ToggleNewTabClock => {
+                self.settings.current.new_tab.show_clock =
+                    !self.settings.current.new_tab.show_clock;
+            }
+            SettingsCmd::ToggleNewTabShortcuts => {
+                self.settings.current.new_tab.show_shortcuts =
+                    !self.settings.current.new_tab.show_shortcuts;
+            }
+            SettingsCmd::ToggleNewTabFrequent => {
+                self.settings.current.new_tab.show_frequent =
+                    !self.settings.current.new_tab.show_frequent;
+            }
+            SettingsCmd::CreateWorkspace => {
+                let idx = self.tabs.workspaces().len();
+                let icon = WORKSPACE_ICONS[idx % WORKSPACE_ICONS.len()].to_string();
+                let color = ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].rgb;
+                let ws_id = self
+                    .tabs
+                    .create_workspace(format!("Space {}", idx + 1), icon, color);
+                self.tabs.switch_workspace(ws_id, now_ms());
+                if let Some(a) = self.tabs.active_index() {
+                    self.activate_tab(a);
+                }
+            }
+            SettingsCmd::CreateTabGroup => {
+                let gid = self.tabs.create_group(
+                    format!("Group {}", self.tabs.groups().len() + 1),
+                    self.settings.current.accent_rgb,
+                );
+                if let Some(t) = self.tabs.active_tab() {
+                    let tid = t.id;
+                    self.tabs.move_tab_to_group(tid, Some(gid));
+                }
+            }
+            SettingsCmd::TogglePinActiveTab => {
+                if let Some(t) = self.tabs.active_tab() {
+                    let tid = t.id;
+                    self.tabs.toggle_pin_tab(tid);
+                }
+            }
+            SettingsCmd::ResetShortcuts => self.settings.current.shortcuts.reset_defaults(),
+            SettingsCmd::OpenTaskManager => {
+                self.open_or_focus_task_manager();
+                return;
+            }
+        }
+        self.apply_settings_change();
     }
 
     unsafe fn handle_lifecycle_tick(&mut self) {
@@ -688,6 +858,7 @@ impl BrowserApp {
                         now,
                         self.settings.current.performance_profile,
                         Some(self.settings.current.suspend_after_seconds),
+                        self.settings.current.auto_discard_suspended_tabs,
                         sys_mem.pressure,
                         &self.settings.current.site_exclusions,
                     );
@@ -698,16 +869,11 @@ impl BrowserApp {
                 for (id, act) in actions {
                     match act {
                         TabResourceAction::Suspend => self.suspend_tab_by_id(id),
-                        TabResourceAction::Discard => self.discard_tab_by_id(id),
+                        TabResourceAction::Discard => self.discard_tab_by_id(id, false),
                         TabResourceAction::KeepRunning(_) => {}
                     }
                 }
             }
-        }
-
-        if self.settings_open {
-            self.cached_process_metrics = self.cpu_sampler.sample();
-            let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
 }
@@ -747,7 +913,7 @@ pub fn run_browser(
         )?;
 
         let dpi = GetDpiForWindow(hwnd).max(96);
-        let font = BrowserApp::create_font(dpi);
+        let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
         let palette =
             ThemePalette::resolve(initial_settings.theme_mode, initial_settings.accent_rgb);
 
@@ -759,10 +925,18 @@ pub fn run_browser(
 
         match initial_settings.startup_behavior {
             StartupBehavior::RestoreSession if !initial_session.tabs.is_empty() => {
+                tabs.restore_workspaces_and_groups(
+                    initial_session.workspaces.clone(),
+                    initial_session.groups.clone(),
+                    initial_session.active_workspace_id,
+                );
                 for (i, st) in initial_session.tabs.iter().enumerate() {
                     let activate = i == initial_session.active_index;
                     let id = tabs.open_tab(st.url.clone(), activate, now);
                     if let Some(t) = tabs.get_mut(id) {
+                        t.pinned = st.pinned;
+                        t.workspace_id = st.workspace_id;
+                        t.group_id = st.group_id;
                         if !st.title.is_empty() {
                             t.title = st.title.clone();
                         }
@@ -777,10 +951,32 @@ pub fn run_browser(
             }
         }
 
+        let bookmarks_cache = if initial_settings.show_bookmarks_bar {
+            storage.list_bookmarks(10)
+        } else {
+            Vec::new()
+        };
+        let frequent_cache = if initial_settings.new_tab.show_frequent {
+            storage.frequent_sites(4)
+        } else {
+            Vec::new()
+        };
+
         let webview = WebView2Host::new(hwnd);
         let _ = webview.init_environment(&profile.webview_user_data_dir);
 
-        let mut app = Box::new(BrowserApp {
+        let chrome_layout = ChromeLayout::compute(
+            1280,
+            820,
+            dpi,
+            &tabs,
+            &initial_settings,
+            &bookmarks_cache,
+            0,
+            false,
+        );
+
+        let app = Box::new(BrowserApp {
             hwnd,
             profile,
             storage,
@@ -789,15 +985,20 @@ pub fn run_browser(
             tabs,
             resource_mgr: ResourceManager::new(),
             favicons: FaviconCache::new(),
+            wallpaper: WallpaperCache::default(),
+            bookmarks_cache,
+            frequent_cache,
             webview,
             omnibox,
-            chrome_layout: ChromeLayout::compute(1280, dpi, 1, false),
-            settings_open: false,
-            settings_layout: None,
+            chrome_layout,
+            new_tab_layout: None,
+            settings_win: None,
             task_manager: None,
             cpu_sampler: CpuSampler::new(),
             hover: ChromeHit::None,
+            tab_scroll_offset: 0,
             dragging_tab: None,
+            resizing_sidebar: false,
             fullscreen: false,
             saved_placement: WINDOWPLACEMENT {
                 length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -807,18 +1008,20 @@ pub fn run_browser(
             dpi,
             font,
             startup_metrics,
-            cached_process_metrics: ProcessTreeMetrics::default(),
         });
 
         app.apply_dwm_theme();
-        app.relayout();
-        app.sync_omnibox_and_title();
-
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp;
+        if !ptr.is_null() {
+            (*ptr).relayout();
+            (*ptr).sync_omnibox_and_title();
+        }
+
         let _ = SetTimer(hwnd, TIMER_LIFECYCLE, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp;
         if !ptr.is_null() {
             (*ptr).startup_metrics.first_visible_window_ms =
                 Some((*ptr).startup_metrics.elapsed_ms());
@@ -873,22 +1076,26 @@ unsafe extern "system" fn wnd_proc(
             paint_chrome(
                 mem_dc,
                 &app.chrome_layout,
-                app.tabs.tabs(),
-                app.tabs.active_index(),
+                &app.tabs,
+                &app.settings.current,
+                &app.bookmarks_cache,
                 &app.favicons,
                 app.hover,
-                app.settings_open,
                 &app.palette,
                 app.font,
             );
 
-            if let Some(ref s_layout) = app.settings_layout {
-                paint_settings_panel(
+            if let Some(ref ntp) = app.new_tab_layout {
+                let wp = app
+                    .wallpaper
+                    .get_or_load(app.settings.current.new_tab.wallpaper_path.as_deref());
+                paint_new_tab(
                     mem_dc,
-                    s_layout,
-                    &app.settings.current,
-                    app.cached_process_metrics,
-                    app.startup_metrics.first_visible_window_ms,
+                    ntp,
+                    &app.settings.current.new_tab,
+                    app.tabs.workspaces(),
+                    app.tabs.active_workspace_id(),
+                    wp,
                     &app.palette,
                     app.font,
                     app.dpi,
@@ -916,11 +1123,22 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
+            if app.resizing_sidebar {
+                app.settings.current.sidebar_width = (x * 96 / app.dpi as i32).clamp(160, 400);
+                app.relayout();
+                return LRESULT(0);
+            }
+
             if let Some(from_idx) = app.dragging_tab {
-                for (i, tr) in app.chrome_layout.tab_rects.iter().enumerate() {
-                    if x >= tr.left && x < tr.right && i != from_idx {
-                        if app.tabs.reorder_tab(from_idx, i) {
-                            app.dragging_tab = Some(i);
+                for &(tab_idx, tr, _) in &app.chrome_layout.tab_entries {
+                    if x >= tr.left
+                        && x < tr.right
+                        && y >= tr.top
+                        && y < tr.bottom
+                        && tab_idx != from_idx
+                    {
+                        if app.tabs.reorder_tab(from_idx, tab_idx) {
+                            app.dragging_tab = Some(tab_idx);
                             app.relayout();
                         }
                         break;
@@ -939,59 +1157,61 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
-            if let Some(ref s_layout) = app.settings_layout {
-                match s_layout.hit_test(x, y) {
-                    SettingsAction::Close => {
-                        app.settings_open = false;
-                        app.relayout();
+            if let Some(ref ntp) = app.new_tab_layout {
+                match ntp.hit_test(x, y) {
+                    NewTabHit::FocusSearch => {
+                        app.omnibox.focus_and_select_all();
                         return LRESULT(0);
                     }
-                    SettingsAction::SetTheme(mode) => {
-                        app.settings.current.theme_mode = mode;
-                        app.apply_settings_change();
+                    NewTabHit::OpenUrl(url) => {
+                        app.navigate_active_tab(url);
                         return LRESULT(0);
                     }
-                    SettingsAction::SetAccent(rgb) => {
-                        app.settings.current.accent_rgb = rgb;
-                        app.apply_settings_change();
+                    NewTabHit::SwitchWorkspace(ws_id) => {
+                        if app.tabs.switch_workspace(ws_id, now_ms()).is_some() {
+                            if let Some(idx) = app.tabs.active_index() {
+                                app.activate_tab(idx);
+                            }
+                        }
                         return LRESULT(0);
                     }
-                    SettingsAction::SetPerformanceProfile(prof) => {
-                        app.settings.current.performance_profile = prof;
-                        app.settings.current.suspend_after_seconds = prof.default_sleep_seconds();
-                        app.apply_settings_change();
-                        return LRESULT(0);
-                    }
-                    SettingsAction::SetSearchEngine(eng) => {
-                        app.settings.current.search_engine = eng;
-                        app.apply_settings_change();
-                        return LRESULT(0);
-                    }
-                    SettingsAction::SetStartup(sb) => {
-                        app.settings.current.startup_behavior = sb;
-                        app.apply_settings_change();
-                        return LRESULT(0);
-                    }
-                    SettingsAction::ToggleSuspendBackground => {
-                        app.settings.current.suspend_background_tabs =
-                            !app.settings.current.suspend_background_tabs;
-                        app.apply_settings_change();
-                        return LRESULT(0);
-                    }
-                    SettingsAction::OpenTaskManager => {
-                        app.open_or_focus_task_manager();
-                        return LRESULT(0);
-                    }
-                    SettingsAction::None => {}
+                    NewTabHit::None => {}
                 }
             }
 
             match app.chrome_layout.hit_test(x, y) {
+                ChromeHit::SidebarResizeEdge => app.resizing_sidebar = true,
+                ChromeHit::SidebarToggleMode => {
+                    app.settings.current.sidebar_mode = match app.settings.current.sidebar_mode {
+                        SidebarMode::Expanded => SidebarMode::CompactIcons,
+                        SidebarMode::CompactIcons => SidebarMode::Expanded,
+                    };
+                    app.apply_settings_change();
+                }
+                ChromeHit::WorkspacePill(ws_id) => {
+                    if app.tabs.switch_workspace(ws_id, now_ms()).is_some() {
+                        if let Some(idx) = app.tabs.active_index() {
+                            app.activate_tab(idx);
+                        }
+                    }
+                }
+                ChromeHit::GroupHeader(gid) => {
+                    app.tabs.toggle_group_collapsed(gid);
+                    app.relayout();
+                }
                 ChromeHit::Tab(i) => {
                     app.dragging_tab = Some(i);
                     app.activate_tab(i);
                 }
                 ChromeHit::TabClose(i) => app.close_tab_at(i),
+                ChromeHit::TabScrollPrev => {
+                    app.tab_scroll_offset = app.tab_scroll_offset.saturating_sub(1);
+                    app.relayout();
+                }
+                ChromeHit::TabScrollNext => {
+                    app.tab_scroll_offset = app.tab_scroll_offset.saturating_add(1);
+                    app.relayout();
+                }
                 ChromeHit::NewTab => app.open_new_tab("about:blank".to_string(), true),
                 ChromeHit::Back => {
                     if let Some(t) = app.tabs.active_tab() {
@@ -1012,6 +1232,24 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
+                ChromeHit::SiteInfo => {
+                    let msg_txt = if let Some(t) = app.tabs.active_tab() {
+                        if t.url.starts_with("https://") {
+                            "Connection is encrypted (HTTPS) via WebView2 Evergreen TLS validation."
+                        } else {
+                            "Local or non-HTTPS page."
+                        }
+                    } else {
+                        "No active page."
+                    };
+                    let wide: Vec<u16> = msg_txt.encode_utf16().chain(std::iter::once(0)).collect();
+                    MessageBoxW(
+                        hwnd,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        w!("Site Information"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
                 ChromeHit::Bookmark => {
                     if let Some(t) = app.tabs.active_tab() {
                         app.storage.toggle_bookmark_async(
@@ -1019,7 +1257,19 @@ unsafe extern "system" fn wnd_proc(
                             t.title.clone(),
                             now_epoch_s(),
                         );
+                        if app.settings.current.show_bookmarks_bar {
+                            app.bookmarks_cache = app.storage.list_bookmarks(10);
+                            app.relayout();
+                        }
                     }
+                }
+                ChromeHit::Downloads => {
+                    MessageBoxW(
+                        hwnd,
+                        w!("Downloads are saved to your Windows Downloads folder with filename sanitization active."),
+                        w!("Downloads"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
                 }
                 ChromeHit::DevTools => {
                     if let Some(t) = app.tabs.active_tab() {
@@ -1027,13 +1277,26 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ChromeHit::TaskManager => app.open_or_focus_task_manager(),
+                ChromeHit::Profile => {
+                    let info = format!(
+                        "Active Profile: {}\nIsolated SQLite + WebView2 UserDataFolder.",
+                        app.profile.name
+                    );
+                    let wide: Vec<u16> = info.encode_utf16().chain(std::iter::once(0)).collect();
+                    MessageBoxW(
+                        hwnd,
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        w!("Browser Profile"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
                 ChromeHit::Fullscreen => app.toggle_fullscreen(),
-                ChromeHit::Settings => {
-                    app.settings_open = !app.settings_open;
-                    if app.settings_open {
-                        app.cached_process_metrics = app.cpu_sampler.sample();
+                ChromeHit::Settings => app.open_or_focus_settings(),
+                ChromeHit::BookmarkBarItem(idx) => {
+                    if let Some(bm) = app.bookmarks_cache.get(idx) {
+                        let url = bm.url.clone();
+                        app.navigate_active_tab(url);
                     }
-                    app.relayout();
                 }
                 ChromeHit::None => {}
             }
@@ -1041,6 +1304,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             app.dragging_tab = None;
+            if app.resizing_sidebar {
+                app.resizing_sidebar = false;
+                app.settings.mark_dirty(now_ms());
+            }
             LRESULT(0)
         }
         WM_MBUTTONUP => {
@@ -1061,7 +1328,8 @@ unsafe extern "system" fn wnd_proc(
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             app.dpi = new_dpi.max(96);
             let old_font = app.font;
-            app.font = BrowserApp::create_font(app.dpi);
+            app.font =
+                BrowserApp::create_font(app.dpi, app.settings.current.density.font_size_dp());
             app.omnibox.set_font(app.font);
             let _ = DeleteObject(old_font);
 
@@ -1106,6 +1374,15 @@ unsafe extern "system" fn wnd_proc(
             app.sync_omnibox_and_title();
             LRESULT(0)
         }
+        WM_APP_SETTINGS_CMD => {
+            let cmd_box = Box::from_raw(wparam.0 as *mut SettingsCmd);
+            app.handle_settings_cmd(*cmd_box);
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CLOSED => {
+            app.settings_win = None;
+            LRESULT(0)
+        }
         WM_APP_TM_REFRESH => {
             let snap = app.build_task_manager_snapshot();
             let pal = app.palette;
@@ -1124,7 +1401,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 x if x == TmAction::Suspend as usize => app.suspend_tab_by_id(tab_id),
-                x if x == TmAction::Discard as usize => app.discard_tab_by_id(tab_id),
+                x if x == TmAction::Discard as usize => app.discard_tab_by_id(tab_id, true),
                 x if x == TmAction::ToggleKeepAwake as usize => {
                     let kept = app.resource_mgr.toggle_keep_awake(tab_id);
                     if let Some(t) = app.tabs.get_mut(tab_id) {
@@ -1149,8 +1426,10 @@ unsafe extern "system" fn wnd_proc(
             app.task_manager = None;
             LRESULT(0)
         }
-        WM_APP_INIT_COMPLETE => LRESULT(0),
         WM_CLOSE => {
+            if let Some(sw) = app.settings_win.take() {
+                sw.close();
+            }
             if let Some(tm) = app.task_manager.take() {
                 tm.close();
             }

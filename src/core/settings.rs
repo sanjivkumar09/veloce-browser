@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::navigation::SearchEngine;
 use crate::core::resource_manager::PerformanceProfile;
-use crate::core::theme::{ThemeMode, ACCENT_PRESETS};
+use crate::core::shortcuts::ShortcutMap;
+use crate::core::theme::{ThemeMode, UiDensity, ACCENT_PRESETS};
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -31,19 +32,117 @@ impl StartupBehavior {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabLayoutMode {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl TabLayoutMode {
+    pub const ALL: [TabLayoutMode; 2] = [Self::Horizontal, Self::Vertical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Horizontal",
+            Self::Vertical => "Vertical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMode {
+    #[default]
+    Expanded,
+    CompactIcons,
+}
+
+impl SidebarMode {
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Expanded => "Expanded Titles",
+            Self::CompactIcons => "Compact Icons",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewTabShortcut {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewTabConfig {
+    pub show_clock: bool,
+    pub show_shortcuts: bool,
+    pub show_frequent: bool,
+    pub background_rgb: Option<u32>,
+    pub wallpaper_path: Option<String>,
+    pub shortcuts: Vec<NewTabShortcut>,
+}
+
+impl Default for NewTabConfig {
+    fn default() -> Self {
+        Self {
+            show_clock: true,
+            show_shortcuts: true,
+            show_frequent: true,
+            background_rgb: None,
+            wallpaper_path: None,
+            shortcuts: vec![
+                NewTabShortcut {
+                    title: "GitHub".to_string(),
+                    url: "https://github.com".to_string(),
+                },
+                NewTabShortcut {
+                    title: "Wikipedia".to_string(),
+                    url: "https://www.wikipedia.org".to_string(),
+                },
+                NewTabShortcut {
+                    title: "DuckDuckGo".to_string(),
+                    url: "https://duckduckgo.com".to_string(),
+                },
+                NewTabShortcut {
+                    title: "Rust Docs".to_string(),
+                    url: "https://doc.rust-lang.org".to_string(),
+                },
+            ],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserSettings {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
     pub accent_rgb: u32,
+    pub density: UiDensity,
+    pub tab_layout: TabLayoutMode,
+    pub sidebar_mode: SidebarMode,
+    pub sidebar_width: i32,
+    pub sidebar_visible: bool,
+    pub show_bookmarks_bar: bool,
+    pub show_bookmark_btn: bool,
+    pub show_downloads_btn: bool,
+    pub show_devtools_btn: bool,
+    pub show_task_manager_btn: bool,
+    pub show_profile_btn: bool,
     pub search_engine: SearchEngine,
     pub startup_behavior: StartupBehavior,
     pub homepage: String,
     pub performance_profile: PerformanceProfile,
     pub suspend_background_tabs: bool,
+    pub auto_discard_suspended_tabs: bool,
     pub suspend_after_seconds: u64,
     pub site_exclusions: Vec<String>,
+    pub new_tab: NewTabConfig,
+    pub shortcuts: ShortcutMap,
 }
 
 impl Default for BrowserSettings {
@@ -52,26 +151,49 @@ impl Default for BrowserSettings {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme_mode: ThemeMode::System,
             accent_rgb: ACCENT_PRESETS[0].rgb,
+            density: UiDensity::Comfortable,
+            tab_layout: TabLayoutMode::Horizontal,
+            sidebar_mode: SidebarMode::Expanded,
+            sidebar_width: 236,
+            sidebar_visible: true,
+            show_bookmarks_bar: false,
+            show_bookmark_btn: true,
+            show_downloads_btn: true,
+            show_devtools_btn: true,
+            show_task_manager_btn: true,
+            show_profile_btn: true,
             search_engine: SearchEngine::DuckDuckGo,
             startup_behavior: StartupBehavior::NewTab,
             homepage: "https://duckduckgo.com".to_string(),
             performance_profile: PerformanceProfile::Balanced,
             suspend_background_tabs: true,
+            auto_discard_suspended_tabs: false,
             suspend_after_seconds: PerformanceProfile::Balanced.default_sleep_seconds(),
             site_exclusions: Vec::new(),
+            new_tab: NewTabConfig::default(),
+            shortcuts: ShortcutMap::default(),
         }
     }
 }
 
 impl BrowserSettings {
     pub fn migrate(mut self) -> Self {
-        if self.schema_version == 0 {
+        if self.schema_version < SETTINGS_SCHEMA_VERSION {
             self.schema_version = SETTINGS_SCHEMA_VERSION;
         }
         if self.suspend_after_seconds < 30 {
             self.suspend_after_seconds = 30;
         }
+        self.sidebar_width = self.sidebar_width.clamp(160, 400);
         self
+    }
+
+    pub fn reset_toolbar_defaults(&mut self) {
+        self.show_bookmark_btn = true;
+        self.show_downloads_btn = true;
+        self.show_devtools_btn = true;
+        self.show_task_manager_btn = true;
+        self.show_profile_btn = true;
     }
 }
 

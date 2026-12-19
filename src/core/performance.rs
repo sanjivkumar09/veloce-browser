@@ -7,6 +7,7 @@ pub struct ProcessTreeMetrics {
     pub total_working_set_bytes: u64,
     pub total_private_bytes: u64,
     pub cpu_percent: f64,
+    pub includes_webview_processes: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,19 +62,22 @@ impl CpuSampler {
         }
     }
 
-    pub fn sample(&mut self) -> ProcessTreeMetrics {
-        sample_process_tree_internal(Some(self))
+    pub fn sample(&mut self, extra_root_pids: &[u32]) -> ProcessTreeMetrics {
+        sample_process_tree_internal(Some(self), extra_root_pids)
     }
 }
 
 /// Samples the full process tree rooted at the current process (Rust host + WebView2 children).
 #[allow(dead_code)]
 pub fn sample_process_tree() -> ProcessTreeMetrics {
-    sample_process_tree_internal(None)
+    sample_process_tree_internal(None, &[])
 }
 
 #[cfg(windows)]
-fn sample_process_tree_internal(sampler: Option<&mut CpuSampler>) -> ProcessTreeMetrics {
+fn sample_process_tree_internal(
+    sampler: Option<&mut CpuSampler>,
+    extra_root_pids: &[u32],
+) -> ProcessTreeMetrics {
     use std::collections::{HashMap, HashSet};
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -114,6 +118,7 @@ fn sample_process_tree_internal(sampler: Option<&mut CpuSampler>) -> ProcessTree
 
     let mut tree_pids = HashSet::new();
     let mut queue = vec![root_pid];
+    queue.extend(extra_root_pids.iter().copied().filter(|&p| p != 0));
     while let Some(pid) = queue.pop() {
         if tree_pids.insert(pid) {
             if let Some(kids) = children.get(&pid) {
@@ -124,6 +129,7 @@ fn sample_process_tree_internal(sampler: Option<&mut CpuSampler>) -> ProcessTree
 
     let mut metrics = ProcessTreeMetrics {
         process_count: tree_pids.len(),
+        includes_webview_processes: !extra_root_pids.is_empty() || tree_pids.len() > 1,
         ..Default::default()
     };
 

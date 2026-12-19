@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0] - 2026-12-19 (Phase 3)
+### Added
+- Design tokens & UI densities (`Compact` and `Comfortable`) across Light, Dark, and System themes.
+- Horizontal and Vertical tab layouts (`Ctrl+B` or Settings) with collapsible/resizable sidebar, compact icon mode, pinned tabs, and horizontal tab overflow scrolling.
+- Workspaces (create, switch, persist) and collapsible Tab Groups with custom labels and colors.
+- Native GDI/WIC New-Tab Experience (clock, search prompt, workspace quick-switcher, user shortcuts, frequent sites, bounded wallpaper cache) with zero WebView2 renderer overhead.
+- Searchable 9-category Native Settings Window (`Ctrl+,` or `⚙`) and customizable `ShortcutMap` with conflict and Windows-reserved-shortcut detection.
+- Optional Bookmarks Bar and customizable toolbar button visibility with reset.
+
+### Fixed
+- `EventQueue` split into non-dropping critical lifecycle events and per-tab coalesced high-frequency updates.
+- WebView2 process-tree attribution via `ICoreWebView2::BrowserProcessId` and `ICoreWebView2Environment8::GetProcessInfos`.
+- Automatic tab discarding made opt-in (`auto_discard_suspended_tabs = false`) with confirmation warning on manual discard.
+
 ## [0.2.0] - 2026-12-19 (Phase 2)
 ### Added
 - Centralized `ResourceManager` with `GlobalMemoryStatusEx` memory-pressure detection and adaptive evaluation intervals.

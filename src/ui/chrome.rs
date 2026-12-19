@@ -7,8 +7,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 use crate::core::favicon_cache::FaviconCache;
-use crate::core::tab::{TabLifecycleState, TabRecord};
-use crate::core::theme::ThemePalette;
+use crate::core::history::BookmarkEntry;
+use crate::core::settings::{BrowserSettings, SidebarMode, TabLayoutMode};
+use crate::core::tab::{TabLifecycleState, TabManager};
+use crate::core::theme::{rgb_to_colorref, ThemePalette};
+use crate::core::workspace::{TabGroupId, WorkspaceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeHit {
@@ -16,35 +19,58 @@ pub enum ChromeHit {
     Tab(usize),
     TabClose(usize),
     NewTab,
+    TabScrollPrev,
+    TabScrollNext,
+    WorkspacePill(WorkspaceId),
+    GroupHeader(TabGroupId),
+    SidebarToggleMode,
+    SidebarResizeEdge,
     Back,
     Forward,
     ReloadOrStop,
+    SiteInfo,
     Bookmark,
+    Downloads,
     DevTools,
     TaskManager,
+    Profile,
     Fullscreen,
     Settings,
+    BookmarkBarItem(usize),
 }
 
 #[derive(Debug, Clone)]
 pub struct ChromeLayout {
     pub dpi: u32,
     pub width: i32,
+    pub height: i32,
+    pub top_chrome_height: i32,
+    pub sidebar_width: i32,
     pub tab_strip_height: i32,
-    pub total_height: i32,
-    pub tab_rects: Vec<RECT>,
-    pub tab_close_rects: Vec<RECT>,
+    pub bookmarks_bar_rect: RECT,
+    pub tab_entries: Vec<(usize, RECT, RECT)>, // (tab_index_in_TabManager, tab_rect, close_rect)
+    pub workspace_pills: Vec<(WorkspaceId, RECT)>,
+    pub group_headers: Vec<(TabGroupId, RECT)>,
     pub new_tab_rect: RECT,
+    pub scroll_prev_rect: RECT,
+    pub scroll_next_rect: RECT,
+    pub sidebar_mode_rect: RECT,
+    pub sidebar_resize_rect: RECT,
     pub back_rect: RECT,
     pub forward_rect: RECT,
     pub reload_rect: RECT,
+    pub site_info_rect: RECT,
     pub omnibox_outer_rect: RECT,
     pub omnibox_edit_rect: RECT,
     pub bookmark_rect: RECT,
+    pub downloads_rect: RECT,
     pub devtools_rect: RECT,
     pub task_manager_rect: RECT,
+    pub profile_rect: RECT,
     pub fullscreen_rect: RECT,
     pub settings_rect: RECT,
+    pub bookmark_item_rects: Vec<RECT>,
+    pub overflow_active: bool,
 }
 
 pub fn scale_px(px: i32, dpi: u32) -> i32 {
@@ -52,185 +78,416 @@ pub fn scale_px(px: i32, dpi: u32) -> i32 {
 }
 
 impl ChromeLayout {
-    pub fn compute(width: i32, dpi: u32, tab_count: usize, fullscreen: bool) -> Self {
-        if fullscreen {
-            return Self {
-                dpi,
-                width,
-                tab_strip_height: 0,
-                total_height: 0,
-                tab_rects: Vec::new(),
-                tab_close_rects: Vec::new(),
-                new_tab_rect: RECT::default(),
-                back_rect: RECT::default(),
-                forward_rect: RECT::default(),
-                reload_rect: RECT::default(),
-                omnibox_outer_rect: RECT::default(),
-                omnibox_edit_rect: RECT::default(),
-                bookmark_rect: RECT::default(),
-                devtools_rect: RECT::default(),
-                task_manager_rect: RECT::default(),
-                fullscreen_rect: RECT::default(),
-                settings_rect: RECT::default(),
-            };
-        }
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        width: i32,
+        height: i32,
+        dpi: u32,
+        tab_mgr: &TabManager,
+        settings: &BrowserSettings,
+        bookmarks: &[BookmarkEntry],
+        tab_scroll_offset: usize,
+        fullscreen: bool,
+    ) -> Self {
+        let mut layout = Self {
+            dpi,
+            width,
+            height,
+            top_chrome_height: 0,
+            sidebar_width: 0,
+            tab_strip_height: 0,
+            bookmarks_bar_rect: RECT::default(),
+            tab_entries: Vec::new(),
+            workspace_pills: Vec::new(),
+            group_headers: Vec::new(),
+            new_tab_rect: RECT::default(),
+            scroll_prev_rect: RECT::default(),
+            scroll_next_rect: RECT::default(),
+            sidebar_mode_rect: RECT::default(),
+            sidebar_resize_rect: RECT::default(),
+            back_rect: RECT::default(),
+            forward_rect: RECT::default(),
+            reload_rect: RECT::default(),
+            site_info_rect: RECT::default(),
+            omnibox_outer_rect: RECT::default(),
+            omnibox_edit_rect: RECT::default(),
+            bookmark_rect: RECT::default(),
+            downloads_rect: RECT::default(),
+            devtools_rect: RECT::default(),
+            task_manager_rect: RECT::default(),
+            profile_rect: RECT::default(),
+            fullscreen_rect: RECT::default(),
+            settings_rect: RECT::default(),
+            bookmark_item_rects: Vec::new(),
+            overflow_active: false,
+        };
 
-        let tab_strip_height = scale_px(34, dpi);
-        let toolbar_height = scale_px(40, dpi);
-        let total_height = tab_strip_height + toolbar_height;
+        if fullscreen {
+            return layout;
+        }
 
         let pad = scale_px(6, dpi);
-        let new_tab_w = scale_px(28, dpi);
-        let avail_tabs_w = (width - pad * 2 - new_tab_w - pad).max(60);
-        let max_tab_w = scale_px(200, dpi);
-        let min_tab_w = scale_px(72, dpi);
-        let tab_w = if tab_count == 0 {
-            max_tab_w
+        let vertical = settings.tab_layout == TabLayoutMode::Vertical && settings.sidebar_visible;
+        let tab_strip_h = if vertical {
+            0
         } else {
-            (avail_tabs_w / tab_count as i32).clamp(min_tab_w, max_tab_w)
+            scale_px(settings.density.tab_strip_height_dp(), dpi)
+        };
+        let toolbar_h = scale_px(settings.density.toolbar_height_dp(), dpi);
+        let bookmarks_h = if settings.show_bookmarks_bar {
+            scale_px(28, dpi)
+        } else {
+            0
         };
 
-        let mut tab_rects = Vec::with_capacity(tab_count);
-        let mut tab_close_rects = Vec::with_capacity(tab_count);
-        let close_sz = scale_px(16, dpi);
-        let tab_top = scale_px(4, dpi);
-        let tab_bottom = tab_strip_height;
+        layout.tab_strip_height = tab_strip_h;
+        layout.top_chrome_height = tab_strip_h + toolbar_h + bookmarks_h;
 
-        let mut x = pad;
-        for _ in 0..tab_count {
-            let r = RECT {
-                left: x,
-                top: tab_top,
-                right: (x + tab_w - scale_px(2, dpi)).min(width - new_tab_w - pad),
-                bottom: tab_bottom,
+        let visible_indices = tab_mgr.workspace_tab_indices();
+
+        if !vertical {
+            // Horizontal tab strip with pinned tabs + overflow scrolling
+            let new_tab_w = scale_px(28, dpi);
+            let scroll_w = scale_px(22, dpi);
+            let ws_w = scale_px(84, dpi);
+
+            let mut x = pad;
+            for ws in tab_mgr.workspaces().iter().take(4) {
+                layout.workspace_pills.push((
+                    ws.id,
+                    RECT {
+                        left: x,
+                        top: scale_px(4, dpi),
+                        right: x + ws_w,
+                        bottom: tab_strip_h - scale_px(4, dpi),
+                    },
+                ));
+                x += ws_w + scale_px(4, dpi);
+            }
+
+            let tabs_start = x + scale_px(4, dpi);
+            let tabs_end =
+                (width - pad - new_tab_w - scroll_w * 2 - scale_px(8, dpi)).max(tabs_start + 40);
+            let avail_w = tabs_end - tabs_start;
+
+            let pinned_w = scale_px(36, dpi);
+            let min_tab_w = scale_px(88, dpi);
+            let max_tab_w = scale_px(196, dpi);
+            let close_sz = scale_px(16, dpi);
+            let tab_top = scale_px(4, dpi);
+
+            let mut cur_x = tabs_start;
+            let mut overflow = false;
+            for &tab_idx in visible_indices.iter().skip(tab_scroll_offset) {
+                let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
+                    continue;
+                };
+                if let Some(gid) = tab.group_id {
+                    if let Some(g) = tab_mgr.group(gid) {
+                        if g.collapsed && tab_mgr.active_index() != Some(tab_idx) {
+                            continue;
+                        }
+                    }
+                }
+                let tw = if tab.pinned {
+                    pinned_w
+                } else {
+                    let count = visible_indices.len().max(1) as i32;
+                    (avail_w / count).clamp(min_tab_w, max_tab_w)
+                };
+                if cur_x + tw > tabs_end {
+                    overflow = true;
+                    break;
+                }
+                let tr = RECT {
+                    left: cur_x,
+                    top: tab_top,
+                    right: cur_x + tw - scale_px(2, dpi),
+                    bottom: tab_strip_h,
+                };
+                let cr = if tab.pinned {
+                    RECT::default()
+                } else {
+                    let cx = tr.right - close_sz - scale_px(6, dpi);
+                    let cy = tab_top + ((tab_strip_h - tab_top) - close_sz) / 2;
+                    RECT {
+                        left: cx,
+                        top: cy,
+                        right: cx + close_sz,
+                        bottom: cy + close_sz,
+                    }
+                };
+                layout.tab_entries.push((tab_idx, tr, cr));
+                cur_x += tw;
+            }
+            layout.overflow_active = overflow || tab_scroll_offset > 0;
+
+            layout.new_tab_rect = RECT {
+                left: (cur_x + scale_px(2, dpi)).min(tabs_end),
+                top: tab_top + scale_px(2, dpi),
+                right: (cur_x + scale_px(2, dpi) + new_tab_w).min(tabs_end + new_tab_w),
+                bottom: tab_strip_h - scale_px(2, dpi),
             };
-            let cx = r.right - close_sz - scale_px(6, dpi);
-            let cy = tab_top + ((tab_bottom - tab_top) - close_sz) / 2;
-            let cr = RECT {
-                left: cx,
-                top: cy,
-                right: cx + close_sz,
-                bottom: cy + close_sz,
+            if layout.overflow_active {
+                layout.scroll_prev_rect = RECT {
+                    left: width - pad - scroll_w * 2 - scale_px(2, dpi),
+                    top: tab_top + scale_px(2, dpi),
+                    right: width - pad - scroll_w - scale_px(2, dpi),
+                    bottom: tab_strip_h - scale_px(2, dpi),
+                };
+                layout.scroll_next_rect = RECT {
+                    left: width - pad - scroll_w,
+                    top: tab_top + scale_px(2, dpi),
+                    right: width - pad,
+                    bottom: tab_strip_h - scale_px(2, dpi),
+                };
+            }
+        } else {
+            // Vertical sidebar layout
+            let sw = match settings.sidebar_mode {
+                SidebarMode::CompactIcons => scale_px(54, dpi),
+                SidebarMode::Expanded => scale_px(settings.sidebar_width, dpi),
+            }
+            .min(width / 2);
+            layout.sidebar_width = sw;
+            layout.sidebar_resize_rect = RECT {
+                left: sw - scale_px(3, dpi),
+                top: layout.top_chrome_height,
+                right: sw + scale_px(3, dpi),
+                bottom: height,
             };
-            tab_rects.push(r);
-            tab_close_rects.push(cr);
-            x += tab_w;
+
+            let mut sy = layout.top_chrome_height + scale_px(8, dpi);
+            let mode_h = scale_px(24, dpi);
+            layout.sidebar_mode_rect = RECT {
+                left: pad,
+                top: sy,
+                right: sw - pad,
+                bottom: sy + mode_h,
+            };
+            sy += mode_h + scale_px(8, dpi);
+
+            if settings.sidebar_mode == SidebarMode::Expanded {
+                let pill_h = scale_px(24, dpi);
+                let count = tab_mgr.workspaces().len().clamp(1, 3) as i32;
+                let pw = ((sw - pad * 2) - (count - 1) * scale_px(4, dpi)) / count;
+                for (i, ws) in tab_mgr.workspaces().iter().take(3).enumerate() {
+                    let px = pad + i as i32 * (pw + scale_px(4, dpi));
+                    layout.workspace_pills.push((
+                        ws.id,
+                        RECT {
+                            left: px,
+                            top: sy,
+                            right: px + pw,
+                            bottom: sy + pill_h,
+                        },
+                    ));
+                }
+                sy += pill_h + scale_px(10, dpi);
+            }
+
+            let row_h = scale_px(28, dpi);
+            let close_sz = scale_px(16, dpi);
+            for g in tab_mgr
+                .groups()
+                .iter()
+                .filter(|g| g.workspace_id == tab_mgr.active_workspace_id())
+            {
+                if sy + row_h < height - scale_px(40, dpi) {
+                    layout.group_headers.push((
+                        g.id,
+                        RECT {
+                            left: pad,
+                            top: sy,
+                            right: sw - pad,
+                            bottom: sy + scale_px(22, dpi),
+                        },
+                    ));
+                    sy += scale_px(24, dpi);
+                }
+            }
+
+            for &tab_idx in &visible_indices {
+                if sy + row_h > height - scale_px(40, dpi) {
+                    break;
+                }
+                let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
+                    continue;
+                };
+                if let Some(gid) = tab.group_id {
+                    if let Some(g) = tab_mgr.group(gid) {
+                        if g.collapsed && tab_mgr.active_index() != Some(tab_idx) {
+                            continue;
+                        }
+                    }
+                }
+                let tr = RECT {
+                    left: pad,
+                    top: sy,
+                    right: sw - pad,
+                    bottom: sy + row_h,
+                };
+                let cr = if settings.sidebar_mode == SidebarMode::CompactIcons || tab.pinned {
+                    RECT::default()
+                } else {
+                    let cx = tr.right - close_sz - scale_px(4, dpi);
+                    let cy = sy + (row_h - close_sz) / 2;
+                    RECT {
+                        left: cx,
+                        top: cy,
+                        right: cx + close_sz,
+                        bottom: cy + close_sz,
+                    }
+                };
+                layout.tab_entries.push((tab_idx, tr, cr));
+                sy += row_h + scale_px(3, dpi);
+            }
+
+            layout.new_tab_rect = RECT {
+                left: pad,
+                top: (sy + scale_px(4, dpi)).min(height - scale_px(34, dpi)),
+                right: sw - pad,
+                bottom: (sy + scale_px(32, dpi)).min(height - scale_px(6, dpi)),
+            };
         }
 
-        let new_tab_rect = RECT {
-            left: (x + scale_px(2, dpi)).min(width - new_tab_w - pad),
-            top: tab_top + scale_px(2, dpi),
-            right: (x + scale_px(2, dpi) + new_tab_w).min(width - pad),
-            bottom: tab_bottom - scale_px(2, dpi),
-        };
-
-        // Toolbar buttons
-        let btn_w = scale_px(30, dpi);
+        // Toolbar row
+        let btn_w = scale_px(28, dpi);
         let btn_h = scale_px(28, dpi);
-        let btn_top = tab_strip_height + (toolbar_height - btn_h) / 2;
-        let btn_gap = scale_px(4, dpi);
+        let btn_top = tab_strip_h + (toolbar_h - btn_h) / 2;
+        let gap = scale_px(4, dpi);
 
-        let back_rect = RECT {
+        layout.back_rect = RECT {
             left: pad,
             top: btn_top,
             right: pad + btn_w,
             bottom: btn_top + btn_h,
         };
-        let forward_rect = RECT {
-            left: back_rect.right + btn_gap,
+        layout.forward_rect = RECT {
+            left: layout.back_rect.right + gap,
             top: btn_top,
-            right: back_rect.right + btn_gap + btn_w,
+            right: layout.back_rect.right + gap + btn_w,
             bottom: btn_top + btn_h,
         };
-        let reload_rect = RECT {
-            left: forward_rect.right + btn_gap,
+        layout.reload_rect = RECT {
+            left: layout.forward_rect.right + gap,
             top: btn_top,
-            right: forward_rect.right + btn_gap + btn_w,
-            bottom: btn_top + btn_h,
-        };
-
-        // Right-side buttons: [Bookmark] [DevTools] [TaskManager] [Fullscreen] [Settings]
-        let settings_rect = RECT {
-            left: width - pad - btn_w,
-            top: btn_top,
-            right: width - pad,
-            bottom: btn_top + btn_h,
-        };
-        let fullscreen_rect = RECT {
-            left: settings_rect.left - btn_gap - btn_w,
-            top: btn_top,
-            right: settings_rect.left - btn_gap,
-            bottom: btn_top + btn_h,
-        };
-        let task_manager_rect = RECT {
-            left: fullscreen_rect.left - btn_gap - btn_w,
-            top: btn_top,
-            right: fullscreen_rect.left - btn_gap,
-            bottom: btn_top + btn_h,
-        };
-        let devtools_rect = RECT {
-            left: task_manager_rect.left - btn_gap - btn_w,
-            top: btn_top,
-            right: task_manager_rect.left - btn_gap,
-            bottom: btn_top + btn_h,
-        };
-        let bookmark_rect = RECT {
-            left: devtools_rect.left - btn_gap - btn_w,
-            top: btn_top,
-            right: devtools_rect.left - btn_gap,
+            right: layout.forward_rect.right + gap + btn_w,
             bottom: btn_top + btn_h,
         };
 
-        let omni_left = reload_rect.right + scale_px(8, dpi);
-        let omni_right = (bookmark_rect.left - scale_px(8, dpi)).max(omni_left + scale_px(60, dpi));
-        let omnibox_outer_rect = RECT {
+        // Right-side customizable buttons
+        let mut rx = width - pad;
+        let mut alloc_right = |enabled: bool| -> RECT {
+            if !enabled {
+                return RECT::default();
+            }
+            let r = RECT {
+                left: rx - btn_w,
+                top: btn_top,
+                right: rx,
+                bottom: btn_top + btn_h,
+            };
+            rx -= btn_w + gap;
+            r
+        };
+
+        layout.settings_rect = alloc_right(true);
+        layout.fullscreen_rect = alloc_right(true);
+        layout.profile_rect = alloc_right(settings.show_profile_btn);
+        layout.task_manager_rect = alloc_right(settings.show_task_manager_btn);
+        layout.devtools_rect = alloc_right(settings.show_devtools_btn);
+        layout.downloads_rect = alloc_right(settings.show_downloads_btn);
+        layout.bookmark_rect = alloc_right(settings.show_bookmark_btn);
+
+        let omni_left = layout.reload_rect.right + scale_px(8, dpi);
+        let omni_right = (rx - scale_px(4, dpi)).max(omni_left + scale_px(80, dpi));
+        layout.omnibox_outer_rect = RECT {
             left: omni_left,
             top: btn_top,
             right: omni_right,
             bottom: btn_top + btn_h,
         };
-        let inset_x = scale_px(10, dpi);
-        let inset_y = scale_px(5, dpi);
-        let omnibox_edit_rect = RECT {
-            left: omnibox_outer_rect.left + inset_x,
-            top: omnibox_outer_rect.top + inset_y,
-            right: (omnibox_outer_rect.right - inset_x).max(omnibox_outer_rect.left + 20),
-            bottom: omnibox_outer_rect.bottom - inset_y,
+
+        let site_w = scale_px(24, dpi);
+        layout.site_info_rect = RECT {
+            left: layout.omnibox_outer_rect.left + scale_px(4, dpi),
+            top: btn_top + scale_px(2, dpi),
+            right: layout.omnibox_outer_rect.left + scale_px(4, dpi) + site_w,
+            bottom: btn_top + btn_h - scale_px(2, dpi),
         };
 
-        Self {
-            dpi,
-            width,
-            tab_strip_height,
-            total_height,
-            tab_rects,
-            tab_close_rects,
-            new_tab_rect,
-            back_rect,
-            forward_rect,
-            reload_rect,
-            omnibox_outer_rect,
-            omnibox_edit_rect,
-            bookmark_rect,
-            devtools_rect,
-            task_manager_rect,
-            fullscreen_rect,
-            settings_rect,
+        let inset_y = scale_px(5, dpi);
+        layout.omnibox_edit_rect = RECT {
+            left: layout.site_info_rect.right + scale_px(4, dpi),
+            top: layout.omnibox_outer_rect.top + inset_y,
+            right: (layout.omnibox_outer_rect.right - scale_px(10, dpi))
+                .max(layout.site_info_rect.right + 20),
+            bottom: layout.omnibox_outer_rect.bottom - inset_y,
+        };
+
+        // Optional Bookmarks Bar
+        if settings.show_bookmarks_bar {
+            let b_top = tab_strip_h + toolbar_h;
+            layout.bookmarks_bar_rect = RECT {
+                left: 0,
+                top: b_top,
+                right: width,
+                bottom: b_top + bookmarks_h,
+            };
+            let mut bx = pad;
+            let bw = scale_px(120, dpi);
+            for _ in bookmarks.iter().take(10) {
+                if bx + bw > width - pad {
+                    break;
+                }
+                layout.bookmark_item_rects.push(RECT {
+                    left: bx,
+                    top: b_top + scale_px(3, dpi),
+                    right: bx + bw,
+                    bottom: b_top + bookmarks_h - scale_px(3, dpi),
+                });
+                bx += bw + scale_px(6, dpi);
+            }
         }
+
+        layout
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> ChromeHit {
-        if self.total_height == 0 {
+        if self.top_chrome_height == 0 && self.sidebar_width == 0 {
             return ChromeHit::None;
         }
-        for (i, cr) in self.tab_close_rects.iter().enumerate() {
-            if pt_in_rect(*cr, x, y) {
-                return ChromeHit::TabClose(i);
+        if self.sidebar_width > 0 && pt_in_rect(self.sidebar_resize_rect, x, y) {
+            return ChromeHit::SidebarResizeEdge;
+        }
+        if self.sidebar_width > 0 && pt_in_rect(self.sidebar_mode_rect, x, y) {
+            return ChromeHit::SidebarToggleMode;
+        }
+        for (ws_id, r) in &self.workspace_pills {
+            if pt_in_rect(*r, x, y) {
+                return ChromeHit::WorkspacePill(*ws_id);
             }
         }
-        for (i, tr) in self.tab_rects.iter().enumerate() {
+        for (gid, r) in &self.group_headers {
+            if pt_in_rect(*r, x, y) {
+                return ChromeHit::GroupHeader(*gid);
+            }
+        }
+        for (tab_idx, tr, cr) in &self.tab_entries {
+            if cr.right > cr.left && pt_in_rect(*cr, x, y) {
+                return ChromeHit::TabClose(*tab_idx);
+            }
             if pt_in_rect(*tr, x, y) {
-                return ChromeHit::Tab(i);
+                return ChromeHit::Tab(*tab_idx);
+            }
+        }
+        if self.overflow_active {
+            if pt_in_rect(self.scroll_prev_rect, x, y) {
+                return ChromeHit::TabScrollPrev;
+            }
+            if pt_in_rect(self.scroll_next_rect, x, y) {
+                return ChromeHit::TabScrollNext;
             }
         }
         if pt_in_rect(self.new_tab_rect, x, y) {
@@ -245,8 +502,14 @@ impl ChromeLayout {
         if pt_in_rect(self.reload_rect, x, y) {
             return ChromeHit::ReloadOrStop;
         }
+        if pt_in_rect(self.site_info_rect, x, y) {
+            return ChromeHit::SiteInfo;
+        }
         if pt_in_rect(self.bookmark_rect, x, y) {
             return ChromeHit::Bookmark;
+        }
+        if pt_in_rect(self.downloads_rect, x, y) {
+            return ChromeHit::Downloads;
         }
         if pt_in_rect(self.devtools_rect, x, y) {
             return ChromeHit::DevTools;
@@ -254,11 +517,19 @@ impl ChromeLayout {
         if pt_in_rect(self.task_manager_rect, x, y) {
             return ChromeHit::TaskManager;
         }
+        if pt_in_rect(self.profile_rect, x, y) {
+            return ChromeHit::Profile;
+        }
         if pt_in_rect(self.fullscreen_rect, x, y) {
             return ChromeHit::Fullscreen;
         }
         if pt_in_rect(self.settings_rect, x, y) {
             return ChromeHit::Settings;
+        }
+        for (i, r) in self.bookmark_item_rects.iter().enumerate() {
+            if pt_in_rect(*r, x, y) {
+                return ChromeHit::BookmarkBarItem(i);
+            }
         }
         ChromeHit::None
     }
@@ -272,47 +543,153 @@ pub fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
 pub unsafe fn paint_chrome(
     hdc: HDC,
     layout: &ChromeLayout,
-    tabs: &[TabRecord],
-    active_index: Option<usize>,
+    tab_mgr: &TabManager,
+    settings: &BrowserSettings,
+    bookmarks: &[BookmarkEntry],
     favicons: &FaviconCache,
     hover: ChromeHit,
-    settings_open: bool,
     palette: &ThemePalette,
     font: HFONT,
 ) {
-    if layout.total_height == 0 {
+    if layout.top_chrome_height == 0 && layout.sidebar_width == 0 {
         return;
     }
 
     let prev_font = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT);
+    let corner = scale_px(settings.density.corner_radius_dp(), layout.dpi);
 
-    // 1. Tab strip background
-    let strip_rect = RECT {
-        left: 0,
-        top: 0,
-        right: layout.width,
-        bottom: layout.tab_strip_height,
-    };
-    fill_solid(hdc, strip_rect, palette.tab_strip_bg);
+    // 1. Tab strip / Sidebar background
+    if layout.tab_strip_height > 0 {
+        fill_solid(
+            hdc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: layout.width,
+                bottom: layout.tab_strip_height,
+            },
+            palette.tab_strip_bg,
+        );
+    }
+    if layout.sidebar_width > 0 {
+        fill_solid(
+            hdc,
+            RECT {
+                left: 0,
+                top: layout.top_chrome_height,
+                right: layout.sidebar_width,
+                bottom: layout.height,
+            },
+            palette.tab_strip_bg,
+        );
+        let s_pen = CreatePen(PS_SOLID, 1, COLORREF(palette.separator));
+        let old = SelectObject(hdc, s_pen);
+        let _ = MoveToEx(
+            hdc,
+            layout.sidebar_width - 1,
+            layout.top_chrome_height,
+            None,
+        );
+        let _ = LineTo(hdc, layout.sidebar_width - 1, layout.height);
+        SelectObject(hdc, old);
+        let _ = DeleteObject(s_pen);
+
+        let mode_lbl = match settings.sidebar_mode {
+            SidebarMode::Expanded => "⇄ Collapse",
+            SidebarMode::CompactIcons => "⇄",
+        };
+        draw_round_box(
+            hdc,
+            layout.sidebar_mode_rect,
+            corner,
+            palette.omnibox_bg,
+            palette.omnibox_border,
+        );
+        draw_text_aligned(
+            hdc,
+            mode_lbl,
+            layout.sidebar_mode_rect,
+            palette.text_muted,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
 
     // 2. Toolbar background
-    let toolbar_rect = RECT {
-        left: 0,
-        top: layout.tab_strip_height,
-        right: layout.width,
-        bottom: layout.total_height,
-    };
-    fill_solid(hdc, toolbar_rect, palette.toolbar_bg);
+    let toolbar_top = layout.tab_strip_height;
+    let toolbar_bottom = layout.top_chrome_height
+        - if settings.show_bookmarks_bar {
+            scale_px(28, layout.dpi)
+        } else {
+            0
+        };
+    fill_solid(
+        hdc,
+        RECT {
+            left: 0,
+            top: toolbar_top,
+            right: layout.width,
+            bottom: toolbar_bottom,
+        },
+        palette.toolbar_bg,
+    );
 
-    // 3. Tabs
-    let corner = scale_px(6, layout.dpi);
-    for (i, tab) in tabs.iter().enumerate() {
-        let Some(&tr) = layout.tab_rects.get(i) else {
+    // 3. Workspace pills
+    for (ws_id, r) in &layout.workspace_pills {
+        if let Some(ws) = tab_mgr.workspaces().iter().find(|w| w.id == *ws_id) {
+            let active = tab_mgr.active_workspace_id() == *ws_id;
+            let bg = if active {
+                rgb_to_colorref(ws.color_rgb)
+            } else if hover == ChromeHit::WorkspacePill(*ws_id) {
+                palette.tab_hover_bg
+            } else {
+                palette.omnibox_bg
+            };
+            let fg = if active {
+                0x00FFFFFF
+            } else {
+                palette.text_muted
+            };
+            draw_round_box(hdc, *r, corner, bg, palette.omnibox_border);
+            let lbl = format!("{} {}", ws.icon, ws.name);
+            draw_text_aligned(
+                hdc,
+                &lbl,
+                *r,
+                fg,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    // 4. Group headers (vertical sidebar)
+    for (gid, r) in &layout.group_headers {
+        if let Some(g) = tab_mgr.group(*gid) {
+            let bg = rgb_to_colorref(g.color_rgb);
+            draw_round_box(hdc, *r, scale_px(4, layout.dpi), bg, bg);
+            let mark = if g.collapsed { "▸" } else { "▾" };
+            let lbl = format!("{mark} {}", g.label);
+            draw_text_aligned(
+                hdc,
+                &lbl,
+                *r,
+                0x00FFFFFF,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    // 5. Tabs
+    let active_idx = tab_mgr.active_index();
+    let compact_icons =
+        layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons;
+
+    for &(tab_idx, tr, cr) in &layout.tab_entries {
+        let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
             continue;
         };
-        let is_active = active_index == Some(i);
-        let is_hover = hover == ChromeHit::Tab(i) || hover == ChromeHit::TabClose(i);
+        let is_active = active_idx == Some(tab_idx);
+        let is_hover = hover == ChromeHit::Tab(tab_idx) || hover == ChromeHit::TabClose(tab_idx);
         let bg = if is_active {
             palette.tab_active_bg
         } else if is_hover {
@@ -324,18 +701,28 @@ pub unsafe fn paint_chrome(
         if is_active || is_hover {
             draw_round_box(hdc, tr, corner, bg, bg);
         }
-
         if is_active {
-            let accent_bar = RECT {
-                left: tr.left + scale_px(8, layout.dpi),
-                top: tr.top,
-                right: tr.right - scale_px(8, layout.dpi),
-                bottom: tr.top + scale_px(2, layout.dpi),
+            let bar = if let Some(gid) = tab.group_id {
+                tab_mgr
+                    .group(gid)
+                    .map(|g| rgb_to_colorref(g.color_rgb))
+                    .unwrap_or(palette.accent)
+            } else {
+                palette.accent
             };
-            fill_solid(hdc, accent_bar, palette.accent);
+            fill_solid(
+                hdc,
+                RECT {
+                    left: tr.left + scale_px(6, layout.dpi),
+                    top: tr.top,
+                    right: tr.right - scale_px(6, layout.dpi),
+                    bottom: tr.top + scale_px(2, layout.dpi),
+                },
+                bar,
+            );
         }
 
-        let mut text_left = tr.left + scale_px(10, layout.dpi);
+        let mut text_left = tr.left + scale_px(8, layout.dpi);
         if let Some(icon) = favicons.get_for_tab(tab.id) {
             let icon_sz = scale_px(14, layout.dpi);
             let icon_y = tr.top + ((tr.bottom - tr.top) - icon_sz) / 2;
@@ -365,44 +752,55 @@ pub unsafe fn paint_chrome(
             text_left += icon_sz + scale_px(6, layout.dpi);
         }
 
-        let title_rect = RECT {
-            left: text_left,
-            top: tr.top,
-            right: layout
-                .tab_close_rects
-                .get(i)
-                .map(|c| c.left - scale_px(4, layout.dpi))
-                .unwrap_or(tr.right),
-            bottom: tr.bottom,
-        };
-        let label = if tab.is_crashed {
-            format!("[Crashed] {}", tab.title)
-        } else if tab.state == TabLifecycleState::Discarded {
-            format!("[Discarded] {}", tab.title)
-        } else if tab.state == TabLifecycleState::Suspended {
-            format!("[Sleep] {}", tab.title)
-        } else if tab.is_loading {
-            format!("• {}", tab.title)
-        } else {
-            tab.title.clone()
-        };
-        let text_color = if tab.is_crashed {
-            palette.danger
-        } else if is_active {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        };
-        draw_text_aligned(
-            hdc,
-            &label,
-            title_rect,
-            text_color,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
+        if !tab.pinned && !compact_icons {
+            let title_rect = RECT {
+                left: text_left,
+                top: tr.top,
+                right: if cr.right > cr.left {
+                    cr.left - scale_px(4, layout.dpi)
+                } else {
+                    tr.right - scale_px(4, layout.dpi)
+                },
+                bottom: tr.bottom,
+            };
+            let label = if tab.is_crashed {
+                format!("[Crashed] {}", tab.title)
+            } else if tab.state == TabLifecycleState::Discarded {
+                format!("[Discarded] {}", tab.title)
+            } else if tab.state == TabLifecycleState::Suspended {
+                format!("[Sleep] {}", tab.title)
+            } else if tab.is_loading {
+                format!("• {}", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            let text_color = if tab.is_crashed {
+                palette.danger
+            } else if is_active {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            };
+            draw_text_aligned(
+                hdc,
+                &label,
+                title_rect,
+                text_color,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        } else if tab.pinned && favicons.get_for_tab(tab.id).is_none() {
+            let initial = tab.title.chars().next().unwrap_or('•').to_string();
+            draw_text_aligned(
+                hdc,
+                &initial,
+                tr,
+                palette.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
 
-        if let Some(&cr) = layout.tab_close_rects.get(i) {
-            if hover == ChromeHit::TabClose(i) {
+        if cr.right > cr.left {
+            if hover == ChromeHit::TabClose(tab_idx) {
                 draw_round_box(
                     hdc,
                     cr,
@@ -415,7 +813,7 @@ pub unsafe fn paint_chrome(
                 hdc,
                 "×",
                 cr,
-                if hover == ChromeHit::TabClose(i) {
+                if hover == ChromeHit::TabClose(tab_idx) {
                     palette.text_primary
                 } else {
                     palette.text_muted
@@ -425,26 +823,54 @@ pub unsafe fn paint_chrome(
         }
     }
 
-    // New tab "+" button
+    // New tab + overflow buttons
     if hover == ChromeHit::NewTab {
         draw_round_box(
             hdc,
             layout.new_tab_rect,
-            scale_px(5, layout.dpi),
+            corner,
             palette.tab_hover_bg,
             palette.tab_hover_bg,
         );
     }
+    let new_lbl = if layout.sidebar_width > 0 && !compact_icons {
+        "+ New Tab"
+    } else {
+        "+"
+    };
     draw_text_aligned(
         hdc,
-        "+",
+        new_lbl,
         layout.new_tab_rect,
         palette.text_primary,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 4. Toolbar buttons
-    let active_tab = active_index.and_then(|i| tabs.get(i));
+    if layout.overflow_active {
+        draw_toolbar_btn(
+            hdc,
+            layout.scroll_prev_rect,
+            "‹",
+            true,
+            hover == ChromeHit::TabScrollPrev,
+            false,
+            palette,
+            layout.dpi,
+        );
+        draw_toolbar_btn(
+            hdc,
+            layout.scroll_next_rect,
+            "›",
+            true,
+            hover == ChromeHit::TabScrollNext,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
+
+    // 6. Toolbar buttons
+    let active_tab = tab_mgr.active_tab();
     let can_back = active_tab.map(|t| t.can_go_back).unwrap_or(false);
     let can_fwd = active_tab.map(|t| t.can_go_forward).unwrap_or(false);
     let is_loading = active_tab.map(|t| t.is_loading).unwrap_or(false);
@@ -480,7 +906,7 @@ pub unsafe fn paint_chrome(
         layout.dpi,
     );
 
-    // 5. Omnibox pill
+    // Omnibox + Site Info button
     draw_round_box(
         hdc,
         layout.omnibox_outer_rect,
@@ -488,38 +914,82 @@ pub unsafe fn paint_chrome(
         palette.omnibox_bg,
         palette.omnibox_border,
     );
+    let site_icon = if active_tab
+        .map(|t| t.url.starts_with("https://"))
+        .unwrap_or(false)
+    {
+        "🔒"
+    } else {
+        "◎"
+    };
+    draw_text_aligned(
+        hdc,
+        site_icon,
+        layout.site_info_rect,
+        palette.text_muted,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 
-    // 6. Right toolbar buttons
-    draw_toolbar_btn(
-        hdc,
-        layout.bookmark_rect,
-        "☆",
-        active_tab.is_some(),
-        hover == ChromeHit::Bookmark,
-        false,
-        palette,
-        layout.dpi,
-    );
-    draw_toolbar_btn(
-        hdc,
-        layout.devtools_rect,
-        "</>",
-        active_tab.is_some(),
-        hover == ChromeHit::DevTools,
-        false,
-        palette,
-        layout.dpi,
-    );
-    draw_toolbar_btn(
-        hdc,
-        layout.task_manager_rect,
-        "TM",
-        true,
-        hover == ChromeHit::TaskManager,
-        false,
-        palette,
-        layout.dpi,
-    );
+    if settings.show_bookmark_btn {
+        draw_toolbar_btn(
+            hdc,
+            layout.bookmark_rect,
+            "☆",
+            active_tab.is_some(),
+            hover == ChromeHit::Bookmark,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
+    if settings.show_downloads_btn {
+        draw_toolbar_btn(
+            hdc,
+            layout.downloads_rect,
+            "↓",
+            true,
+            hover == ChromeHit::Downloads,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
+    if settings.show_devtools_btn {
+        draw_toolbar_btn(
+            hdc,
+            layout.devtools_rect,
+            "</>",
+            active_tab.is_some(),
+            hover == ChromeHit::DevTools,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
+    if settings.show_task_manager_btn {
+        draw_toolbar_btn(
+            hdc,
+            layout.task_manager_rect,
+            "TM",
+            true,
+            hover == ChromeHit::TaskManager,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
+    if settings.show_profile_btn {
+        draw_toolbar_btn(
+            hdc,
+            layout.profile_rect,
+            "P",
+            true,
+            hover == ChromeHit::Profile,
+            false,
+            palette,
+            layout.dpi,
+        );
+    }
     draw_toolbar_btn(
         hdc,
         layout.fullscreen_rect,
@@ -536,27 +1006,60 @@ pub unsafe fn paint_chrome(
         "⚙",
         true,
         hover == ChromeHit::Settings,
-        settings_open,
+        false,
         palette,
         layout.dpi,
     );
 
-    // 7. Bottom separator & active loading indicator
+    // 7. Optional Bookmarks Bar
+    if settings.show_bookmarks_bar {
+        fill_solid(hdc, layout.bookmarks_bar_rect, palette.toolbar_bg);
+        for (i, r) in layout.bookmark_item_rects.iter().enumerate() {
+            if let Some(bm) = bookmarks.get(i) {
+                if hover == ChromeHit::BookmarkBarItem(i) {
+                    draw_round_box(
+                        hdc,
+                        *r,
+                        scale_px(4, layout.dpi),
+                        palette.tab_hover_bg,
+                        palette.tab_hover_bg,
+                    );
+                }
+                let lbl = if bm.title.is_empty() {
+                    &bm.url
+                } else {
+                    &bm.title
+                };
+                draw_text_aligned(
+                    hdc,
+                    lbl,
+                    *r,
+                    palette.text_muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+            }
+        }
+    }
+
+    // Bottom separator & loading bar
     let sep_pen = CreatePen(PS_SOLID, 1, COLORREF(palette.separator));
     let old_pen = SelectObject(hdc, sep_pen);
-    let _ = MoveToEx(hdc, 0, layout.total_height - 1, None);
-    let _ = LineTo(hdc, layout.width, layout.total_height - 1);
+    let _ = MoveToEx(hdc, 0, layout.top_chrome_height - 1, None);
+    let _ = LineTo(hdc, layout.width, layout.top_chrome_height - 1);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(sep_pen);
 
     if is_loading {
-        let bar = RECT {
-            left: 0,
-            top: layout.total_height - scale_px(2, layout.dpi),
-            right: layout.width / 2,
-            bottom: layout.total_height,
-        };
-        fill_solid(hdc, bar, palette.accent);
+        fill_solid(
+            hdc,
+            RECT {
+                left: 0,
+                top: layout.top_chrome_height - scale_px(2, layout.dpi),
+                right: layout.width / 2,
+                bottom: layout.top_chrome_height,
+            },
+            palette.accent,
+        );
     }
 
     SelectObject(hdc, prev_font);
@@ -573,6 +1076,9 @@ unsafe fn draw_toolbar_btn(
     palette: &ThemePalette,
     dpi: u32,
 ) {
+    if rect.right <= rect.left {
+        return;
+    }
     if active {
         draw_round_box(hdc, rect, scale_px(6, dpi), palette.accent, palette.accent);
     } else if hovered && enabled {

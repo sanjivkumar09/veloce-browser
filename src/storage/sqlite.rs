@@ -4,6 +4,7 @@ use std::thread::{self, JoinHandle};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::core::history::BookmarkEntry;
 use crate::core::session::SessionSnapshot;
 use crate::core::settings::BrowserSettings;
 
@@ -26,6 +27,7 @@ enum StorageCmd {
 pub struct StorageHandle {
     tx: Sender<StorageCmd>,
     worker: Option<JoinHandle<()>>,
+    db_path: std::path::PathBuf,
 }
 
 impl StorageHandle {
@@ -97,6 +99,7 @@ impl StorageHandle {
             Self {
                 tx,
                 worker: Some(worker),
+                db_path: db_path.to_path_buf(),
             },
             settings,
             session,
@@ -131,6 +134,47 @@ impl StorageHandle {
             title,
             created_at,
         });
+    }
+
+    pub fn list_bookmarks(&self, limit: usize) -> Vec<BookmarkEntry> {
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, url, title, created_at FROM bookmarks ORDER BY created_at DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(BookmarkEntry {
+                id: r.get(0)?,
+                url: r.get(1)?,
+                title: r.get(2)?,
+                created_at_epoch_s: r.get(3)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn frequent_sites(&self, limit: usize) -> Vec<(String, String)> {
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT url, MAX(title) as t, COUNT(*) as c FROM history GROUP BY url ORDER BY c DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     pub fn shutdown(&mut self) {

@@ -21,8 +21,8 @@ if (-not (Test-Path $ReleaseExe)) {
 New-Item -ItemType Directory -Force -Path "benchmarks\results" | Out-Null
 
 function Get-ProcessTreeStats {
-    param([int]$RootPid)
-    $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, WorkingSetSize, PrivatePageCount
+    param([int]$RootPid, [string]$ProfileMatch = "")
+    $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine, WorkingSetSize, PrivatePageCount
     $children = @{}
     foreach ($p in $all) {
         $ppid = [int]$p.ParentProcessId
@@ -32,6 +32,13 @@ function Get-ProcessTreeStats {
     $visited = New-Object System.Collections.Generic.HashSet[int]
     $queue = New-Object System.Collections.Generic.Queue[int]
     $queue.Enqueue($RootPid)
+    if (-not [string]::IsNullOrWhiteSpace($ProfileMatch)) {
+        foreach ($p in $all) {
+            if ($p.CommandLine -and $p.CommandLine.Contains($ProfileMatch)) {
+                $queue.Enqueue([int]$p.ProcessId)
+            }
+        }
+    }
     $ws = [int64]0
     $priv = [int64]0
     $count = 0
@@ -99,7 +106,7 @@ function Measure-BrowserEmpty {
         $proc.WaitForInputIdle(5000) | Out-Null
         $sw.Stop()
         Start-Sleep -Milliseconds 1500
-        $stats = Get-ProcessTreeStats -RootPid $proc.Id
+        $stats = Get-ProcessTreeStats -RootPid $proc.Id -ProfileMatch $(if ($Name -eq "Veloce") { "VeloceBrowser\Profiles\default" } else { "" })
         $startupTimes += $sw.Elapsed.TotalMilliseconds
         $wsSamples += $stats.WorkingSetMB
         $privSamples += $stats.PrivateMB

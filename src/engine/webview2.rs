@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND,
-    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    ICoreWebView2Environment, ICoreWebView2Environment8, ICoreWebView2_15, ICoreWebView2_3,
+    ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
@@ -35,7 +36,47 @@ use crate::core::permissions::{PermissionDecision, PermissionKind, PermissionsMa
 use crate::core::tab::TabId;
 
 pub const WM_APP_BROWSER_EVENT: u32 = 0x8001;
-const MAX_QUEUED_EVENTS: usize = 512;
+const MAX_COALESCIBLE_EVENTS: usize = 256;
+
+#[derive(Default)]
+pub struct EventQueue {
+    critical: VecDeque<BrowserEvent>,
+    coalesced: VecDeque<BrowserEvent>,
+    pub coalesced_count: u64,
+    pub overflow_count: u64,
+}
+
+impl EventQueue {
+    pub fn push(&mut self, event: BrowserEvent) {
+        if event.is_critical() {
+            self.critical.push_back(event);
+            return;
+        }
+        if let Some(key) = event.coalesce_key() {
+            if let Some(pos) = self
+                .coalesced
+                .iter()
+                .position(|existing| existing.coalesce_key() == Some(key))
+            {
+                self.coalesced[pos] = event;
+                self.coalesced_count += 1;
+                return;
+            }
+        }
+        if self.coalesced.len() >= MAX_COALESCIBLE_EVENTS {
+            self.coalesced.pop_front();
+            self.overflow_count += 1;
+        }
+        self.coalesced.push_back(event);
+    }
+
+    pub fn drain_all(&mut self) -> Vec<BrowserEvent> {
+        let mut out = Vec::with_capacity(self.critical.len() + self.coalesced.len());
+        out.extend(self.critical.drain(..));
+        out.extend(self.coalesced.drain(..));
+        out
+    }
+}
 
 #[derive(Debug)]
 pub enum BrowserEvent {
@@ -91,6 +132,34 @@ pub enum BrowserEvent {
         tab_id: TabId,
         succeeded: bool,
     },
+}
+
+impl BrowserEvent {
+    fn is_critical(&self) -> bool {
+        matches!(
+            self,
+            Self::EnvironmentReady(_)
+                | Self::ControllerReady { .. }
+                | Self::NavigationStarting { .. }
+                | Self::NavigationCompleted { .. }
+                | Self::NewWindowRequested { .. }
+                | Self::ProcessFailed { .. }
+                | Self::AcceleratorKey { .. }
+                | Self::DownloadStarted { .. }
+                | Self::SuspendResult { .. }
+        )
+    }
+
+    fn coalesce_key(&self) -> Option<(TabId, u8)> {
+        match self {
+            Self::SourceChanged { tab_id, .. } => Some((*tab_id, 1)),
+            Self::HistoryChanged { tab_id, .. } => Some((*tab_id, 2)),
+            Self::DocumentTitleChanged { tab_id, .. } => Some((*tab_id, 3)),
+            Self::FaviconBytes { tab_id, .. } => Some((*tab_id, 4)),
+            Self::AudibleChanged { tab_id, .. } => Some((*tab_id, 5)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -168,9 +237,10 @@ impl TabController {
 pub struct WebView2Host {
     hwnd: HWND,
     env: Option<ICoreWebView2Environment>,
+    browser_pid: Option<u32>,
     controllers: HashMap<TabId, TabController>,
     pending_tabs: HashMap<TabId, String>,
-    events: Arc<Mutex<VecDeque<BrowserEvent>>>,
+    events: Arc<Mutex<EventQueue>>,
 }
 
 impl WebView2Host {
@@ -179,10 +249,40 @@ impl WebView2Host {
         Self {
             hwnd,
             env: None,
+            browser_pid: None,
             controllers: HashMap::new(),
             pending_tabs: HashMap::new(),
-            events: Arc::new(Mutex::new(VecDeque::new())),
+            events: Arc::new(Mutex::new(EventQueue::default())),
         }
+    }
+
+    /// Returns all known WebView2 process IDs for this environment using WebView2 APIs.
+    pub fn webview2_process_pids(&self) -> Vec<u32> {
+        let mut pids = Vec::new();
+        if let Some(pid) = self.browser_pid {
+            pids.push(pid);
+        }
+        if let Some(ref env) = self.env {
+            if let Ok(env8) = env.cast::<ICoreWebView2Environment8>() {
+                if let Ok(collection) = unsafe { env8.GetProcessInfos() } {
+                    let mut count = 0u32;
+                    if unsafe { collection.Count(&mut count) }.is_ok() {
+                        for i in 0..count {
+                            if let Ok(info) = unsafe { collection.GetValueAtIndex(i) } {
+                                let mut pid = 0i32;
+                                if unsafe { info.ProcessId(&mut pid) }.is_ok() && pid > 0 {
+                                    let p = pid as u32;
+                                    if !pids.contains(&p) {
+                                        pids.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pids
     }
 
     pub fn has_environment(&self) -> bool {
@@ -195,7 +295,7 @@ impl WebView2Host {
 
     pub fn drain_events(&self) -> Vec<BrowserEvent> {
         let mut guard = self.events.lock().unwrap();
-        guard.drain(..).collect()
+        guard.drain_all()
     }
 
     pub fn init_environment(&self, user_data_dir: &Path) -> Result<(), String> {
@@ -291,6 +391,13 @@ impl WebView2Host {
                 let _ = settings.SetIsStatusBarEnabled(true);
                 let _ = settings.SetAreHostObjectsAllowed(false);
                 let _ = settings.SetIsWebMessageEnabled(false);
+            }
+        }
+
+        if self.browser_pid.is_none() {
+            let mut pid = 0u32;
+            if unsafe { webview.BrowserProcessId(&mut pid) }.is_ok() && pid > 0 {
+                self.browser_pid = Some(pid);
             }
         }
 
@@ -782,12 +889,9 @@ fn read_istream_bounded(stream: &IStream, max_bytes: usize) -> Vec<u8> {
     out
 }
 
-fn push_event(events: &Arc<Mutex<VecDeque<BrowserEvent>>>, hwnd: HWND, event: BrowserEvent) {
+fn push_event(events: &Arc<Mutex<EventQueue>>, hwnd: HWND, event: BrowserEvent) {
     if let Ok(mut guard) = events.lock() {
-        if guard.len() >= MAX_QUEUED_EVENTS {
-            guard.pop_front();
-        }
-        guard.push_back(event);
+        guard.push(event);
     }
     unsafe {
         let _ = PostMessageW(hwnd, WM_APP_BROWSER_EVENT, WPARAM(0), LPARAM(0));
@@ -845,4 +949,29 @@ fn is_browser_shortcut(vk: u32) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_queue_never_drops_critical_and_coalesces_redundant() {
+        let mut q = EventQueue::default();
+        for i in 0..300 {
+            q.push(BrowserEvent::DocumentTitleChanged {
+                tab_id: TabId(1),
+                title: format!("Title {i}"),
+            });
+        }
+        assert_eq!(q.coalesced_count, 299);
+        assert_eq!(q.overflow_count, 0);
+
+        q.push(BrowserEvent::NavigationCompleted {
+            tab_id: TabId(1),
+            is_success: true,
+        });
+        let drained = q.drain_all();
+        assert_eq!(drained.len(), 2);
+    }
 }

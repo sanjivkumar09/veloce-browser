@@ -274,9 +274,15 @@ unsafe fn paint_task_manager(
     let pad = scale_px(14, dpi);
     let priv_mb = st.snapshot.metrics.total_private_bytes as f64 / (1024.0 * 1024.0);
     let ws_mb = st.snapshot.metrics.total_working_set_bytes as f64 / (1024.0 * 1024.0);
+    let tree_note = if st.snapshot.metrics.includes_webview_processes {
+        ""
+    } else {
+        " [Host Only]"
+    };
     let summary = format!(
-        "Process Tree: {} procs  |  Private: {:.1} MB  |  Working Set: {:.1} MB  |  CPU: {:.1}%  |  System RAM: {}%",
+        "Process Tree: {} procs{}  |  Private: {:.1} MB  |  Working Set: {:.1} MB  |  CPU: {:.1}%  |  System RAM: {}%",
         st.snapshot.metrics.process_count,
+        tree_note,
         priv_mb,
         ws_mb,
         st.snapshot.metrics.cpu_percent,

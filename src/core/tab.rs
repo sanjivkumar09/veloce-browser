@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::core::workspace::{TabGroup, TabGroupId, Workspace, WorkspaceId};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
@@ -20,6 +22,7 @@ pub enum TabLifecycleState {
 pub struct ClosedTabSnapshot {
     pub title: String,
     pub url: String,
+    pub workspace_id: WorkspaceId,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +31,9 @@ pub struct TabRecord {
     pub title: String,
     pub url: String,
     pub state: TabLifecycleState,
+    pub pinned: bool,
+    pub workspace_id: WorkspaceId,
+    pub group_id: Option<TabGroupId>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub is_loading: bool,
@@ -51,6 +57,9 @@ impl TabRecord {
             },
             url,
             state: TabLifecycleState::Unloaded,
+            pinned: false,
+            workspace_id: WorkspaceId(1),
+            group_id: None,
             can_go_back: false,
             can_go_forward: false,
             is_loading: false,
@@ -90,7 +99,6 @@ impl TabRecord {
         }
     }
 
-    /// Returns true only when it is provably safe to suspend this background tab.
     #[cfg(test)]
     pub fn is_eligible_for_suspension(&self, now_ms: u64, idle_threshold_ms: u64) -> bool {
         if self.state != TabLifecycleState::Background {
@@ -113,9 +121,14 @@ const MAX_CLOSED_TABS: usize = 25;
 
 pub struct TabManager {
     next_id: u64,
+    next_ws_id: u64,
+    next_group_id: u64,
     tabs: Vec<TabRecord>,
     active_index: Option<usize>,
     closed_stack: Vec<ClosedTabSnapshot>,
+    workspaces: Vec<Workspace>,
+    active_workspace_id: WorkspaceId,
+    groups: Vec<TabGroup>,
 }
 
 impl Default for TabManager {
@@ -128,14 +141,52 @@ impl TabManager {
     pub fn new() -> Self {
         Self {
             next_id: 1,
+            next_ws_id: 2,
+            next_group_id: 1,
             tabs: Vec::new(),
             active_index: None,
             closed_stack: Vec::new(),
+            workspaces: vec![Workspace::default()],
+            active_workspace_id: WorkspaceId(1),
+            groups: Vec::new(),
         }
     }
 
     pub fn tabs(&self) -> &[TabRecord] {
         &self.tabs
+    }
+
+    pub fn workspaces(&self) -> &[Workspace] {
+        &self.workspaces
+    }
+
+    pub fn active_workspace_id(&self) -> WorkspaceId {
+        self.active_workspace_id
+    }
+
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+
+    pub fn group(&self, id: TabGroupId) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+
+    /// Indices into `self.tabs` belonging to the active workspace (pinned tabs first).
+    pub fn workspace_tab_indices(&self) -> Vec<usize> {
+        let mut pinned = Vec::new();
+        let mut regular = Vec::new();
+        for (i, t) in self.tabs.iter().enumerate() {
+            if t.workspace_id == self.active_workspace_id {
+                if t.pinned {
+                    pinned.push(i);
+                } else {
+                    regular.push(i);
+                }
+            }
+        }
+        pinned.extend(regular);
+        pinned
     }
 
     pub fn active_index(&self) -> Option<usize> {
@@ -166,6 +217,7 @@ impl TabManager {
         let id = TabId(self.next_id);
         self.next_id += 1;
         let mut record = TabRecord::new(id, url, now_ms);
+        record.workspace_id = self.active_workspace_id;
         if activate {
             if let Some(prev_idx) = self.active_index {
                 if let Some(prev) = self.tabs.get_mut(prev_idx) {
@@ -200,6 +252,7 @@ impl TabManager {
         }
         self.active_index = Some(index);
         let tab = &mut self.tabs[index];
+        self.active_workspace_id = tab.workspace_id;
         tab.state = match tab.state {
             TabLifecycleState::Suspended | TabLifecycleState::Discarded => {
                 TabLifecycleState::Restoring
@@ -211,25 +264,29 @@ impl TabManager {
     }
 
     pub fn next_tab(&mut self, now_ms: u64) -> Option<TabId> {
-        if self.tabs.is_empty() {
+        let vis = self.workspace_tab_indices();
+        if vis.is_empty() {
             return None;
         }
-        let next = match self.active_index {
-            Some(i) => (i + 1) % self.tabs.len(),
-            None => 0,
-        };
-        self.switch_to(next, now_ms)
+        let pos = self
+            .active_index
+            .and_then(|a| vis.iter().position(|&i| i == a))
+            .map(|p| (p + 1) % vis.len())
+            .unwrap_or(0);
+        self.switch_to(vis[pos], now_ms)
     }
 
     pub fn prev_tab(&mut self, now_ms: u64) -> Option<TabId> {
-        if self.tabs.is_empty() {
+        let vis = self.workspace_tab_indices();
+        if vis.is_empty() {
             return None;
         }
-        let prev = match self.active_index {
-            Some(0) | None => self.tabs.len() - 1,
-            Some(i) => i - 1,
-        };
-        self.switch_to(prev, now_ms)
+        let pos = self
+            .active_index
+            .and_then(|a| vis.iter().position(|&i| i == a))
+            .map(|p| if p == 0 { vis.len() - 1 } else { p - 1 })
+            .unwrap_or(0);
+        self.switch_to(vis[pos], now_ms)
     }
 
     pub fn close_tab(&mut self, index: usize, now_ms: u64) -> Option<TabRecord> {
@@ -246,6 +303,7 @@ impl TabManager {
             self.closed_stack.push(ClosedTabSnapshot {
                 title: removed.title.clone(),
                 url: removed.url.clone(),
+                workspace_id: removed.workspace_id,
             });
         }
 
@@ -253,7 +311,11 @@ impl TabManager {
             self.active_index = None;
         } else if let Some(active) = self.active_index {
             let new_active = if active == index {
-                index.min(self.tabs.len() - 1)
+                let ws_tabs = self.workspace_tab_indices();
+                ws_tabs
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| index.min(self.tabs.len() - 1))
             } else if active > index {
                 active - 1
             } else {
@@ -269,6 +331,7 @@ impl TabManager {
 
     pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
         let snapshot = self.closed_stack.pop()?;
+        self.active_workspace_id = snapshot.workspace_id;
         let id = self.open_tab(snapshot.url, true, now_ms);
         if let Some(tab) = self.get_mut(id) {
             tab.title = snapshot.title;
@@ -287,6 +350,132 @@ impl TabManager {
             self.active_index = self.index_of(id);
         }
         true
+    }
+
+    pub fn toggle_pin_tab(&mut self, id: TabId) -> bool {
+        if let Some(t) = self.get_mut(id) {
+            t.pinned = !t.pinned;
+            return t.pinned;
+        }
+        false
+    }
+
+    pub fn create_workspace(&mut self, name: String, icon: String, color_rgb: u32) -> WorkspaceId {
+        let id = WorkspaceId(self.next_ws_id);
+        self.next_ws_id += 1;
+        self.workspaces.push(Workspace {
+            id,
+            name,
+            icon,
+            color_rgb,
+        });
+        id
+    }
+
+    #[allow(dead_code)]
+    pub fn rename_workspace(&mut self, id: WorkspaceId, new_name: String) -> bool {
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == id) {
+            ws.name = new_name;
+            return true;
+        }
+        false
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_workspace(&mut self, id: WorkspaceId) -> bool {
+        if self.workspaces.len() <= 1 || id == WorkspaceId(1) {
+            return false;
+        }
+        for t in &mut self.tabs {
+            if t.workspace_id == id {
+                t.workspace_id = WorkspaceId(1);
+                t.group_id = None;
+            }
+        }
+        self.groups.retain(|g| g.workspace_id != id);
+        self.workspaces.retain(|w| w.id != id);
+        if self.active_workspace_id == id {
+            self.active_workspace_id = WorkspaceId(1);
+        }
+        true
+    }
+
+    pub fn switch_workspace(&mut self, id: WorkspaceId, now_ms: u64) -> Option<TabId> {
+        if !self.workspaces.iter().any(|w| w.id == id) {
+            return None;
+        }
+        self.active_workspace_id = id;
+        let vis = self.workspace_tab_indices();
+        if let Some(&first_idx) = vis.first() {
+            self.switch_to(first_idx, now_ms)
+        } else {
+            Some(self.open_tab("about:blank".to_string(), true, now_ms))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn move_tab_to_workspace(&mut self, tab_id: TabId, ws_id: WorkspaceId) -> bool {
+        if !self.workspaces.iter().any(|w| w.id == ws_id) {
+            return false;
+        }
+        if let Some(t) = self.get_mut(tab_id) {
+            t.workspace_id = ws_id;
+            t.group_id = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn create_group(&mut self, label: String, color_rgb: u32) -> TabGroupId {
+        let id = TabGroupId(self.next_group_id);
+        self.next_group_id += 1;
+        self.groups.push(TabGroup {
+            id,
+            workspace_id: self.active_workspace_id,
+            label,
+            color_rgb,
+            collapsed: false,
+        });
+        id
+    }
+
+    pub fn toggle_group_collapsed(&mut self, id: TabGroupId) -> bool {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+            g.collapsed = !g.collapsed;
+            return g.collapsed;
+        }
+        false
+    }
+
+    pub fn move_tab_to_group(&mut self, tab_id: TabId, group_id: Option<TabGroupId>) -> bool {
+        if let Some(t) = self.get_mut(tab_id) {
+            t.group_id = group_id;
+            return true;
+        }
+        false
+    }
+
+    pub fn restore_workspaces_and_groups(
+        &mut self,
+        workspaces: Vec<Workspace>,
+        groups: Vec<TabGroup>,
+        active_ws: Option<WorkspaceId>,
+    ) {
+        if !workspaces.is_empty() {
+            let max_ws = workspaces.iter().map(|w| w.id.0).max().unwrap_or(1);
+            self.next_ws_id = max_ws + 1;
+            self.workspaces = workspaces;
+        }
+        if !groups.is_empty() {
+            let max_g = groups.iter().map(|g| g.id.0).max().unwrap_or(0);
+            self.next_group_id = max_g + 1;
+            self.groups = groups;
+        }
+        if let Some(ws) = active_ws {
+            if self.workspaces.iter().any(|w| w.id == ws) {
+                self.active_workspace_id = ws;
+            }
+        }
     }
 }
 
@@ -312,6 +501,28 @@ mod tests {
 
         let reopened = mgr.reopen_closed_tab(400).unwrap();
         assert_eq!(mgr.get(reopened).unwrap().url, "https://rust-lang.org");
+    }
+
+    #[test]
+    fn workspaces_groups_and_pinned_tabs() {
+        let mut mgr = TabManager::new();
+        let t1 = mgr.open_tab("https://a.example".into(), true, 10);
+        let t2 = mgr.open_tab("https://b.example".into(), true, 20);
+        assert!(mgr.toggle_pin_tab(t2));
+        let vis = mgr.workspace_tab_indices();
+        assert_eq!(mgr.tabs()[vis[0]].id, t2);
+
+        let g1 = mgr.create_group("Docs".into(), 0x0D9488);
+        assert!(mgr.move_tab_to_group(t1, Some(g1)));
+        assert!(mgr.toggle_group_collapsed(g1));
+
+        let ws2 = mgr.create_workspace("Work".into(), "⚡".into(), 0xD97706);
+        assert!(mgr.move_tab_to_workspace(t1, ws2));
+        mgr.switch_workspace(ws2, 30);
+        assert_eq!(mgr.active_workspace_id(), ws2);
+        assert_eq!(mgr.workspace_tab_indices().len(), 1);
+        assert!(mgr.delete_workspace(ws2));
+        assert_eq!(mgr.active_workspace_id(), WorkspaceId(1));
     }
 
     #[test]
