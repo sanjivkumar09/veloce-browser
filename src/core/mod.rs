@@ -1,7 +1,9 @@
+pub mod bookmarks;
 pub mod diagnostics;
 pub mod downloads;
 pub mod favicon_cache;
 pub mod history;
+pub mod importer;
 pub mod navigation;
 pub mod performance;
 pub mod permissions;

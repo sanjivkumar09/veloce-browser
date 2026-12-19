@@ -23,7 +23,25 @@ fn main() {
         );
     }
 
-    let profile = ProfilePaths::default_profile();
+    let mut args = std::env::args().skip(1);
+    let mut is_private = false;
+    let mut profile_name = "default".to_string();
+    while let Some(arg) = args.next() {
+        if arg == "--private" {
+            is_private = true;
+        } else if arg == "--profile" {
+            if let Some(name) = args.next() {
+                profile_name = name;
+            }
+        }
+    }
+
+    let profile = if is_private {
+        ProfilePaths::ephemeral_private()
+    } else {
+        ProfilePaths::for_name(&profile_name, ProfilePaths::profiles_base_dir())
+    };
+
     if let Err(e) = profile.ensure_dirs() {
         eprintln!("Failed to initialize profile directories: {e}");
         return;
@@ -31,18 +49,22 @@ fn main() {
 
     let _unclean_previous = CrashRecoveryGuard::check_and_mark_running(&profile.crash_marker_path);
 
-    let (storage, settings, session) = match StorageHandle::open(&profile.database_path) {
+    let (storage, settings, session) = match StorageHandle::open(&profile.database_path, is_private)
+    {
         Ok(res) => res,
         Err(e) => {
             eprintln!("Failed to open profile SQLite database: {e}");
             CrashRecoveryGuard::mark_clean_shutdown(&profile.crash_marker_path);
+            profile.cleanup_private_dir();
             return;
         }
     };
 
+    let cleanup_profile = profile.clone();
     if let Err(e) = ui::window::run_browser(profile, storage, settings, session, startup_metrics) {
         eprintln!("Browser window error: {e:?}");
     }
+    cleanup_profile.cleanup_private_dir();
 
     unsafe {
         windows::Win32::System::Com::CoUninitialize();

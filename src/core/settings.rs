@@ -141,6 +141,11 @@ pub struct BrowserSettings {
     pub auto_discard_suspended_tabs: bool,
     pub suspend_after_seconds: u64,
     pub site_exclusions: Vec<String>,
+    pub download_dir: Option<String>,
+    pub ask_where_to_save: bool,
+    pub history_retention_days: u32,
+    pub password_autosave_enabled: bool,
+    pub general_autofill_enabled: bool,
     pub new_tab: NewTabConfig,
     pub shortcuts: ShortcutMap,
 }
@@ -170,6 +175,11 @@ impl Default for BrowserSettings {
             auto_discard_suspended_tabs: false,
             suspend_after_seconds: PerformanceProfile::Balanced.default_sleep_seconds(),
             site_exclusions: Vec::new(),
+            download_dir: None,
+            ask_where_to_save: false,
+            history_retention_days: 90,
+            password_autosave_enabled: false,
+            general_autofill_enabled: false,
             new_tab: NewTabConfig::default(),
             shortcuts: ShortcutMap::default(),
         }

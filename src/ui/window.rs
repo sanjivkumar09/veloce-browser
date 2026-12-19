@@ -1,34 +1,41 @@
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC,
-    DeleteObject, EndPaint, InvalidateRect, SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HFONT,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
-    LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CW_USEDEFAULT,
-    GWLP_USERDATA, GWL_STYLE, HWND_TOP, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
+    GetWindowLongPtrW, GetWindowPlacement, LoadCursorW, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, CW_USEDEFAULT, GWLP_USERDATA,
+    GWL_STYLE, HWND_TOP, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
+use crate::core::bookmarks::{export_netscape_html, parse_netscape_html};
 use crate::core::diagnostics::CrashRecoveryGuard;
+use crate::core::downloads::{default_downloads_dir, DownloadRecord, DownloadStatus};
 use crate::core::favicon_cache::FaviconCache;
 use crate::core::history::BookmarkEntry;
+use crate::core::importer::{parse_chromium_bookmarks_json, read_chromium_history};
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
 use crate::core::performance::{CpuSampler, StartupMetrics};
-use crate::core::profile::ProfilePaths;
+use crate::core::profile::{ProfilePaths, ProfileRegistry};
 use crate::core::resource_manager::{query_system_memory, ResourceManager, TabResourceAction};
 use crate::core::session::SessionSnapshot;
 use crate::core::settings::{
@@ -41,6 +48,10 @@ use crate::core::workspace::WORKSPACE_ICONS;
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::manager_window::{
+    ManagerAction, ManagerSnapshot, ManagerTab, ManagerWindow, WM_APP_MGR_CLOSED, WM_APP_MGR_CMD,
+    WM_APP_MGR_REFRESH,
+};
 use crate::ui::new_tab::{paint_new_tab, NewTabHit, NewTabLayout, WallpaperCache};
 use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
 use crate::ui::settings_window::{
@@ -52,10 +63,12 @@ use crate::ui::task_manager::{
 };
 
 const TIMER_LIFECYCLE: usize = 1;
+pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
 
 pub struct BrowserApp {
     hwnd: HWND,
     profile: ProfilePaths,
+    profile_registry: ProfileRegistry,
     storage: StorageHandle,
     settings: DebouncedSettings,
     palette: ThemePalette,
@@ -65,12 +78,18 @@ pub struct BrowserApp {
     wallpaper: WallpaperCache,
     bookmarks_cache: Vec<BookmarkEntry>,
     frequent_cache: Vec<(String, String)>,
+    downloads: Vec<DownloadRecord>,
+    muted_tabs: std::collections::HashSet<TabId>,
     webview: WebView2Host,
     omnibox: Omnibox,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
     settings_win: Option<SettingsWindow>,
     task_manager: Option<TaskManagerWindow>,
+    manager_win: Option<ManagerWindow>,
+    manager_tab: ManagerTab,
+    manager_query: String,
+    manager_status: String,
     cpu_sampler: CpuSampler,
     hover: ChromeHit,
     tab_scroll_offset: usize,
@@ -115,10 +134,11 @@ impl BrowserApp {
         );
     }
 
+    /// Privileged native new-tab page (`veloce://newtab`) is distinct from `about:blank`.
     fn is_showing_native_new_tab(&self) -> bool {
         self.tabs
             .active_tab()
-            .map(|t| t.url == "about:blank" || t.url == "veloce://newtab")
+            .map(|t| t.url == VELOCE_NEWTAB_URL)
             .unwrap_or(true)
     }
 
@@ -180,16 +200,21 @@ impl BrowserApp {
 
     unsafe fn sync_omnibox_and_title(&self) {
         if let Some(tab) = self.tabs.active_tab() {
-            let display_url = if tab.url == "about:blank" || tab.url == "veloce://newtab" {
+            let display_url = if tab.url == VELOCE_NEWTAB_URL {
                 ""
             } else {
                 &tab.url
             };
             self.omnibox.set_text(display_url);
-            let win_title = if tab.title.is_empty() {
-                "Veloce Browser".to_string()
+            let suffix = if self.profile.is_private {
+                "Veloce [Private]"
             } else {
-                format!("{} - Veloce", tab.title)
+                "Veloce"
+            };
+            let win_title = if tab.title.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{} - {suffix}", tab.title)
             };
             let wide: Vec<u16> = win_title.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.hwnd, windows::core::PCWSTR(wide.as_ptr()));
@@ -209,8 +234,7 @@ impl BrowserApp {
                 tab.state = TabLifecycleState::Active;
             }
             let url = tab.url.clone();
-            if url != "about:blank"
-                && url != "veloce://newtab"
+            if url != VELOCE_NEWTAB_URL
                 && self.webview.has_environment()
                 && !self.webview.has_controller(tab_id)
             {
@@ -225,7 +249,11 @@ impl BrowserApp {
     unsafe fn open_new_tab(&mut self, url: String, focus_omnibox: bool) {
         let now = now_ms();
         let tab_id = self.tabs.open_tab(url.clone(), true, now);
-        if url != "about:blank" && url != "veloce://newtab" && self.webview.has_environment() {
+        if url == VELOCE_NEWTAB_URL {
+            if let Some(t) = self.tabs.get_mut(tab_id) {
+                t.title = "New Tab".to_string();
+            }
+        } else if self.webview.has_environment() {
             self.webview.ensure_tab_controller(tab_id, url);
         }
         self.relayout();
@@ -239,12 +267,14 @@ impl BrowserApp {
         if let Some(tab) = self.tabs.active_tab_mut() {
             let id = tab.id;
             tab.url = target_url.clone();
-            tab.is_loading = true;
+            tab.is_loading = target_url != VELOCE_NEWTAB_URL;
             tab.is_crashed = false;
-            if self.webview.has_controller(id) {
-                self.webview.navigate(id, &target_url);
-            } else if self.webview.has_environment() {
-                self.webview.ensure_tab_controller(id, target_url);
+            if target_url != VELOCE_NEWTAB_URL {
+                if self.webview.has_controller(id) {
+                    self.webview.navigate(id, &target_url);
+                } else if self.webview.has_environment() {
+                    self.webview.ensure_tab_controller(id, target_url);
+                }
             }
         }
         self.relayout();
@@ -258,6 +288,7 @@ impl BrowserApp {
         self.webview.close_tab(closed.id);
         self.resource_mgr.remove_tab(closed.id);
         self.favicons.remove_tab(closed.id);
+        self.muted_tabs.remove(&closed.id);
         if self.tabs.tabs().is_empty() {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 self.hwnd,
@@ -273,13 +304,16 @@ impl BrowserApp {
     }
 
     unsafe fn reopen_closed_tab(&mut self) {
+        if self.profile.is_private {
+            return;
+        }
         let now = now_ms();
         let Some(tab_id) = self.tabs.reopen_closed_tab(now) else {
             return;
         };
         if let Some(tab) = self.tabs.get(tab_id) {
             let url = tab.url.clone();
-            if url != "about:blank" && self.webview.has_environment() {
+            if url != VELOCE_NEWTAB_URL && self.webview.has_environment() {
                 self.webview.ensure_tab_controller(tab_id, url);
             }
         }
@@ -338,6 +372,10 @@ impl BrowserApp {
 
     unsafe fn submit_omnibox(&mut self) {
         let raw = self.omnibox.get_text();
+        if raw.trim().eq_ignore_ascii_case(VELOCE_NEWTAB_URL) {
+            self.navigate_active_tab(VELOCE_NEWTAB_URL.to_string());
+            return;
+        }
         let engine = self.settings.current.search_engine;
         let target_url = match resolve_omnibox_input(&raw, engine) {
             NavigationTarget::Url(u) => u,
@@ -402,6 +440,12 @@ impl BrowserApp {
         self.relayout();
     }
 
+    fn spawn_browser_process(&self, extra_args: &[&str]) {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).args(extra_args).spawn();
+        }
+    }
+
     fn build_task_manager_snapshot(&mut self) -> TaskManagerSnapshot {
         let wv_pids = self.webview.webview2_process_pids();
         let metrics = self.cpu_sampler.sample(&wv_pids);
@@ -444,6 +488,40 @@ impl BrowserApp {
         }
     }
 
+    fn build_manager_snapshot(&self) -> ManagerSnapshot {
+        ManagerSnapshot {
+            is_private: self.profile.is_private,
+            active_profile: self.profile.name.clone(),
+            bookmarks: self
+                .storage
+                .query_bookmarks(&self.manager_query, None, 100, 0),
+            history: self.storage.query_history(&self.manager_query, 100, 0),
+            downloads: self.downloads.clone(),
+            profiles: self.profile_registry.profiles.clone(),
+            status_message: self.manager_status.clone(),
+        }
+    }
+
+    unsafe fn open_or_switch_manager(&mut self, tab: ManagerTab) {
+        self.manager_tab = tab;
+        let snap = self.build_manager_snapshot();
+        if let Some(ref mw) = self.manager_win {
+            mw.set_tab_and_snapshot(Some(tab), snap, self.palette);
+            let _ = SetForegroundWindow(mw.hwnd());
+            return;
+        }
+        if let Ok(mw) = ManagerWindow::open(self.hwnd, tab, snap, self.palette, self.font) {
+            self.manager_win = Some(mw);
+        }
+    }
+
+    unsafe fn refresh_manager_if_open(&self) {
+        if let Some(ref mw) = self.manager_win {
+            let snap = self.build_manager_snapshot();
+            mw.set_tab_and_snapshot(None, snap, self.palette);
+        }
+    }
+
     unsafe fn open_or_focus_task_manager(&mut self) {
         if let Some(ref tm) = self.task_manager {
             let _ = SetForegroundWindow(tm.hwnd());
@@ -471,6 +549,191 @@ impl BrowserApp {
         }
     }
 
+    unsafe fn show_browser_menu(&mut self) {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, 101, w!("New Tab\tCtrl+T"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 102, w!("New Window\tCtrl+N"));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            103,
+            w!("New Private Window\tCtrl+Shift+N"),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 104, w!("History\tCtrl+H"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 105, w!("Downloads\tCtrl+J"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 106, w!("Bookmarks\tCtrl+Shift+O"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 107, w!("Profiles && Import..."));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 108, w!("Zoom In\tCtrl++"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 109, w!("Zoom Out\tCtrl+-"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 110, w!("Reset Zoom\tCtrl+0"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 111, w!("Find in Page\tCtrl+F"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 112, w!("Print...\tCtrl+P"));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 113, w!("Task Manager\tShift+Esc"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 114, w!("Developer Tools\tF12"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 115, w!("Settings\tCtrl+,"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 116, w!("Exit"));
+
+        let mut pt = POINT {
+            x: self.chrome_layout.settings_rect.left,
+            y: self.chrome_layout.settings_rect.bottom,
+        };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+
+        match cmd.0 {
+            101 => self.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true),
+            102 => self.spawn_browser_process(&["--profile", &self.profile.name]),
+            103 => self.spawn_browser_process(&["--private"]),
+            104 => self.open_or_switch_manager(ManagerTab::History),
+            105 => self.open_or_switch_manager(ManagerTab::Downloads),
+            106 => self.open_or_switch_manager(ManagerTab::Bookmarks),
+            107 => self.open_or_switch_manager(ManagerTab::ProfilesAndImport),
+            108 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    let z = self.webview.get_zoom(t.id) + 0.1;
+                    self.webview.set_zoom(t.id, z);
+                }
+            }
+            109 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    let z = self.webview.get_zoom(t.id) - 0.1;
+                    self.webview.set_zoom(t.id, z);
+                }
+            }
+            110 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.set_zoom(t.id, 1.0);
+                }
+            }
+            111 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.find_in_page(t.id, "");
+                }
+            }
+            112 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.print_page(t.id);
+                }
+            }
+            113 => self.open_or_focus_task_manager(),
+            114 => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.open_devtools(t.id);
+                }
+            }
+            115 => self.open_or_focus_settings(),
+            116 => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    self.hwnd,
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn show_tab_context_menu(&mut self, tab_idx: usize, x: i32, y: i32) {
+        let Some(tab) = self.tabs.tabs().get(tab_idx).cloned() else {
+            return;
+        };
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return;
+        };
+        let pin_lbl = if tab.pinned {
+            w!("Unpin Tab")
+        } else {
+            w!("Pin Tab")
+        };
+        let mute_lbl = if self.muted_tabs.contains(&tab.id) {
+            w!("Unmute Tab")
+        } else {
+            w!("Mute Tab")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, 201, w!("Duplicate Tab"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 202, pin_lbl);
+        let _ = AppendMenuW(hmenu, MF_STRING, 203, mute_lbl);
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(hmenu, MF_STRING, 204, w!("Close Other Tabs"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 205, w!("Close Tabs to the Right"));
+        let _ = AppendMenuW(hmenu, MF_STRING, 206, w!("Close Tab"));
+
+        let mut pt = POINT { x, y };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(hmenu);
+
+        match cmd.0 {
+            201 => self.open_new_tab(tab.url, false),
+            202 => {
+                self.tabs.toggle_pin_tab(tab.id);
+                self.relayout();
+            }
+            203 => {
+                let next_muted = !self.muted_tabs.contains(&tab.id);
+                if next_muted {
+                    self.muted_tabs.insert(tab.id);
+                } else {
+                    self.muted_tabs.remove(&tab.id);
+                }
+                self.webview.set_muted(tab.id, next_muted);
+            }
+            204 => {
+                let ids: Vec<TabId> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter(|t| t.id != tab.id)
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    if let Some(idx) = self.tabs.index_of(id) {
+                        self.close_tab_at(idx);
+                    }
+                }
+            }
+            205 => {
+                let ids: Vec<TabId> = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .skip(tab_idx + 1)
+                    .map(|t| t.id)
+                    .collect();
+                for id in ids {
+                    if let Some(idx) = self.tabs.index_of(id) {
+                        self.close_tab_at(idx);
+                    }
+                }
+            }
+            206 => self.close_tab_at(tab_idx),
+            _ => {}
+        }
+    }
+
     unsafe fn handle_shortcut(&mut self, vk: u16) -> bool {
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -495,7 +758,13 @@ impl BrowserApp {
         };
 
         match cmd {
-            BrowserCommand::NewTab => self.open_new_tab("about:blank".to_string(), true),
+            BrowserCommand::NewTab => self.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true),
+            BrowserCommand::NewWindow => {
+                self.spawn_browser_process(&["--profile", &self.profile.name]);
+            }
+            BrowserCommand::NewPrivateWindow => {
+                self.spawn_browser_process(&["--private"]);
+            }
             BrowserCommand::CloseTab => {
                 if let Some(idx) = self.tabs.active_index() {
                     self.close_tab_at(idx);
@@ -551,6 +820,45 @@ impl BrowserApp {
                     self.webview.go_forward(tab.id);
                 }
             }
+            BrowserCommand::OpenHistory => self.open_or_switch_manager(ManagerTab::History),
+            BrowserCommand::OpenDownloads => self.open_or_switch_manager(ManagerTab::Downloads),
+            BrowserCommand::OpenBookmarks => self.open_or_switch_manager(ManagerTab::Bookmarks),
+            BrowserCommand::BookmarkPage => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.storage.toggle_bookmark_async(
+                        t.url.clone(),
+                        t.title.clone(),
+                        now_epoch_s(),
+                    );
+                }
+            }
+            BrowserCommand::FindInPage => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.find_in_page(t.id, "");
+                }
+            }
+            BrowserCommand::PrintPage => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.print_page(t.id);
+                }
+            }
+            BrowserCommand::ZoomIn => {
+                if let Some(t) = self.tabs.active_tab() {
+                    let z = self.webview.get_zoom(t.id) + 0.1;
+                    self.webview.set_zoom(t.id, z);
+                }
+            }
+            BrowserCommand::ZoomOut => {
+                if let Some(t) = self.tabs.active_tab() {
+                    let z = self.webview.get_zoom(t.id) - 0.1;
+                    self.webview.set_zoom(t.id, z);
+                }
+            }
+            BrowserCommand::ZoomReset => {
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.set_zoom(t.id, 1.0);
+                }
+            }
         }
         true
     }
@@ -559,6 +867,7 @@ impl BrowserApp {
         let events = self.webview.drain_events();
         let mut needs_paint = false;
         let mut needs_omnibox = false;
+        let mut needs_mgr = false;
 
         for ev in events {
             match ev {
@@ -569,7 +878,7 @@ impl BrowserApp {
                     if let Some(tab) = self.tabs.active_tab() {
                         let id = tab.id;
                         let url = tab.url.clone();
-                        if url != "about:blank" && url != "veloce://newtab" {
+                        if url != VELOCE_NEWTAB_URL {
                             self.webview.ensure_tab_controller(id, url);
                         }
                     }
@@ -590,6 +899,10 @@ impl BrowserApp {
                         .attach_controller(tab_id, controller, bounds, visible)
                         .is_some()
                     {
+                        self.webview.apply_privacy_settings(
+                            self.settings.current.password_autosave_enabled,
+                            self.settings.current.general_autofill_enabled,
+                        );
                         if let Some(tab) = self.tabs.get_mut(tab_id) {
                             tab.state = if visible {
                                 TabLifecycleState::Active
@@ -695,11 +1008,67 @@ impl BrowserApp {
                 }
                 BrowserEvent::DownloadStarted {
                     tab_id,
-                    _filename: _,
+                    download_id,
+                    filename,
+                    source_url,
+                    target_path,
+                    total_bytes,
+                    is_executable_warning,
+                    operation,
                 } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         tab.active_downloads = tab.active_downloads.saturating_add(1);
                     }
+                    self.webview.register_download(download_id, operation);
+                    self.downloads.insert(
+                        0,
+                        DownloadRecord {
+                            id: download_id,
+                            filename,
+                            source_url,
+                            target_path,
+                            bytes_received: 0,
+                            total_bytes,
+                            speed_bps: 0,
+                            status: DownloadStatus::InProgress,
+                            started_ms: now_ms(),
+                            is_executable_warning,
+                        },
+                    );
+                    needs_mgr = true;
+                }
+                BrowserEvent::DownloadProgress {
+                    download_id,
+                    bytes_received,
+                    total_bytes,
+                } => {
+                    let now = now_ms();
+                    if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == download_id) {
+                        dl.bytes_received = bytes_received;
+                        if total_bytes.is_some() {
+                            dl.total_bytes = total_bytes;
+                        }
+                        let elapsed_s = now.saturating_sub(dl.started_ms) / 1000;
+                        if let Some(spd) = bytes_received.checked_div(elapsed_s) {
+                            dl.speed_bps = spd;
+                        }
+                    }
+                    needs_mgr = true;
+                }
+                BrowserEvent::DownloadStateChanged {
+                    tab_id,
+                    download_id,
+                    status,
+                } => {
+                    if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == download_id) {
+                        dl.status = status;
+                    }
+                    if status != DownloadStatus::InProgress {
+                        if let Some(tab) = self.tabs.get_mut(tab_id) {
+                            tab.active_downloads = tab.active_downloads.saturating_sub(1);
+                        }
+                    }
+                    needs_mgr = true;
                 }
                 BrowserEvent::SuspendResult { tab_id, succeeded } => {
                     self.resource_mgr.record_suspend_attempt(tab_id, succeeded);
@@ -721,6 +1090,9 @@ impl BrowserApp {
         if needs_paint {
             let _ = InvalidateRect(self.hwnd, None, false);
         }
+        if needs_mgr {
+            self.refresh_manager_if_open();
+        }
     }
 
     unsafe fn apply_settings_change(&mut self) {
@@ -735,6 +1107,10 @@ impl BrowserApp {
 
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
+        self.webview.apply_privacy_settings(
+            self.settings.current.password_autosave_enabled,
+            self.settings.current.general_autofill_enabled,
+        );
         self.settings.mark_dirty(now_ms());
         self.relayout();
 
@@ -842,6 +1218,176 @@ impl BrowserApp {
         self.apply_settings_change();
     }
 
+    unsafe fn handle_manager_action(&mut self, action: ManagerAction) {
+        match action {
+            ManagerAction::SwitchTab(t) => self.manager_tab = t,
+            ManagerAction::SearchChanged(q) => self.manager_query = q,
+            ManagerAction::OpenUrl(url) => {
+                self.open_new_tab(url, false);
+                let _ = SetForegroundWindow(self.hwnd);
+                return;
+            }
+            ManagerAction::BookmarkCurrentPage => {
+                if let Some(t) = self.tabs.active_tab() {
+                    if t.url != VELOCE_NEWTAB_URL {
+                        self.storage
+                            .upsert_bookmark(&t.url, &t.title, None, now_epoch_s());
+                        self.manager_status = format!("Bookmarked {}", t.title);
+                    }
+                }
+            }
+            ManagerAction::DeleteBookmark(id) => {
+                self.storage.delete_bookmark_by_id(id);
+                self.manager_status = "Bookmark deleted.".into();
+            }
+            ManagerAction::ExportBookmarksHtml => {
+                let all = self.storage.query_bookmarks("", None, 5000, 0);
+                let html = export_netscape_html(&all);
+                let out = default_downloads_dir().join("veloce_bookmarks.html");
+                match std::fs::write(&out, html) {
+                    Ok(_) => {
+                        self.manager_status =
+                            format!("Exported {} bookmarks to {}", all.len(), out.display())
+                    }
+                    Err(e) => self.manager_status = format!("Export failed: {e}"),
+                }
+            }
+            ManagerAction::ImportBookmarksHtml => {
+                let src = default_downloads_dir().join("veloce_bookmarks.html");
+                match std::fs::read_to_string(&src) {
+                    Ok(raw) => {
+                        let (items, skipped) = parse_netscape_html(&raw);
+                        let mut count = 0usize;
+                        for (url, title) in items {
+                            if self
+                                .storage
+                                .upsert_bookmark(&url, &title, None, now_epoch_s())
+                            {
+                                count += 1;
+                            }
+                        }
+                        self.manager_status =
+                            format!("Imported {count} bookmarks (skipped {skipped} unsafe).");
+                    }
+                    Err(_) => {
+                        self.manager_status = format!("Place bookmarks HTML at {}", src.display())
+                    }
+                }
+            }
+            ManagerAction::DeleteHistory(id) => {
+                self.storage.delete_history_entry(id);
+            }
+            ManagerAction::ClearHistoryHour => {
+                let cutoff = now_epoch_s().saturating_sub(3600);
+                self.storage.clear_history_since(cutoff);
+                self.manager_status = "Cleared last hour of history.".into();
+            }
+            ManagerAction::ClearHistoryAll => {
+                self.storage.clear_history_since(0);
+                self.manager_status = "Cleared all browsing history.".into();
+            }
+            ManagerAction::PauseDownload(id) => {
+                self.webview.pause_download(id);
+                if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    dl.status = DownloadStatus::Paused;
+                }
+            }
+            ManagerAction::ResumeDownload(id) => self.webview.resume_download(id),
+            ManagerAction::CancelDownload(id) => {
+                self.webview.cancel_download(id);
+                if let Some(dl) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    dl.status = DownloadStatus::Canceled;
+                }
+            }
+            ManagerAction::OpenDownloadFile(id) => {
+                if let Some(dl) = self.downloads.iter().find(|d| d.id == id) {
+                    let wide: Vec<u16> = dl
+                        .target_path
+                        .as_os_str()
+                        .to_string_lossy()
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let _ = ShellExecuteW(
+                        self.hwnd,
+                        w!("open"),
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOW,
+                    );
+                }
+            }
+            ManagerAction::ShowDownloadInFolder(id) => {
+                if let Some(dl) = self.downloads.iter().find(|d| d.id == id) {
+                    let arg = format!("/select,\"{}\"", dl.target_path.display());
+                    let _ = std::process::Command::new("explorer.exe").arg(arg).spawn();
+                }
+            }
+            ManagerAction::RemoveDownload(id) => {
+                self.downloads.retain(|d| d.id != id);
+            }
+            ManagerAction::CreateProfile => {
+                let n = self.profile_registry.profiles.len() + 1;
+                let info = self.profile_registry.create(
+                    format!("Profile {n}"),
+                    "◈".to_string(),
+                    ACCENT_PRESETS[n % ACCENT_PRESETS.len()].rgb,
+                );
+                self.profile_registry.save(&self.profile.profiles_root);
+                self.manager_status = format!("Created profile '{}'.", info.name);
+            }
+            ManagerAction::LaunchProfile(id) => {
+                self.spawn_browser_process(&["--profile", &id]);
+                self.manager_status = format!("Launched window for profile '{id}'.");
+            }
+            ManagerAction::DeleteProfile(id) => {
+                if self.profile_registry.delete(&id) {
+                    self.profile_registry.save(&self.profile.profiles_root);
+                    self.manager_status = format!("Deleted profile '{id}'.");
+                } else {
+                    self.manager_status = "Cannot delete default profile.".into();
+                }
+            }
+            ManagerAction::ImportFromBrowser(browser) => {
+                if let Some(dir) = browser.user_data_default_dir() {
+                    let mut bm_ok = 0usize;
+                    let mut bm_skip = 0usize;
+                    if let Ok(raw) = std::fs::read_to_string(dir.join("Bookmarks")) {
+                        let (items, skipped) = parse_chromium_bookmarks_json(&raw);
+                        bm_skip = skipped;
+                        for (url, title) in items {
+                            if self
+                                .storage
+                                .upsert_bookmark(&url, &title, None, now_epoch_s())
+                            {
+                                bm_ok += 1;
+                            }
+                        }
+                    }
+                    let hist_msg = match read_chromium_history(&dir.join("History"), 200) {
+                        Ok((entries, h_skip)) => {
+                            let h_cnt = entries.len();
+                            for (url, title, ts) in entries {
+                                self.storage.record_visit_async(url, title, ts);
+                            }
+                            format!("{h_cnt} history (skipped {h_skip})")
+                        }
+                        Err(e) => format!("history skipped: {e}"),
+                    };
+                    self.manager_status = format!(
+                        "{}: imported {bm_ok} bookmarks (skipped {bm_skip}), {hist_msg}.",
+                        browser.label()
+                    );
+                } else {
+                    self.manager_status =
+                        format!("{} profile not found on this machine.", browser.label());
+                }
+            }
+        }
+        self.refresh_manager_if_open();
+    }
+
     unsafe fn handle_lifecycle_tick(&mut self) {
         let now = now_ms();
         if let Some(updated) = self.settings.take_if_ready(now, false) {
@@ -923,31 +1469,41 @@ pub fn run_browser(
         let mut tabs = TabManager::new();
         let now = now_ms();
 
-        match initial_settings.startup_behavior {
-            StartupBehavior::RestoreSession if !initial_session.tabs.is_empty() => {
-                tabs.restore_workspaces_and_groups(
-                    initial_session.workspaces.clone(),
-                    initial_session.groups.clone(),
-                    initial_session.active_workspace_id,
-                );
-                for (i, st) in initial_session.tabs.iter().enumerate() {
-                    let activate = i == initial_session.active_index;
-                    let id = tabs.open_tab(st.url.clone(), activate, now);
-                    if let Some(t) = tabs.get_mut(id) {
-                        t.pinned = st.pinned;
-                        t.workspace_id = st.workspace_id;
-                        t.group_id = st.group_id;
-                        if !st.title.is_empty() {
-                            t.title = st.title.clone();
+        if !profile.is_private {
+            match initial_settings.startup_behavior {
+                StartupBehavior::RestoreSession if !initial_session.tabs.is_empty() => {
+                    tabs.restore_workspaces_and_groups(
+                        initial_session.workspaces.clone(),
+                        initial_session.groups.clone(),
+                        initial_session.active_workspace_id,
+                    );
+                    for (i, st) in initial_session.tabs.iter().enumerate() {
+                        let activate = i == initial_session.active_index;
+                        let id = tabs.open_tab(st.url.clone(), activate, now);
+                        if let Some(t) = tabs.get_mut(id) {
+                            t.pinned = st.pinned;
+                            t.workspace_id = st.workspace_id;
+                            t.group_id = st.group_id;
+                            if !st.title.is_empty() {
+                                t.title = st.title.clone();
+                            }
                         }
                     }
                 }
+                StartupBehavior::Homepage => {
+                    tabs.open_tab(initial_settings.homepage.clone(), true, now);
+                }
+                _ => {
+                    let id = tabs.open_tab(VELOCE_NEWTAB_URL.to_string(), true, now);
+                    if let Some(t) = tabs.get_mut(id) {
+                        t.title = "New Tab".to_string();
+                    }
+                }
             }
-            StartupBehavior::Homepage => {
-                tabs.open_tab(initial_settings.homepage.clone(), true, now);
-            }
-            _ => {
-                tabs.open_tab("about:blank".to_string(), true, now);
+        } else {
+            let id = tabs.open_tab(VELOCE_NEWTAB_URL.to_string(), true, now);
+            if let Some(t) = tabs.get_mut(id) {
+                t.title = "Private Tab".to_string();
             }
         }
 
@@ -956,14 +1512,17 @@ pub fn run_browser(
         } else {
             Vec::new()
         };
-        let frequent_cache = if initial_settings.new_tab.show_frequent {
+        let frequent_cache = if !profile.is_private && initial_settings.new_tab.show_frequent {
             storage.frequent_sites(4)
         } else {
             Vec::new()
         };
 
-        let webview = WebView2Host::new(hwnd);
+        let dl_dir = initial_settings.download_dir.as_ref().map(PathBuf::from);
+        let webview = WebView2Host::new(hwnd, profile.is_private, dl_dir);
         let _ = webview.init_environment(&profile.webview_user_data_dir);
+
+        let profile_registry = ProfileRegistry::load_or_default(&profile.profiles_root);
 
         let chrome_layout = ChromeLayout::compute(
             1280,
@@ -979,6 +1538,7 @@ pub fn run_browser(
         let app = Box::new(BrowserApp {
             hwnd,
             profile,
+            profile_registry,
             storage,
             settings: DebouncedSettings::new(initial_settings, 400),
             palette,
@@ -988,12 +1548,18 @@ pub fn run_browser(
             wallpaper: WallpaperCache::default(),
             bookmarks_cache,
             frequent_cache,
+            downloads: Vec::new(),
+            muted_tabs: std::collections::HashSet::new(),
             webview,
             omnibox,
             chrome_layout,
             new_tab_layout: None,
             settings_win: None,
             task_manager: None,
+            manager_win: None,
+            manager_tab: ManagerTab::Bookmarks,
+            manager_query: String::new(),
+            manager_status: String::new(),
             cpu_sampler: CpuSampler::new(),
             hover: ChromeHit::None,
             tab_scroll_offset: 0,
@@ -1212,7 +1778,7 @@ unsafe extern "system" fn wnd_proc(
                     app.tab_scroll_offset = app.tab_scroll_offset.saturating_add(1);
                     app.relayout();
                 }
-                ChromeHit::NewTab => app.open_new_tab("about:blank".to_string(), true),
+                ChromeHit::NewTab => app.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true),
                 ChromeHit::Back => {
                     if let Some(t) = app.tabs.active_tab() {
                         app.webview.go_back(t.id);
@@ -1263,35 +1829,16 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 }
-                ChromeHit::Downloads => {
-                    MessageBoxW(
-                        hwnd,
-                        w!("Downloads are saved to your Windows Downloads folder with filename sanitization active."),
-                        w!("Downloads"),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
+                ChromeHit::Downloads => app.open_or_switch_manager(ManagerTab::Downloads),
                 ChromeHit::DevTools => {
                     if let Some(t) = app.tabs.active_tab() {
                         app.webview.open_devtools(t.id);
                     }
                 }
                 ChromeHit::TaskManager => app.open_or_focus_task_manager(),
-                ChromeHit::Profile => {
-                    let info = format!(
-                        "Active Profile: {}\nIsolated SQLite + WebView2 UserDataFolder.",
-                        app.profile.name
-                    );
-                    let wide: Vec<u16> = info.encode_utf16().chain(std::iter::once(0)).collect();
-                    MessageBoxW(
-                        hwnd,
-                        windows::core::PCWSTR(wide.as_ptr()),
-                        w!("Browser Profile"),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
+                ChromeHit::Profile => app.open_or_switch_manager(ManagerTab::ProfilesAndImport),
                 ChromeHit::Fullscreen => app.toggle_fullscreen(),
-                ChromeHit::Settings => app.open_or_focus_settings(),
+                ChromeHit::Settings => app.show_browser_menu(),
                 ChromeHit::BookmarkBarItem(idx) => {
                     if let Some(bm) = app.bookmarks_cache.get(idx) {
                         let url = bm.url.clone();
@@ -1299,6 +1846,14 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ChromeHit::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let ChromeHit::Tab(i) | ChromeHit::TabClose(i) = app.chrome_layout.hit_test(x, y) {
+                app.show_tab_context_menu(i, x, y);
             }
             LRESULT(0)
         }
@@ -1383,6 +1938,19 @@ unsafe extern "system" fn wnd_proc(
             app.settings_win = None;
             LRESULT(0)
         }
+        WM_APP_MGR_CMD => {
+            let act_box = Box::from_raw(wparam.0 as *mut ManagerAction);
+            app.handle_manager_action(*act_box);
+            LRESULT(0)
+        }
+        WM_APP_MGR_REFRESH => {
+            app.refresh_manager_if_open();
+            LRESULT(0)
+        }
+        WM_APP_MGR_CLOSED => {
+            app.manager_win = None;
+            LRESULT(0)
+        }
         WM_APP_TM_REFRESH => {
             let snap = app.build_task_manager_snapshot();
             let pal = app.palette;
@@ -1427,16 +1995,21 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            if let Some(mw) = app.manager_win.take() {
+                mw.close();
+            }
             if let Some(sw) = app.settings_win.take() {
                 sw.close();
             }
             if let Some(tm) = app.task_manager.take() {
                 tm.close();
             }
-            let snapshot = SessionSnapshot::from_tab_manager(&app.tabs);
-            app.storage.save_session_async(snapshot);
-            if let Some(updated) = app.settings.take_if_ready(now_ms(), true) {
-                app.storage.save_settings_async(updated);
+            if !app.profile.is_private {
+                let snapshot = SessionSnapshot::from_tab_manager(&app.tabs);
+                app.storage.save_session_async(snapshot);
+                if let Some(updated) = app.settings.take_if_ready(now_ms(), true) {
+                    app.storage.save_settings_async(updated);
+                }
             }
             app.webview.close_all();
             app.storage.shutdown();

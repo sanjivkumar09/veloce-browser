@@ -19,11 +19,24 @@ pub enum BrowserCommand {
     OpenSettings,
     Back,
     Forward,
+    NewWindow,
+    NewPrivateWindow,
+    OpenHistory,
+    OpenDownloads,
+    OpenBookmarks,
+    BookmarkPage,
+    FindInPage,
+    PrintPage,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 impl BrowserCommand {
-    pub const ALL: [BrowserCommand; 14] = [
+    pub const ALL: [BrowserCommand; 25] = [
         Self::NewTab,
+        Self::NewWindow,
+        Self::NewPrivateWindow,
         Self::CloseTab,
         Self::ReopenClosedTab,
         Self::FocusOmnibox,
@@ -37,11 +50,22 @@ impl BrowserCommand {
         Self::OpenSettings,
         Self::Back,
         Self::Forward,
+        Self::OpenHistory,
+        Self::OpenDownloads,
+        Self::OpenBookmarks,
+        Self::BookmarkPage,
+        Self::FindInPage,
+        Self::PrintPage,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomReset,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::NewTab => "New Tab",
+            Self::NewWindow => "New Window",
+            Self::NewPrivateWindow => "New Private Window",
             Self::CloseTab => "Close Active Tab",
             Self::ReopenClosedTab => "Reopen Closed Tab",
             Self::FocusOmnibox => "Focus Address Bar",
@@ -55,6 +79,15 @@ impl BrowserCommand {
             Self::OpenSettings => "Open Settings",
             Self::Back => "Navigate Back",
             Self::Forward => "Navigate Forward",
+            Self::OpenHistory => "History",
+            Self::OpenDownloads => "Downloads",
+            Self::OpenBookmarks => "Bookmarks Manager",
+            Self::BookmarkPage => "Bookmark Current Page",
+            Self::FindInPage => "Find in Page",
+            Self::PrintPage => "Print Page",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::ZoomReset => "Reset Zoom",
         }
     }
 }
@@ -109,7 +142,9 @@ fn vk_name(vk: u16) -> String {
         0x74 => "F5".to_string(),
         0x7A => "F11".to_string(),
         0x7B => "F12".to_string(),
+        0xBB => "+".to_string(),
         0xBC => ",".to_string(),
+        0xBD => "-".to_string(),
         0x41..=0x5A | 0x30..=0x39 => ((vk as u8) as char).to_string(),
         _ => format!("0x{vk:02X}"),
     }
@@ -178,6 +213,50 @@ impl Default for ShortcutMap {
         m.insert(
             BrowserCommand::Forward,
             KeyBinding::new(false, false, true, 0x27),
+        );
+        m.insert(
+            BrowserCommand::NewWindow,
+            KeyBinding::new(true, false, false, b'N' as u16),
+        );
+        m.insert(
+            BrowserCommand::NewPrivateWindow,
+            KeyBinding::new(true, true, false, b'N' as u16),
+        );
+        m.insert(
+            BrowserCommand::OpenHistory,
+            KeyBinding::new(true, false, false, b'H' as u16),
+        );
+        m.insert(
+            BrowserCommand::OpenDownloads,
+            KeyBinding::new(true, false, false, b'J' as u16),
+        );
+        m.insert(
+            BrowserCommand::OpenBookmarks,
+            KeyBinding::new(true, true, false, b'O' as u16),
+        );
+        m.insert(
+            BrowserCommand::BookmarkPage,
+            KeyBinding::new(true, false, false, b'D' as u16),
+        );
+        m.insert(
+            BrowserCommand::FindInPage,
+            KeyBinding::new(true, false, false, b'F' as u16),
+        );
+        m.insert(
+            BrowserCommand::PrintPage,
+            KeyBinding::new(true, false, false, b'P' as u16),
+        );
+        m.insert(
+            BrowserCommand::ZoomIn,
+            KeyBinding::new(true, false, false, 0xBB),
+        );
+        m.insert(
+            BrowserCommand::ZoomOut,
+            KeyBinding::new(true, false, false, 0xBD),
+        );
+        m.insert(
+            BrowserCommand::ZoomReset,
+            KeyBinding::new(true, false, false, b'0' as u16),
         );
         Self { bindings: m }
     }
@@ -248,11 +327,11 @@ mod tests {
         assert!(map
             .rebind(
                 BrowserCommand::NewTab,
-                KeyBinding::new(true, false, false, b'N' as u16)
+                KeyBinding::new(true, true, false, b'M' as u16)
             )
             .is_ok());
         assert_eq!(
-            map.match_key(true, false, false, b'N' as u16),
+            map.match_key(true, true, false, b'M' as u16),
             Some(BrowserCommand::NewTab)
         );
         map.reset_defaults();

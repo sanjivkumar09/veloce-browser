@@ -1,16 +1,15 @@
-# Veloce Browser (Phase 1)
+# Veloce Browser (Phase 4)
 
 A performance-first, resource-efficient native desktop web browser for Windows 10 and Windows 11 (x64), built with **Rust**, **Win32 (`windows-rs`)**, **Microsoft WebView2 Evergreen**, and **SQLite**.
 
-## Key Features (Phase 1)
+## Key Features
 
-- **Native Lightweight Chrome**: Direct Win32 + double-buffered GDI/DirectWrite UI with zero Electron/Node.js or secondary web UI overhead.
-- **Multi-Tab Browsing**: Create, close, switch, and drag/reorder tabs, plus `Ctrl+Shift+T` recently-closed tab restoration.
-- **Smart Omnibox**: Combined URL validation and configurable search-query detection (DuckDuckGo, Google, Bing, Brave Search, Startpage).
-- **Navigation & Controls**: Back, Forward, Reload/Stop, DevTools (`F12` / `Ctrl+Shift+I`), Fullscreen (`F11`), Popup/new-window handling.
-- **Resource-First Lifecycle**: Shared WebView2 environment per profile, lazy tab initialization, safe `TrySuspend` for eligible background tabs, and immediate controller disposal on close.
-- **Customization**: Light, Dark, and System-automatic themes, custom accent colors, configurable startup behavior, and default search engine.
-- **Nonblocking Persistence**: Background SQLite worker (WAL mode) for history, bookmarks, settings, and session state.
+- **Native Lightweight Chrome**: Direct Win32 + double-buffered GDI UI (~2.50 MB release binary) with Horizontal and Vertical tab layouts, Compact/Comfortable densities, Light/Dark/System themes, and custom accent colors.
+- **Native New-Tab Experience (`veloce://newtab`)**: Clock, search prompt, workspace quick-switcher, shortcuts, and optional frequent sites with zero WebView2 renderer overhead until navigation.
+- **Workspaces, Tab Groups & Pinned Tabs**: Organize tabs into workspaces and collapsible color-labeled groups without sacrificing session persistence.
+- **Library & Profiles (`Ctrl+Shift+O`, `Ctrl+H`, `Ctrl+J`)**: Native Bookmarks Manager (Netscape HTML import/export), History Manager (search, delete, clear by time range), Downloads Manager (WebView2 progress/pause/resume/cancel, collision-safe naming), Multi-Profile isolation (`--profile`), and Private Browsing (`--private`).
+- **Adaptive Resource Management & Task Manager (`Shift+Escape`)**: `Ultra Saver`, `Balanced`, and `Performance` profiles, conservative tab protection, and live process-tree memory/CPU monitoring.
+- **Migration Importer**: Explicitly authorized read-only import of Bookmarks and History from Chrome, Edge, and Brave.
 
 ## Keyboard Shortcuts
 

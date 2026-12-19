@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0] - 2026-12-19 (Phase 4)
+### Added
+- Native Library & Profiles Manager (`Ctrl+Shift+O` Bookmarks, `Ctrl+H` History, `Ctrl+J` Downloads, Profiles & Import).
+- Netscape Bookmark HTML import/export and Chromium (Chrome, Edge, Brave) Bookmarks & History migration importer with URI safety filtering.
+- Full WebView2 Download Management (`ICoreWebView2DownloadOperation` pause/resume/cancel, collision-safe filenames, executable warnings, Open/Show in Folder).
+- Isolated Multi-Profile Registry (`--profile <name>`) and Private Browsing (`--private` + `SetIsInPrivateModeEnabled(true)`).
+- Native Browser Menu (`☰` / `⚙`) and Tab Context Menus (`Duplicate`, `Pin`, `Mute`, `Close Others`, `Close to Right`, `Close`).
+- Everyday navigation commands: Find in Page (`Ctrl+F`), Zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`), Print (`Ctrl+P`).
+
+### Fixed
+- Separated `veloce://newtab` (Native New-Tab experience) from genuine `about:blank` web content.
+- Bounded `EventQueue::critical` (`MAX_CRITICAL_EVENTS = 4096`) with overflow diagnostics.
+
 ## [0.3.0] - 2026-12-19 (Phase 3)
 ### Added
 - Design tokens & UI densities (`Compact` and `Comfortable`) across Light, Dark, and System themes.

@@ -1,6 +1,16 @@
 # Security Policy & Architecture — Veloce Browser
 
-## Threat Model
+## Password & Credential Management Policy
+
+- Veloce delegates optional password autosave and autofill to WebView2's Chromium/DPAPI-protected profile storage (`ICoreWebView2Settings4::SetIsPasswordAutosaveEnabled` and `SetIsGeneralAutofillEnabled`), **disabled by default** (`false`) until explicitly enabled by the user.
+- Plaintext passwords are **never** stored in Veloce's SQLite database or written to diagnostic logs.
+- External browser cookies, active authentication tokens, and passwords are **never** silently extracted during data migration; only bookmarks and history URLs (validated via `is_safe_navigation_uri`) are imported through explicit user action.
+
+## Private Browsing (`--private`)
+
+- Private windows use `ICoreWebView2ControllerOptions::SetIsInPrivateModeEnabled(true)` paired with an isolated ephemeral `UserDataFolder` cleaned up on exit.
+- Veloce writes **zero** persistent history, recently closed tabs, or session snapshots in private mode.
+- Downloaded files, intentionally saved bookmarks, and external network/ISP records may still remain on disk or upstream. Private browsing does not make a user anonymous online.
 
 All external webpage content is treated as **untrusted**. Veloce Browser enforces a strict trust boundary between remote web content executing inside Microsoft Edge WebView2 (Chromium sandboxed renderer processes) and the native Rust/Win32 host process.
 
