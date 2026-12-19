@@ -30,6 +30,7 @@ pub enum ChromeHit {
     Back,
     Forward,
     ReloadOrStop,
+    Home,
     SiteInfo,
     Shield,
     Bookmark,
@@ -66,6 +67,7 @@ pub struct ChromeLayout {
     pub back_rect: RECT,
     pub forward_rect: RECT,
     pub reload_rect: RECT,
+    pub home_rect: RECT,
     pub site_info_rect: RECT,
     pub shield_rect: RECT,
     pub omnibox_outer_rect: RECT,
@@ -121,6 +123,7 @@ impl ChromeLayout {
             back_rect: RECT::default(),
             forward_rect: RECT::default(),
             reload_rect: RECT::default(),
+            home_rect: RECT::default(),
             site_info_rect: RECT::default(),
             shield_rect: RECT::default(),
             omnibox_outer_rect: RECT::default(),
@@ -439,6 +442,12 @@ impl ChromeLayout {
             right: layout.forward_rect.right + gap + btn_w,
             bottom: btn_top + btn_h,
         };
+        layout.home_rect = RECT {
+            left: layout.reload_rect.right + gap,
+            top: btn_top,
+            right: layout.reload_rect.right + gap + btn_w,
+            bottom: btn_top + btn_h,
+        };
 
         // Right-side customizable buttons
         let mut rx = width - pad;
@@ -492,7 +501,7 @@ impl ChromeLayout {
         layout.downloads_rect = alloc_right_w(settings.show_downloads_btn, btn_w);
         layout.bookmark_rect = alloc_right_w(settings.show_bookmark_btn, btn_w);
 
-        let omni_left = layout.reload_rect.right + scale_px(10, dpi);
+        let omni_left = layout.home_rect.right + scale_px(10, dpi);
         let omni_right = (rx - scale_px(8, dpi)).max(omni_left + scale_px(80, dpi));
         layout.omnibox_outer_rect = RECT {
             left: omni_left,
@@ -607,6 +616,9 @@ impl ChromeLayout {
         if pt_in_rect(self.reload_rect, x, y) {
             return ChromeHit::ReloadOrStop;
         }
+        if pt_in_rect(self.home_rect, x, y) {
+            return ChromeHit::Home;
+        }
         if pt_in_rect(self.site_info_rect, x, y) {
             return ChromeHit::SiteInfo;
         }
@@ -660,6 +672,7 @@ impl ChromeLayout {
             ChromeHit::Back => self.back_rect,
             ChromeHit::Forward => self.forward_rect,
             ChromeHit::ReloadOrStop => self.reload_rect,
+            ChromeHit::Home => self.home_rect,
             ChromeHit::Bookmark => self.bookmark_rect,
             ChromeHit::Downloads => self.downloads_rect,
             ChromeHit::DevTools => self.devtools_rect,
@@ -669,6 +682,18 @@ impl ChromeLayout {
             ChromeHit::Settings => self.settings_rect,
             ChromeHit::Menu => self.menu_rect,
             ChromeHit::NewTab => self.new_tab_rect,
+            ChromeHit::SiteInfo => self.site_info_rect,
+            ChromeHit::Shield => self.shield_rect,
+            ChromeHit::SidebarToggleMode => self.sidebar_mode_rect,
+            ChromeHit::CaptionMinimize => self.caption_min_rect,
+            ChromeHit::CaptionMaximize => self.caption_max_rect,
+            ChromeHit::CaptionClose => self.caption_close_rect,
+            ChromeHit::TabClose(i) => self
+                .tab_entries
+                .iter()
+                .find(|(idx, _, _)| *idx == i)
+                .map(|(_, _, cr)| *cr)
+                .unwrap_or_default(),
             _ => return None,
         };
         if r.right > r.left {
@@ -1070,6 +1095,15 @@ pub unsafe fn paint_chrome(
     } else {
         draw_line_reload(hdc, layout.reload_rect, reload_fg, layout.dpi);
     }
+    draw_icon_btn(
+        hdc,
+        layout.home_rect,
+        ChromeHit::Home,
+        true,
+        hover == ChromeHit::Home,
+        palette,
+        layout.dpi,
+    );
 
     // Omnibox + Site Info button
     draw_round_box(
@@ -2052,6 +2086,13 @@ pub unsafe fn paint_chrome_d2d(
         },
         active_tab.is_some(),
         ChromeHit::ReloadOrStop,
+        None,
+    );
+    draw_tb_icon(
+        layout.home_rect,
+        VectorIcon::Home,
+        true,
+        ChromeHit::Home,
         None,
     );
 

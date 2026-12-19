@@ -78,6 +78,7 @@ pub enum VectorIcon {
     ArrowRight,
     ChevronUp,
     ChevronDown,
+    Home,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,6 +1292,17 @@ impl D2dRenderer {
                 target.DrawLine(p(-5.0, 0.0), p(5.0, 0.0), brush, sw, None);
                 target.DrawLine(p(1.0, -4.0), p(5.0, 0.0), brush, sw, None);
                 target.DrawLine(p(1.0, 4.0), p(5.0, 0.0), brush, sw, None);
+            }
+            VectorIcon::Home => {
+                target.DrawLine(p(-5.6, 0.2), p(0.0, -5.0), brush, sw, None);
+                target.DrawLine(p(0.0, -5.0), p(5.6, 0.2), brush, sw, None);
+                target.DrawLine(p(-4.0, -1.0), p(-4.0, 5.0), brush, sw, None);
+                target.DrawLine(p(4.0, -1.0), p(4.0, 5.0), brush, sw, None);
+                target.DrawLine(p(-4.0, 5.0), p(-1.5, 5.0), brush, sw, None);
+                target.DrawLine(p(1.5, 5.0), p(4.0, 5.0), brush, sw, None);
+                target.DrawLine(p(-1.5, 5.0), p(-1.5, 1.5), brush, sw, None);
+                target.DrawLine(p(-1.5, 1.5), p(1.5, 1.5), brush, sw, None);
+                target.DrawLine(p(1.5, 1.5), p(1.5, 5.0), brush, sw, None);
             }
             VectorIcon::ChevronUp => {
                 target.DrawLine(p(-3.5, 1.5), p(0.0, -2.0), brush, sw * 0.9, None);

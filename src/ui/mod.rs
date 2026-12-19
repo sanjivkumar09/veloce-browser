@@ -1,3 +1,4 @@
+pub mod browser_menu;
 pub mod chrome;
 pub mod d2d;
 pub mod find_bar;

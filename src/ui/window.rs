@@ -68,6 +68,9 @@ use crate::core::theme::{BackdropStyle, ThemePalette, ACCENT_PRESETS};
 use crate::core::workspace::{TabGroupId, WORKSPACE_ICONS};
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
+use crate::ui::browser_menu::{
+    BrowserMenuWindow, TooltipWindow, WM_APP_MENU_CLOSED, WM_APP_MENU_CMD,
+};
 use crate::ui::chrome::{paint_chrome_d2d, pt_in_rect, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::file_dialog::{choose, Picker};
@@ -106,6 +109,7 @@ use crate::ui::task_manager::{
 
 const TIMER_LIFECYCLE: usize = 1;
 const TIMER_ANIMATION: usize = 2;
+const TIMER_TOOLTIP: usize = 3;
 const WM_APP_POST_INIT: u32 = 0x8040;
 const WM_APP_FILTER_RULES: u32 = 0x8041;
 pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
@@ -153,6 +157,8 @@ pub struct BrowserApp {
     is_maximized: bool,
     settings_win: Option<SettingsWindow>,
     shield_win: Option<ShieldPanelWindow>,
+    menu_win: Option<BrowserMenuWindow>,
+    tooltip_win: Option<TooltipWindow>,
     task_manager: Option<TaskManagerWindow>,
     manager_win: Option<ManagerWindow>,
     manager_tab: ManagerTab,
@@ -258,6 +264,120 @@ impl BrowserApp {
         if self.anim_timer_active {
             let _ = KillTimer(self.hwnd, TIMER_ANIMATION);
             self.anim_timer_active = false;
+        }
+    }
+
+    fn tooltip_text_for_hit(&self, hit: ChromeHit) -> Option<&'static str> {
+        let is_loading = self
+            .tabs
+            .active_tab()
+            .map(|t| t.is_loading)
+            .unwrap_or(false);
+        match hit {
+            ChromeHit::Back => Some("Back (Alt+Left)"),
+            ChromeHit::Forward => Some("Forward (Alt+Right)"),
+            ChromeHit::ReloadOrStop => Some(if is_loading {
+                "Stop loading (Esc)"
+            } else {
+                "Reload this page (Ctrl+R)"
+            }),
+            ChromeHit::Home => Some("Open Home page"),
+            ChromeHit::SiteInfo => Some("View site information"),
+            ChromeHit::Shield => Some("Veloce Shield"),
+            ChromeHit::Bookmark => Some("Bookmark this tab (Ctrl+D)"),
+            ChromeHit::Downloads => Some("Downloads (Ctrl+J)"),
+            ChromeHit::DevTools => Some("Developer Tools (F12)"),
+            ChromeHit::TaskManager => Some("Task Manager (Shift+Esc)"),
+            ChromeHit::Profile => Some(if self.profile.is_private {
+                "Private Browsing"
+            } else {
+                "Profiles"
+            }),
+            ChromeHit::Menu => Some("Customize and control Veloce"),
+            ChromeHit::NewTab => Some("New Tab (Ctrl+T)"),
+            ChromeHit::TabClose(_) => Some("Close Tab (Ctrl+W)"),
+            ChromeHit::SidebarToggleMode => Some("Toggle Sidebar (Ctrl+B)"),
+            ChromeHit::CaptionMinimize => Some("Minimize"),
+            ChromeHit::CaptionMaximize => Some(if self.is_maximized {
+                "Restore Down"
+            } else {
+                "Maximize"
+            }),
+            ChromeHit::CaptionClose => Some("Close"),
+            _ => None,
+        }
+    }
+
+    unsafe fn schedule_or_hide_tooltip(&mut self, hit: ChromeHit) {
+        let Some(text) = self.tooltip_text_for_hit(hit) else {
+            self.hide_tooltip();
+            return;
+        };
+        let already_visible = self
+            .tooltip_win
+            .as_ref()
+            .map(|t| t.is_visible())
+            .unwrap_or(false);
+        if already_visible {
+            let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
+            if let Some(mut r) = self.chrome_layout.rect_for_hit(hit) {
+                let mut p1 = POINT {
+                    x: r.left,
+                    y: r.top,
+                };
+                let mut p2 = POINT {
+                    x: r.right,
+                    y: r.bottom,
+                };
+                let _ = ClientToScreen(self.hwnd, &mut p1);
+                let _ = ClientToScreen(self.hwnd, &mut p2);
+                r = RECT {
+                    left: p1.x,
+                    top: p1.y,
+                    right: p2.x,
+                    bottom: p2.y,
+                };
+                if let Some(ref mut tip) = self.tooltip_win {
+                    tip.show_at(r, text, self.palette, self.chrome_layout.dpi);
+                }
+            }
+        } else {
+            let _ = SetTimer(self.hwnd, TIMER_TOOLTIP, 320, None);
+        }
+    }
+
+    unsafe fn show_tooltip_now(&mut self) {
+        let hit = self.hover;
+        let Some(text) = self.tooltip_text_for_hit(hit) else {
+            return;
+        };
+        if let Some(mut r) = self.chrome_layout.rect_for_hit(hit) {
+            let mut p1 = POINT {
+                x: r.left,
+                y: r.top,
+            };
+            let mut p2 = POINT {
+                x: r.right,
+                y: r.bottom,
+            };
+            let _ = ClientToScreen(self.hwnd, &mut p1);
+            let _ = ClientToScreen(self.hwnd, &mut p2);
+            r = RECT {
+                left: p1.x,
+                top: p1.y,
+                right: p2.x,
+                bottom: p2.y,
+            };
+            if let Some(ref mut tip) = self.tooltip_win {
+                tip.show_at(r, text, self.palette, self.chrome_layout.dpi);
+            }
+        }
+    }
+
+    unsafe fn hide_tooltip(&mut self) {
+        let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
+        if let Some(ref mut tip) = self.tooltip_win {
+            tip.hide();
         }
     }
 
@@ -1486,113 +1606,33 @@ impl BrowserApp {
     }
 
     unsafe fn show_browser_menu(&mut self) {
-        let Ok(hmenu) = CreatePopupMenu() else {
+        if let Some(mw) = self.menu_win.take() {
+            mw.close();
             return;
-        };
-        let _ = AppendMenuW(hmenu, MF_STRING, 101, w!("New Tab\tCtrl+T"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 102, w!("New Window\tCtrl+N"));
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING,
-            103,
-            w!("New Private Window\tCtrl+Shift+N"),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, 104, w!("History\tCtrl+H"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 105, w!("Downloads\tCtrl+J"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 106, w!("Bookmarks\tCtrl+Shift+O"));
-        if !self.profile.is_private {
-            let _ = AppendMenuW(hmenu, MF_STRING, 107, w!("Profiles..."));
         }
-
-        // Workspaces submenu (hidden in Private mode)
-        let mut ws_sub = None;
-        let workspaces = self.tabs.workspaces().to_vec();
-        if !self.profile.is_private {
-            if let Ok(sub) = CreatePopupMenu() {
-                for (i, ws) in workspaces.iter().enumerate() {
-                    let lbl = if ws.id == self.tabs.active_workspace_id() {
-                        format!("✓ {} {}", ws.icon, ws.name)
-                    } else {
-                        format!("   {} {}", ws.icon, ws.name)
-                    };
-                    let wide: Vec<u16> = lbl.encode_utf16().chain(std::iter::once(0)).collect();
-                    let _ = AppendMenuW(
-                        sub,
-                        MF_STRING,
-                        6100 + i,
-                        windows::core::PCWSTR(wide.as_ptr()),
-                    );
-                }
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(sub, MF_STRING, 6001, w!("Create Workspace..."));
-                let _ = AppendMenuW(sub, MF_STRING, 6002, w!("Rename Current Workspace..."));
-                let _ = AppendMenuW(sub, MF_STRING, 6003, w!("Cycle Workspace Color"));
-                if workspaces.len() > 1 {
-                    if let Ok(move_sub) = CreatePopupMenu() {
-                        for (i, ws) in workspaces.iter().enumerate() {
-                            if ws.id != self.tabs.active_workspace_id() {
-                                let wide: Vec<u16> =
-                                    ws.name.encode_utf16().chain(std::iter::once(0)).collect();
-                                let _ = AppendMenuW(
-                                    move_sub,
-                                    MF_STRING,
-                                    6200 + i,
-                                    windows::core::PCWSTR(wide.as_ptr()),
-                                );
-                            }
-                        }
-                        let _ = AppendMenuW(
-                            sub,
-                            windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
-                            move_sub.0 as usize,
-                            w!("Move Active Tab to Workspace"),
-                        );
-                    }
-                    let _ = AppendMenuW(sub, MF_STRING, 6004, w!("Delete Current Workspace..."));
-                }
-                let _ = AppendMenuW(
-                    hmenu,
-                    windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
-                    sub.0 as usize,
-                    w!("Workspaces"),
-                );
-                ws_sub = Some(sub);
-            }
-        }
-
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, 108, w!("Zoom In\tCtrl++"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 109, w!("Zoom Out\tCtrl+-"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 110, w!("Reset Zoom\tCtrl+0"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 111, w!("Find in Page\tCtrl+F"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 112, w!("Print...\tCtrl+P"));
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, 113, w!("Task Manager\tShift+Esc"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 114, w!("Developer Tools\tF12"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 115, w!("Settings\tCtrl+,"));
-        let _ = AppendMenuW(hmenu, MF_STRING, 116, w!("Exit"));
-
         let mut pt = POINT {
-            x: self.chrome_layout.settings_rect.left,
-            y: self.chrome_layout.settings_rect.bottom,
+            x: self.chrome_layout.menu_rect.right,
+            y: self.chrome_layout.menu_rect.bottom,
         };
         let _ = ClientToScreen(self.hwnd, &mut pt);
-        let cmd = TrackPopupMenu(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        let workspaces = self.tabs.workspaces().to_vec();
+        let active_ws = self.tabs.active_workspace_id();
+        if let Ok(win) = BrowserMenuWindow::open(
+            self.hwnd,
             pt.x,
             pt.y,
-            0,
-            self.hwnd,
-            None,
-        );
-        if let Some(sub) = ws_sub {
-            let _ = DestroyMenu(sub);
+            self.palette,
+            workspaces,
+            active_ws,
+            self.profile.is_private,
+        ) {
+            self.menu_win = Some(win);
         }
-        let _ = DestroyMenu(hmenu);
+    }
 
-        match cmd.0 {
+    unsafe fn handle_browser_menu_cmd(&mut self, cmd_id: isize) {
+        let workspaces = self.tabs.workspaces().to_vec();
+        match cmd_id {
             101 => self.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true),
             102 => self.spawn_browser_process(&["--profile", &self.profile.name]),
             103 => self.spawn_browser_process(&["--private"]),
@@ -1994,10 +2034,11 @@ impl BrowserApp {
 
         if vk == 0x75 && !ctrl && !shift && !alt {
             // F6: Cycle keyboard focus between Omnibox and Chrome controls
-            const CYCLE: [ChromeHit; 6] = [
+            const CYCLE: [ChromeHit; 7] = [
                 ChromeHit::Back,
                 ChromeHit::Forward,
                 ChromeHit::ReloadOrStop,
+                ChromeHit::Home,
                 ChromeHit::Bookmark,
                 ChromeHit::TaskManager,
                 ChromeHit::Settings,
@@ -3548,6 +3589,8 @@ pub fn run_browser(
             is_maximized: false,
             settings_win: None,
             shield_win: None,
+            menu_win: None,
+            tooltip_win: TooltipWindow::new(hwnd, palette, dpi).ok(),
             task_manager: None,
             manager_win: None,
             manager_tab: ManagerTab::Bookmarks,
@@ -3994,11 +4037,13 @@ unsafe extern "system" fn wnd_proc(
                     );
                     app.ensure_anim_timer();
                     app.invalidate_chrome_only();
+                    app.schedule_or_hide_tooltip(hit);
                 }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            app.hide_tooltip();
             app.mouse_tracking = false;
             if app.ntp_hover_shortcut.is_some() || app.ntp_hover_frequent.is_some() {
                 app.ntp_hover_shortcut = None;
@@ -4046,6 +4091,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            app.hide_tooltip();
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
 
@@ -4315,6 +4361,13 @@ unsafe extern "system" fn wnd_proc(
                         } else {
                             app.webview.reload(t.id);
                         }
+                    }
+                }
+                ChromeHit::Home => {
+                    if app.tabs.active_tab().is_some() {
+                        app.navigate_active_tab(VELOCE_NEWTAB_URL.to_string());
+                    } else {
+                        app.open_new_tab(VELOCE_NEWTAB_URL.to_string(), true);
                     }
                 }
                 ChromeHit::SiteInfo => {
@@ -4729,6 +4782,9 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     app.invalidate_chrome_only();
                 }
+            } else if wparam.0 == TIMER_TOOLTIP {
+                let _ = KillTimer(hwnd, TIMER_TOOLTIP);
+                app.show_tooltip_now();
             }
             LRESULT(0)
         }
@@ -4879,6 +4935,14 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_SHIELD_CLOSED => {
             app.shield_win = None;
+            LRESULT(0)
+        }
+        WM_APP_MENU_CMD => {
+            app.handle_browser_menu_cmd(wparam.0 as isize);
+            LRESULT(0)
+        }
+        WM_APP_MENU_CLOSED => {
+            app.menu_win = None;
             LRESULT(0)
         }
         WM_APP_FILTER_RULES => {
