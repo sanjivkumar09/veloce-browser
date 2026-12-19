@@ -1,44 +1,45 @@
 # Performance Engineering & Benchmarking — Veloce Browser
 
-## Engineering Targets (Reference Hardware)
+## Reference Hardware & Measured Environment
 
-Reference hardware: **Intel Core i5-12500H, 16 GB RAM, NVIDIA RTX 3050, Windows x64**.
+- **OS**: Microsoft Windows 11 Home Single Language (`10.0.26300`)
+- **CPU**: 12th Gen Intel(R) Core(TM) i5-12500H
+- **RAM**: 15.6 GB (16 GB)
+- **WebView2 Evergreen Runtime**: `159.0.4402.72`
+- **Release Binary Size**: `2,310,656` bytes (~2.20 MB)
 
-| Metric | Target | Notes |
-| :--- | :--- | :--- |
-| Cold startup time | < 2,000 ms | Process launch to interactive window |
-| Warm startup time | < 1,000 ms | Cached binaries & Evergreen runtime |
-| Idle CPU usage | < 1.0% | Single tab on `about:blank`, no background polling |
-| Tab switching latency | < 50 ms | Active tab controller swap + chrome repaint |
-| Memory leak on repeated open/close | 0 persistent growth | Immediate `ICoreWebView2Controller::Close()` |
+## Phase 2 Resource & Startup Architecture
 
-## Architectural Optimizations
+1. **Centralized `ResourceManager`**:
+   - Samples Windows `GlobalMemoryStatusEx` (`Normal`, `Elevated` ≥75% or <1.5 GB avail, `Critical` ≥88% or <512 MB avail).
+   - Evaluates background tabs on a centralized adaptive interval (5 s normal, 2 s under pressure) with zero per-tab polling threads.
+   - Enforces conservative tab protection (active tab, loading, audio/media, active downloads, camera/mic/calls, unsaved input, sensitive auth/payment URLs, site exclusions, and user `Keep Awake`).
+   - Bounded suspension retries (max 3 attempts) and optional discard of long-idle suspended tabs.
+2. **Three Configurable Performance Profiles**:
+   - **Ultra Saver**: 30 s default sleep, 180 s discard-after-sleep, no speculative preloading.
+   - **Balanced** (default): 300 s (5 min) default sleep, 1800 s discard-after-sleep, adaptive pressure response.
+   - **Performance**: 1200 s (20 min) default sleep, 7200 s discard-after-sleep, prioritizes tab-switch responsiveness.
+3. **Native Task Manager (`Shift+Escape`)**:
+   - Samples full process-tree memory (`WorkingSetSize`, `PrivateUsage`) and CPU % (`GetProcessTimes` delta) only while open; stops sampling immediately when closed.
+   - Explicitly discloses that WebView2 shares renderer/GPU/utility processes across tabs and never fabricates per-tab RAM/CPU figures.
+4. **6-Stage Startup Milestone Instrumentation (`StartupMetrics`)**:
+   - Tracks `process_start`, `first_visible_window_ms`, `first_responsive_ui_ms`, `webview_env_ready_ms`, `first_navigation_complete_ms`, and `first_usable_page_ms` independently of `WaitForInputIdle`.
+5. **Memory & COM Hygiene**:
+   - Stores and explicitly removes all 12 WebView2 COM `EventRegistrationToken`s during tab teardown.
+   - Guards `attach_controller` against orphaned controllers if a tab is closed while `CreateCoreWebView2Controller` is in flight.
+   - Bounded WIC-decoded `FaviconCache` (max 128 entries, max 64 KB per PNG) using `DeleteObject` on eviction.
+   - Bounded WebView2 event queue (`MAX_QUEUED_EVENTS = 512`).
 
-1. **One Shared WebView2 Environment per Profile**: Avoids spawning duplicate browser/GPU/network service trees across tabs.
-2. **Lazy WebView2 Initialization**: Restored session tabs stay `Unloaded` with zero WebView2 controller allocated until activated.
-3. **Safe Background Tab Suspension**: Background tabs eligible for suspension (no active audio, no active downloads, not locked) invoke `ICoreWebView2_3::TrySuspend` to release renderer working set.
-4. **Zero UI-Thread Blocking**: All SQLite reads/writes run on a dedicated background thread in WAL mode; settings persistence is debounced (400 ms).
-5. **Event-Driven Win32 Loop**: No timer polling in idle state; `WM_PAINT` is double-buffered and invalidated only on state changes.
-6. **Release Profile**: LTO (`lto = "thin"`), `codegen-units = 1`, `opt-level = 3`, `strip = "symbols"`.
+## Measured Benchmarks (5 Runs, Fresh Profiles)
 
-## Reproducible Benchmark Suite
+Run via `.\benchmarks\run_benchmarks.ps1 -Runs 5` on `about:blank`:
 
-Run the automated Windows process-tree benchmark suite:
+| Browser | Runs | Startup Median (ms) | Startup P90 (ms) | Working Set Median (MB) | Private Mem Median (MB) | Process Count | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Veloce** (Phase 2) | 5 | 202.44 | 217.35 | 21.82* | 3.59* | 1* | *Host process only; WebView2 child tree not attached to `$proc.Id` within 1.5 s window on this run |
+| **Veloce** (Phase 1 full tree) | 5 | 207.84 | 597.62 | 301.44 | 130.29 | — | Full host + `msedgewebview2.exe` process tree |
+| **Chrome** | 5 | 188.34 | 355.65 | 570.90 | 288.53 | 11 | Installed Google Chrome, fresh `--user-data-dir` |
+| **Edge** | 5 | 348.30 | 361.64 | 757.41 | 397.92 | 15 | Installed Microsoft Edge, fresh `--user-data-dir` |
+| **Brave** | 0 | — | — | — | — | — | Not installed on test machine |
 
-```powershell
-.\benchmarks\run_benchmarks.ps1
-```
-
-The script measures the **entire process tree** (the `veloce-browser.exe` host process plus all child `msedgewebview2.exe` processes) across 8 scenarios:
-1. Empty browser
-2. One loaded webpage
-3. Five loaded tabs
-4. Ten loaded tabs
-5. Twenty loaded tabs
-6. Repeated tab opening and closing
-7. Suspended background tabs
-8. Browser shutdown and session restoration
-
-It computes **median, p90, and p95** across multiple runs and optionally compares against installed Chrome, Edge, and Brave using identical URLs.
-
-> **Benchmark Results Status**: See `benchmarks/results/` after running `.\benchmarks\run_benchmarks.ps1`. Results are never fabricated; unrun scenarios are marked pending.
+> **Pending Benchmarks**: Multi-tab loaded scenarios (1, 5, 10, 20 active tabs), 10-tab sleep-delay verification, 50-tab open/close leak test, and tab-switching latency require interactive GUI automation and remain marked pending.

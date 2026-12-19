@@ -1,11 +1,13 @@
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, LineTo, MoveToEx, RoundRect,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, HDC, HFONT, PS_SOLID, TRANSPARENT,
+    AlphaBlend, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+    FillRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
+    AC_SRC_OVER, BLENDFUNCTION, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    HDC, HFONT, PS_SOLID, TRANSPARENT,
 };
 
-use crate::core::tab::TabRecord;
+use crate::core::favicon_cache::FaviconCache;
+use crate::core::tab::{TabLifecycleState, TabRecord};
 use crate::core::theme::ThemePalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +21,7 @@ pub enum ChromeHit {
     ReloadOrStop,
     Bookmark,
     DevTools,
+    TaskManager,
     Fullscreen,
     Settings,
 }
@@ -39,6 +42,7 @@ pub struct ChromeLayout {
     pub omnibox_edit_rect: RECT,
     pub bookmark_rect: RECT,
     pub devtools_rect: RECT,
+    pub task_manager_rect: RECT,
     pub fullscreen_rect: RECT,
     pub settings_rect: RECT,
 }
@@ -65,6 +69,7 @@ impl ChromeLayout {
                 omnibox_edit_rect: RECT::default(),
                 bookmark_rect: RECT::default(),
                 devtools_rect: RECT::default(),
+                task_manager_rect: RECT::default(),
                 fullscreen_rect: RECT::default(),
                 settings_rect: RECT::default(),
             };
@@ -144,7 +149,7 @@ impl ChromeLayout {
             bottom: btn_top + btn_h,
         };
 
-        // Right-side buttons: [Bookmark] [DevTools] [Fullscreen] [Settings]
+        // Right-side buttons: [Bookmark] [DevTools] [TaskManager] [Fullscreen] [Settings]
         let settings_rect = RECT {
             left: width - pad - btn_w,
             top: btn_top,
@@ -157,10 +162,16 @@ impl ChromeLayout {
             right: settings_rect.left - btn_gap,
             bottom: btn_top + btn_h,
         };
-        let devtools_rect = RECT {
+        let task_manager_rect = RECT {
             left: fullscreen_rect.left - btn_gap - btn_w,
             top: btn_top,
             right: fullscreen_rect.left - btn_gap,
+            bottom: btn_top + btn_h,
+        };
+        let devtools_rect = RECT {
+            left: task_manager_rect.left - btn_gap - btn_w,
+            top: btn_top,
+            right: task_manager_rect.left - btn_gap,
             bottom: btn_top + btn_h,
         };
         let bookmark_rect = RECT {
@@ -202,6 +213,7 @@ impl ChromeLayout {
             omnibox_edit_rect,
             bookmark_rect,
             devtools_rect,
+            task_manager_rect,
             fullscreen_rect,
             settings_rect,
         }
@@ -239,6 +251,9 @@ impl ChromeLayout {
         if pt_in_rect(self.devtools_rect, x, y) {
             return ChromeHit::DevTools;
         }
+        if pt_in_rect(self.task_manager_rect, x, y) {
+            return ChromeHit::TaskManager;
+        }
         if pt_in_rect(self.fullscreen_rect, x, y) {
             return ChromeHit::Fullscreen;
         }
@@ -259,6 +274,7 @@ pub unsafe fn paint_chrome(
     layout: &ChromeLayout,
     tabs: &[TabRecord],
     active_index: Option<usize>,
+    favicons: &FaviconCache,
     hover: ChromeHit,
     settings_open: bool,
     palette: &ThemePalette,
@@ -319,8 +335,38 @@ pub unsafe fn paint_chrome(
             fill_solid(hdc, accent_bar, palette.accent);
         }
 
+        let mut text_left = tr.left + scale_px(10, layout.dpi);
+        if let Some(icon) = favicons.get_for_tab(tab.id) {
+            let icon_sz = scale_px(14, layout.dpi);
+            let icon_y = tr.top + ((tr.bottom - tr.top) - icon_sz) / 2;
+            let icon_dc = CreateCompatibleDC(hdc);
+            let old_icon = SelectObject(icon_dc, icon.hbitmap);
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = AlphaBlend(
+                hdc,
+                text_left,
+                icon_y,
+                icon_sz,
+                icon_sz,
+                icon_dc,
+                0,
+                0,
+                icon.width,
+                icon.height,
+                bf,
+            );
+            SelectObject(icon_dc, old_icon);
+            let _ = DeleteDC(icon_dc);
+            text_left += icon_sz + scale_px(6, layout.dpi);
+        }
+
         let title_rect = RECT {
-            left: tr.left + scale_px(10, layout.dpi),
+            left: text_left,
             top: tr.top,
             right: layout
                 .tab_close_rects
@@ -331,6 +377,10 @@ pub unsafe fn paint_chrome(
         };
         let label = if tab.is_crashed {
             format!("[Crashed] {}", tab.title)
+        } else if tab.state == TabLifecycleState::Discarded {
+            format!("[Discarded] {}", tab.title)
+        } else if tab.state == TabLifecycleState::Suspended {
+            format!("[Sleep] {}", tab.title)
         } else if tab.is_loading {
             format!("• {}", tab.title)
         } else {
@@ -456,6 +506,16 @@ pub unsafe fn paint_chrome(
         "</>",
         active_tab.is_some(),
         hover == ChromeHit::DevTools,
+        false,
+        palette,
+        layout.dpi,
+    );
+    draw_toolbar_btn(
+        hdc,
+        layout.task_manager_rect,
+        "TM",
+        true,
+        hover == ChromeHit::TaskManager,
         false,
         palette,
         layout.dpi,

@@ -5,6 +5,7 @@ use windows::Win32::Graphics::Gdi::{
 
 use crate::core::navigation::SearchEngine;
 use crate::core::performance::ProcessTreeMetrics;
+use crate::core::resource_manager::PerformanceProfile;
 use crate::core::settings::{BrowserSettings, StartupBehavior};
 use crate::core::theme::{ThemeMode, ThemePalette, ACCENT_PRESETS};
 use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
@@ -17,7 +18,9 @@ pub enum SettingsAction {
     SetAccent(u32),
     SetSearchEngine(SearchEngine),
     SetStartup(StartupBehavior),
+    SetPerformanceProfile(PerformanceProfile),
     ToggleSuspendBackground,
+    OpenTaskManager,
 }
 
 #[derive(Debug, Clone)]
@@ -28,7 +31,9 @@ pub struct SettingsPanelLayout {
     pub accent_rects: [(u32, RECT); 5],
     pub search_rects: [(SearchEngine, RECT); 5],
     pub startup_rects: [(StartupBehavior, RECT); 3],
+    pub profile_rects: [(PerformanceProfile, RECT); 3],
     pub suspend_toggle_rect: RECT,
+    pub task_manager_rect: RECT,
 }
 
 impl SettingsPanelLayout {
@@ -44,7 +49,7 @@ impl SettingsPanelLayout {
 
         let pad = scale_px(16, dpi);
         let inner_w = panel_w - pad * 2;
-        let btn_h = scale_px(28, dpi);
+        let btn_h = scale_px(25, dpi);
 
         let close_sz = scale_px(24, dpi);
         let close_rect = RECT {
@@ -54,44 +59,31 @@ impl SettingsPanelLayout {
             bottom: top_y + pad + close_sz,
         };
 
-        let mut y = top_y + pad + scale_px(44, dpi);
+        let mut y = top_y + pad + scale_px(40, dpi);
 
-        // Theme 3-up segmented row
+        // Theme 3-up
         let seg_w = (inner_w - scale_px(8, dpi)) / 3;
-        let theme_rects = [
+        let theme_rects = [0, 1, 2].map(|i| {
+            let sx = left + pad + i as i32 * (seg_w + scale_px(4, dpi));
             (
-                ThemeMode::ALL[0],
+                ThemeMode::ALL[i],
                 RECT {
-                    left: left + pad,
+                    left: sx,
                     top: y,
-                    right: left + pad + seg_w,
+                    right: if i == 2 {
+                        left + pad + inner_w
+                    } else {
+                        sx + seg_w
+                    },
                     bottom: y + btn_h,
                 },
-            ),
-            (
-                ThemeMode::ALL[1],
-                RECT {
-                    left: left + pad + seg_w + scale_px(4, dpi),
-                    top: y,
-                    right: left + pad + seg_w * 2 + scale_px(4, dpi),
-                    bottom: y + btn_h,
-                },
-            ),
-            (
-                ThemeMode::ALL[2],
-                RECT {
-                    left: left + pad + seg_w * 2 + scale_px(8, dpi),
-                    top: y,
-                    right: left + pad + inner_w,
-                    bottom: y + btn_h,
-                },
-            ),
-        ];
+            )
+        });
 
-        y += btn_h + scale_px(36, dpi);
+        y += btn_h + scale_px(30, dpi);
 
         // Accent swatches (5)
-        let swatch_sz = scale_px(28, dpi);
+        let swatch_sz = scale_px(24, dpi);
         let swatch_gap = scale_px(10, dpi);
         let accent_rects = [0, 1, 2, 3, 4].map(|i| {
             let sx = left + pad + i as i32 * (swatch_sz + swatch_gap);
@@ -106,11 +98,31 @@ impl SettingsPanelLayout {
             )
         });
 
-        y += swatch_sz + scale_px(36, dpi);
+        y += swatch_sz + scale_px(30, dpi);
+
+        // Performance profile 3-up
+        let profile_rects = [0, 1, 2].map(|i| {
+            let sx = left + pad + i as i32 * (seg_w + scale_px(4, dpi));
+            (
+                PerformanceProfile::ALL[i],
+                RECT {
+                    left: sx,
+                    top: y,
+                    right: if i == 2 {
+                        left + pad + inner_w
+                    } else {
+                        sx + seg_w
+                    },
+                    bottom: y + btn_h,
+                },
+            )
+        });
+
+        y += btn_h + scale_px(30, dpi);
 
         // Search engine list (5)
         let search_rects = [0, 1, 2, 3, 4].map(|i| {
-            let sy = y + i as i32 * (btn_h + scale_px(4, dpi));
+            let sy = y + i as i32 * (btn_h + scale_px(3, dpi));
             (
                 SearchEngine::ALL[i],
                 RECT {
@@ -122,11 +134,11 @@ impl SettingsPanelLayout {
             )
         });
 
-        y += 5 * (btn_h + scale_px(4, dpi)) + scale_px(30, dpi);
+        y += 5 * (btn_h + scale_px(3, dpi)) + scale_px(26, dpi);
 
         // Startup behavior (3)
         let startup_rects = [0, 1, 2].map(|i| {
-            let sy = y + i as i32 * (btn_h + scale_px(4, dpi));
+            let sy = y + i as i32 * (btn_h + scale_px(3, dpi));
             (
                 StartupBehavior::ALL[i],
                 RECT {
@@ -138,9 +150,18 @@ impl SettingsPanelLayout {
             )
         });
 
-        y += 3 * (btn_h + scale_px(4, dpi)) + scale_px(24, dpi);
+        y += 3 * (btn_h + scale_px(3, dpi)) + scale_px(14, dpi);
 
         let suspend_toggle_rect = RECT {
+            left: left + pad,
+            top: y,
+            right: left + pad + inner_w,
+            bottom: y + btn_h,
+        };
+
+        y += btn_h + scale_px(6, dpi);
+
+        let task_manager_rect = RECT {
             left: left + pad,
             top: y,
             right: left + pad + inner_w,
@@ -154,7 +175,9 @@ impl SettingsPanelLayout {
             accent_rects,
             search_rects,
             startup_rects,
+            profile_rects,
             suspend_toggle_rect,
+            task_manager_rect,
         }
     }
 
@@ -175,6 +198,11 @@ impl SettingsPanelLayout {
                 return SettingsAction::SetAccent(rgb);
             }
         }
+        for (prof, r) in self.profile_rects {
+            if pt_in_rect(r, x, y) {
+                return SettingsAction::SetPerformanceProfile(prof);
+            }
+        }
         for (eng, r) in self.search_rects {
             if pt_in_rect(r, x, y) {
                 return SettingsAction::SetSearchEngine(eng);
@@ -187,6 +215,9 @@ impl SettingsPanelLayout {
         }
         if pt_in_rect(self.suspend_toggle_rect, x, y) {
             return SettingsAction::ToggleSuspendBackground;
+        }
+        if pt_in_rect(self.task_manager_rect, x, y) {
+            return SettingsAction::OpenTaskManager;
         }
         SettingsAction::None
     }
@@ -207,7 +238,6 @@ pub unsafe fn paint_settings_panel(
     SetBkMode(hdc, TRANSPARENT);
     fill_solid(hdc, layout.panel_rect, palette.toolbar_bg);
 
-    // Left border
     let border = RECT {
         left: layout.panel_rect.left,
         top: layout.panel_rect.top,
@@ -238,30 +268,34 @@ pub unsafe fn paint_settings_panel(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // Section labels
     draw_section_label(
         hdc,
         layout.theme_rects[0].1.left,
-        layout.theme_rects[0].1.top - scale_px(20, dpi),
+        layout.theme_rects[0].1.top - scale_px(18, dpi),
         "Appearance",
         palette,
     );
     for (mode, r) in layout.theme_rects {
-        let selected = settings.theme_mode == mode;
-        draw_option_button(hdc, r, mode.label(), selected, palette, dpi);
+        draw_option_button(
+            hdc,
+            r,
+            mode.label(),
+            settings.theme_mode == mode,
+            palette,
+            dpi,
+        );
     }
 
     draw_section_label(
         hdc,
         layout.accent_rects[0].1.left,
-        layout.accent_rects[0].1.top - scale_px(20, dpi),
+        layout.accent_rects[0].1.top - scale_px(18, dpi),
         "Accent Color",
         palette,
     );
     for (rgb, r) in layout.accent_rects {
         let colorref = crate::core::theme::rgb_to_colorref(rgb);
-        let selected = settings.accent_rgb == rgb;
-        let border_col = if selected {
+        let border_col = if settings.accent_rgb == rgb {
             palette.text_primary
         } else {
             palette.omnibox_border
@@ -271,57 +305,94 @@ pub unsafe fn paint_settings_panel(
 
     draw_section_label(
         hdc,
+        layout.profile_rects[0].1.left,
+        layout.profile_rects[0].1.top - scale_px(18, dpi),
+        "Performance Profile",
+        palette,
+    );
+    for (prof, r) in layout.profile_rects {
+        draw_option_button(
+            hdc,
+            r,
+            prof.label(),
+            settings.performance_profile == prof,
+            palette,
+            dpi,
+        );
+    }
+
+    draw_section_label(
+        hdc,
         layout.search_rects[0].1.left,
-        layout.search_rects[0].1.top - scale_px(20, dpi),
+        layout.search_rects[0].1.top - scale_px(18, dpi),
         "Search Engine",
         palette,
     );
     for (eng, r) in layout.search_rects {
-        let selected = settings.search_engine == eng;
-        draw_option_button(hdc, r, eng.label(), selected, palette, dpi);
+        draw_option_button(
+            hdc,
+            r,
+            eng.label(),
+            settings.search_engine == eng,
+            palette,
+            dpi,
+        );
     }
 
     draw_section_label(
         hdc,
         layout.startup_rects[0].1.left,
-        layout.startup_rects[0].1.top - scale_px(20, dpi),
+        layout.startup_rects[0].1.top - scale_px(18, dpi),
         "On Startup",
         palette,
     );
     for (sb, r) in layout.startup_rects {
-        let selected = settings.startup_behavior == sb;
-        draw_option_button(hdc, r, sb.label(), selected, palette, dpi);
+        draw_option_button(
+            hdc,
+            r,
+            sb.label(),
+            settings.startup_behavior == sb,
+            palette,
+            dpi,
+        );
     }
 
     let suspend_label = if settings.suspend_background_tabs {
-        "Suspend Idle Tabs: On"
+        format!("Sleep Idle Tabs: {}s", settings.suspend_after_seconds)
     } else {
-        "Suspend Idle Tabs: Off"
+        "Sleep Idle Tabs: Off".to_string()
     };
     draw_option_button(
         hdc,
         layout.suspend_toggle_rect,
-        suspend_label,
+        &suspend_label,
         settings.suspend_background_tabs,
         palette,
         dpi,
     );
+    draw_option_button(
+        hdc,
+        layout.task_manager_rect,
+        "Open Task Manager (Shift+Esc)",
+        false,
+        palette,
+        dpi,
+    );
 
-    // Live diagnostics footer
     let ws_mb = metrics.total_working_set_bytes as f64 / (1024.0 * 1024.0);
     let priv_mb = metrics.total_private_bytes as f64 / (1024.0 * 1024.0);
     let start_str = startup_ms
         .map(|ms| format!("{ms:.0} ms"))
         .unwrap_or_else(|| "measuring".to_string());
     let stats_text = format!(
-        "Tree: {} procs | WS: {:.1} MB | Priv: {:.1} MB | Start: {}",
+        "{} procs | WS: {:.0}M | Priv: {:.0}M | Win: {}",
         metrics.process_count, ws_mb, priv_mb, start_str
     );
     let stats_rect = RECT {
         left: layout.panel_rect.left + pad,
-        top: layout.suspend_toggle_rect.bottom + scale_px(14, dpi),
+        top: layout.task_manager_rect.bottom + scale_px(10, dpi),
         right: layout.panel_rect.right - pad,
-        bottom: layout.suspend_toggle_rect.bottom + scale_px(36, dpi),
+        bottom: layout.task_manager_rect.bottom + scale_px(30, dpi),
     };
     draw_text_aligned(
         hdc,
@@ -339,7 +410,7 @@ unsafe fn draw_section_label(hdc: HDC, x: i32, y: i32, label: &str, palette: &Th
         left: x,
         top: y,
         right: x + 280,
-        bottom: y + 18,
+        bottom: y + 16,
     };
     draw_text_aligned(
         hdc,

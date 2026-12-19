@@ -24,6 +24,8 @@ src/
 ├── main.rs                  # Entry point, single-instance/startup timing, Win32 message loop
 ├── core/
 │   ├── tab.rs               # Tab state machine (Unloaded..Closed), lifecycle eligibility rules
+│   ├── resource_manager.rs  # Centralized ResourceManager, memory pressure, performance profiles
+│   ├── favicon_cache.rs     # Bounded LRU WIC-decoded favicon cache (128 entries, 64 KB cap)
 │   ├── navigation.rs        # URL validation, search-query detection, URI safety filter
 │   ├── session.rs           # Session snapshot & lazy-restoration model
 │   ├── profile.rs           # Profile directory isolation & paths

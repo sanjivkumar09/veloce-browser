@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::navigation::SearchEngine;
+use crate::core::resource_manager::PerformanceProfile;
 use crate::core::theme::{ThemeMode, ACCENT_PRESETS};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -39,8 +40,10 @@ pub struct BrowserSettings {
     pub search_engine: SearchEngine,
     pub startup_behavior: StartupBehavior,
     pub homepage: String,
+    pub performance_profile: PerformanceProfile,
     pub suspend_background_tabs: bool,
     pub suspend_after_seconds: u64,
+    pub site_exclusions: Vec<String>,
 }
 
 impl Default for BrowserSettings {
@@ -52,8 +55,10 @@ impl Default for BrowserSettings {
             search_engine: SearchEngine::DuckDuckGo,
             startup_behavior: StartupBehavior::NewTab,
             homepage: "https://duckduckgo.com".to_string(),
+            performance_profile: PerformanceProfile::Balanced,
             suspend_background_tabs: true,
-            suspend_after_seconds: 300,
+            suspend_after_seconds: PerformanceProfile::Balanced.default_sleep_seconds(),
+            site_exclusions: Vec::new(),
         }
     }
 }

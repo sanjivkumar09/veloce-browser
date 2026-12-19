@@ -17,18 +17,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowLongPtrW, GetWindowPlacement,
-    LoadCursorW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HWND_TOP,
-    IDC_ARROW, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_APP, WM_CLOSE,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA,
+    GWL_STYLE, HWND_TOP, IDC_ARROW, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT,
+    WM_APP, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use crate::core::diagnostics::CrashRecoveryGuard;
+use crate::core::favicon_cache::FaviconCache;
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
-use crate::core::performance::{sample_process_tree, ProcessTreeMetrics, StartupMetrics};
+use crate::core::performance::{CpuSampler, ProcessTreeMetrics, StartupMetrics};
 use crate::core::profile::ProfilePaths;
+use crate::core::resource_manager::{query_system_memory, ResourceManager, TabResourceAction};
 use crate::core::session::SessionSnapshot;
 use crate::core::settings::{BrowserSettings, DebouncedSettings, StartupBehavior};
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
@@ -38,6 +40,10 @@ use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
 use crate::ui::settings_panel::{paint_settings_panel, SettingsAction, SettingsPanelLayout};
+use crate::ui::task_manager::{
+    TaskManagerRow, TaskManagerSnapshot, TaskManagerWindow, TmAction, WM_APP_TM_CLOSED,
+    WM_APP_TM_COMMAND, WM_APP_TM_REFRESH,
+};
 
 const TIMER_LIFECYCLE: usize = 1;
 const WM_APP_INIT_COMPLETE: u32 = WM_APP + 10;
@@ -49,11 +55,15 @@ pub struct BrowserApp {
     settings: DebouncedSettings,
     palette: ThemePalette,
     tabs: TabManager,
+    resource_mgr: ResourceManager,
+    favicons: FaviconCache,
     webview: WebView2Host,
     omnibox: Omnibox,
     chrome_layout: ChromeLayout,
     settings_open: bool,
     settings_layout: Option<SettingsPanelLayout>,
+    task_manager: Option<TaskManagerWindow>,
+    cpu_sampler: CpuSampler,
     hover: ChromeHit,
     dragging_tab: Option<usize>,
     fullscreen: bool,
@@ -170,11 +180,14 @@ impl BrowserApp {
         };
         if let Some(tab) = self.tabs.get_mut(tab_id) {
             if tab.state == TabLifecycleState::Restoring {
-                self.webview.resume(tab_id);
+                if self.webview.has_controller(tab_id) {
+                    self.webview.resume(tab_id);
+                }
                 tab.state = TabLifecycleState::Active;
             }
             let url = tab.url.clone();
             if self.webview.has_environment() && !self.webview.has_controller(tab_id) {
+                tab.state = TabLifecycleState::Loading;
                 self.webview.ensure_tab_controller(tab_id, url);
             }
         }
@@ -201,6 +214,8 @@ impl BrowserApp {
             return;
         };
         self.webview.close_tab(closed.id);
+        self.resource_mgr.remove_tab(closed.id);
+        self.favicons.remove_tab(closed.id);
         if self.tabs.tabs().is_empty() {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 self.hwnd,
@@ -228,6 +243,44 @@ impl BrowserApp {
         }
         self.relayout();
         self.sync_omnibox_and_title();
+    }
+
+    unsafe fn discard_tab_by_id(&mut self, tab_id: TabId) {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return;
+        };
+        if self
+            .resource_mgr
+            .protection_reason(tab, &self.settings.current.site_exclusions)
+            .is_some()
+        {
+            return;
+        }
+        self.webview.close_tab(tab_id);
+        if let Some(t) = self.tabs.get_mut(tab_id) {
+            t.state = TabLifecycleState::Discarded;
+            t.is_loading = false;
+        }
+        let _ = InvalidateRect(self.hwnd, None, false);
+    }
+
+    unsafe fn suspend_tab_by_id(&mut self, tab_id: TabId) {
+        let Some(tab) = self.tabs.get(tab_id) else {
+            return;
+        };
+        if self
+            .resource_mgr
+            .protection_reason(tab, &self.settings.current.site_exclusions)
+            .is_some()
+        {
+            return;
+        }
+        if self.webview.try_suspend(tab_id) {
+            if let Some(t) = self.tabs.get_mut(tab_id) {
+                t.state = TabLifecycleState::Suspended;
+            }
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
     }
 
     unsafe fn submit_omnibox(&mut self) {
@@ -308,11 +361,68 @@ impl BrowserApp {
         self.relayout();
     }
 
+    fn build_task_manager_snapshot(&mut self) -> TaskManagerSnapshot {
+        let metrics = self.cpu_sampler.sample();
+        self.cached_process_metrics = metrics;
+        let sys_mem = query_system_memory();
+        let now = now_ms();
+
+        let rows = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| {
+                let reason = self
+                    .resource_mgr
+                    .protection_reason(t, &self.settings.current.site_exclusions);
+                let idle_s = now.saturating_sub(t.last_active_ms) / 1000;
+                let last_active_str = if t.state == TabLifecycleState::Active {
+                    "now".to_string()
+                } else if idle_s < 60 {
+                    format!("{idle_s}s")
+                } else {
+                    format!("{}m", idle_s / 60)
+                };
+                TaskManagerRow {
+                    id: t.id,
+                    title: t.title.clone(),
+                    domain: t.domain(),
+                    state: t.state_label().to_string(),
+                    last_active_str,
+                    protection_str: reason
+                        .map(|r| r.label().to_string())
+                        .unwrap_or_else(|| "Eligible".to_string()),
+                }
+            })
+            .collect();
+
+        TaskManagerSnapshot {
+            metrics,
+            sys_mem,
+            rows,
+        }
+    }
+
+    unsafe fn open_or_focus_task_manager(&mut self) {
+        if let Some(ref tm) = self.task_manager {
+            let _ = SetForegroundWindow(tm.hwnd());
+            return;
+        }
+        let snap = self.build_task_manager_snapshot();
+        if let Ok(tm) = TaskManagerWindow::open(self.hwnd, snap, self.palette, self.font) {
+            self.task_manager = Some(tm);
+        }
+    }
+
     unsafe fn handle_shortcut(&mut self, vk: u16) -> bool {
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
 
+        if shift && vk == VK_ESCAPE.0 {
+            self.open_or_focus_task_manager();
+            return true;
+        }
         if vk == VK_F11.0 {
             self.toggle_fullscreen();
             return true;
@@ -413,16 +523,20 @@ impl BrowserApp {
                 BrowserEvent::ControllerReady { tab_id, controller } => {
                     let bounds = self.web_bounds();
                     let visible = self.tabs.active_tab().map(|t| t.id) == Some(tab_id);
-                    self.webview
-                        .attach_controller(tab_id, controller, bounds, visible);
-                    if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        tab.state = if visible {
-                            TabLifecycleState::Active
-                        } else {
-                            TabLifecycleState::Background
-                        };
+                    if self
+                        .webview
+                        .attach_controller(tab_id, controller, bounds, visible)
+                        .is_some()
+                    {
+                        if let Some(tab) = self.tabs.get_mut(tab_id) {
+                            tab.state = if visible {
+                                TabLifecycleState::Active
+                            } else {
+                                TabLifecycleState::Background
+                            };
+                        }
+                        needs_paint = true;
                     }
-                    needs_paint = true;
                 }
                 BrowserEvent::NavigationStarting { tab_id, uri } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -455,8 +569,12 @@ impl BrowserApp {
                     needs_paint = true;
                 }
                 BrowserEvent::NavigationCompleted { tab_id, is_success } => {
-                    if self.startup_metrics.first_page_usable_ms.is_none() {
-                        self.startup_metrics.first_page_usable_ms =
+                    if self.startup_metrics.first_navigation_complete_ms.is_none() {
+                        self.startup_metrics.first_navigation_complete_ms =
+                            Some(self.startup_metrics.elapsed_ms());
+                    }
+                    if is_success && self.startup_metrics.first_usable_page_ms.is_none() {
+                        self.startup_metrics.first_usable_page_ms =
                             Some(self.startup_metrics.elapsed_ms());
                     }
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -484,7 +602,15 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
-                BrowserEvent::FaviconChanged { .. } => {
+                BrowserEvent::FaviconBytes {
+                    tab_id,
+                    uri,
+                    png_bytes,
+                } => {
+                    if !self.favicons.has_uri(&uri) {
+                        self.favicons.insert_png_bytes(uri.clone(), &png_bytes);
+                    }
+                    self.favicons.set_tab_favicon_uri(tab_id, uri);
                     needs_paint = true;
                 }
                 BrowserEvent::NewWindowRequested { uri } => {
@@ -511,6 +637,17 @@ impl BrowserApp {
                 } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         tab.active_downloads = tab.active_downloads.saturating_add(1);
+                    }
+                }
+                BrowserEvent::SuspendResult { tab_id, succeeded } => {
+                    self.resource_mgr.record_suspend_attempt(tab_id, succeeded);
+                    if succeeded {
+                        if let Some(tab) = self.tabs.get_mut(tab_id) {
+                            if tab.state == TabLifecycleState::Background {
+                                tab.state = TabLifecycleState::Suspended;
+                            }
+                        }
+                        needs_paint = true;
                     }
                 }
             }
@@ -542,25 +679,34 @@ impl BrowserApp {
         }
 
         if self.settings.current.suspend_background_tabs {
-            let threshold_ms = self.settings.current.suspend_after_seconds * 1000;
-            let to_suspend: Vec<TabId> = self
-                .tabs
-                .tabs()
-                .iter()
-                .filter(|t| t.is_eligible_for_suspension(now, threshold_ms))
-                .map(|t| t.id)
-                .collect();
-            for id in to_suspend {
-                if self.webview.try_suspend(id) {
-                    if let Some(tab) = self.tabs.get_mut(id) {
-                        tab.state = TabLifecycleState::Suspended;
+            let sys_mem = query_system_memory();
+            if self.resource_mgr.should_evaluate(now, sys_mem.pressure) {
+                let mut actions: Vec<(TabId, TabResourceAction)> = Vec::new();
+                for tab in self.tabs.tabs() {
+                    let act = self.resource_mgr.evaluate_tab(
+                        tab,
+                        now,
+                        self.settings.current.performance_profile,
+                        Some(self.settings.current.suspend_after_seconds),
+                        sys_mem.pressure,
+                        &self.settings.current.site_exclusions,
+                    );
+                    if matches!(act, TabResourceAction::Suspend | TabResourceAction::Discard) {
+                        actions.push((tab.id, act));
+                    }
+                }
+                for (id, act) in actions {
+                    match act {
+                        TabResourceAction::Suspend => self.suspend_tab_by_id(id),
+                        TabResourceAction::Discard => self.discard_tab_by_id(id),
+                        TabResourceAction::KeepRunning(_) => {}
                     }
                 }
             }
         }
 
         if self.settings_open {
-            self.cached_process_metrics = sample_process_tree();
+            self.cached_process_metrics = self.cpu_sampler.sample();
             let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
@@ -611,7 +757,6 @@ pub fn run_browser(
         let mut tabs = TabManager::new();
         let now = now_ms();
 
-        // Populate initial tabs based on StartupBehavior
         match initial_settings.startup_behavior {
             StartupBehavior::RestoreSession if !initial_session.tabs.is_empty() => {
                 for (i, st) in initial_session.tabs.iter().enumerate() {
@@ -642,11 +787,15 @@ pub fn run_browser(
             settings: DebouncedSettings::new(initial_settings, 400),
             palette,
             tabs,
+            resource_mgr: ResourceManager::new(),
+            favicons: FaviconCache::new(),
             webview,
             omnibox,
             chrome_layout: ChromeLayout::compute(1280, dpi, 1, false),
             settings_open: false,
             settings_layout: None,
+            task_manager: None,
+            cpu_sampler: CpuSampler::new(),
             hover: ChromeHit::None,
             dragging_tab: None,
             fullscreen: false,
@@ -661,7 +810,6 @@ pub fn run_browser(
             cached_process_metrics: ProcessTreeMetrics::default(),
         });
 
-        app.startup_metrics.window_ready_ms = Some(app.startup_metrics.elapsed_ms());
         app.apply_dwm_theme();
         app.relayout();
         app.sync_omnibox_and_title();
@@ -669,6 +817,12 @@ pub fn run_browser(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
         let _ = SetTimer(hwnd, TIMER_LIFECYCLE, 1000, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp;
+        if !ptr.is_null() {
+            (*ptr).startup_metrics.first_visible_window_ms =
+                Some((*ptr).startup_metrics.elapsed_ms());
+        }
 
         let mut msg = Default::default();
         while windows::Win32::UI::WindowsAndMessaging::GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -702,6 +856,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            if app.startup_metrics.first_responsive_ui_ms.is_none() {
+                app.startup_metrics.first_responsive_ui_ms = Some(app.startup_metrics.elapsed_ms());
+            }
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
@@ -718,6 +875,7 @@ unsafe extern "system" fn wnd_proc(
                 &app.chrome_layout,
                 app.tabs.tabs(),
                 app.tabs.active_index(),
+                &app.favicons,
                 app.hover,
                 app.settings_open,
                 &app.palette,
@@ -730,7 +888,7 @@ unsafe extern "system" fn wnd_proc(
                     s_layout,
                     &app.settings.current,
                     app.cached_process_metrics,
-                    app.startup_metrics.window_ready_ms,
+                    app.startup_metrics.first_visible_window_ms,
                     &app.palette,
                     app.font,
                     app.dpi,
@@ -798,6 +956,12 @@ unsafe extern "system" fn wnd_proc(
                         app.apply_settings_change();
                         return LRESULT(0);
                     }
+                    SettingsAction::SetPerformanceProfile(prof) => {
+                        app.settings.current.performance_profile = prof;
+                        app.settings.current.suspend_after_seconds = prof.default_sleep_seconds();
+                        app.apply_settings_change();
+                        return LRESULT(0);
+                    }
                     SettingsAction::SetSearchEngine(eng) => {
                         app.settings.current.search_engine = eng;
                         app.apply_settings_change();
@@ -812,6 +976,10 @@ unsafe extern "system" fn wnd_proc(
                         app.settings.current.suspend_background_tabs =
                             !app.settings.current.suspend_background_tabs;
                         app.apply_settings_change();
+                        return LRESULT(0);
+                    }
+                    SettingsAction::OpenTaskManager => {
+                        app.open_or_focus_task_manager();
                         return LRESULT(0);
                     }
                     SettingsAction::None => {}
@@ -858,11 +1026,12 @@ unsafe extern "system" fn wnd_proc(
                         app.webview.open_devtools(t.id);
                     }
                 }
+                ChromeHit::TaskManager => app.open_or_focus_task_manager(),
                 ChromeHit::Fullscreen => app.toggle_fullscreen(),
                 ChromeHit::Settings => {
                     app.settings_open = !app.settings_open;
                     if app.settings_open {
-                        app.cached_process_metrics = sample_process_tree();
+                        app.cached_process_metrics = app.cpu_sampler.sample();
                     }
                     app.relayout();
                 }
@@ -937,8 +1106,54 @@ unsafe extern "system" fn wnd_proc(
             app.sync_omnibox_and_title();
             LRESULT(0)
         }
+        WM_APP_TM_REFRESH => {
+            let snap = app.build_task_manager_snapshot();
+            let pal = app.palette;
+            if let Some(ref tm) = app.task_manager {
+                tm.update_snapshot(snap, pal);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TM_COMMAND => {
+            let tab_id = TabId(lparam.0 as u64);
+            match wparam.0 {
+                x if x == TmAction::Activate as usize => {
+                    if let Some(idx) = app.tabs.index_of(tab_id) {
+                        app.activate_tab(idx);
+                        let _ = SetForegroundWindow(app.hwnd);
+                    }
+                }
+                x if x == TmAction::Suspend as usize => app.suspend_tab_by_id(tab_id),
+                x if x == TmAction::Discard as usize => app.discard_tab_by_id(tab_id),
+                x if x == TmAction::ToggleKeepAwake as usize => {
+                    let kept = app.resource_mgr.toggle_keep_awake(tab_id);
+                    if let Some(t) = app.tabs.get_mut(tab_id) {
+                        t.user_protected = kept;
+                    }
+                }
+                x if x == TmAction::CloseTab as usize => {
+                    if let Some(idx) = app.tabs.index_of(tab_id) {
+                        app.close_tab_at(idx);
+                    }
+                }
+                _ => {}
+            }
+            let snap = app.build_task_manager_snapshot();
+            let pal = app.palette;
+            if let Some(ref tm) = app.task_manager {
+                tm.update_snapshot(snap, pal);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TM_CLOSED => {
+            app.task_manager = None;
+            LRESULT(0)
+        }
         WM_APP_INIT_COMPLETE => LRESULT(0),
         WM_CLOSE => {
+            if let Some(tm) = app.task_manager.take() {
+                tm.close();
+            }
             let snapshot = SessionSnapshot::from_tab_manager(&app.tabs);
             app.storage.save_session_async(snapshot);
             if let Some(updated) = app.settings.take_if_ready(now_ms(), true) {

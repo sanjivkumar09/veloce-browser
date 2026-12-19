@@ -36,6 +36,7 @@ pub struct TabRecord {
     pub active_downloads: u32,
     pub has_unsaved_input: bool,
     pub has_active_call_or_capture: bool,
+    pub user_protected: bool,
     pub last_active_ms: u64,
 }
 
@@ -58,11 +59,39 @@ impl TabRecord {
             active_downloads: 0,
             has_unsaved_input: false,
             has_active_call_or_capture: false,
+            user_protected: false,
             last_active_ms: now_ms,
         }
     }
 
+    pub fn domain(&self) -> String {
+        url::Url::parse(&self.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| {
+                if self.url == "about:blank" {
+                    "about:blank".to_string()
+                } else {
+                    "-".to_string()
+                }
+            })
+    }
+
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            TabLifecycleState::Unloaded => "Unloaded",
+            TabLifecycleState::Loading => "Loading",
+            TabLifecycleState::Active => "Active",
+            TabLifecycleState::Background => "Background",
+            TabLifecycleState::Suspended => "Suspended",
+            TabLifecycleState::Discarded => "Discarded",
+            TabLifecycleState::Restoring => "Restoring",
+            TabLifecycleState::Closed => "Closed",
+        }
+    }
+
     /// Returns true only when it is provably safe to suspend this background tab.
+    #[cfg(test)]
     pub fn is_eligible_for_suspension(&self, now_ms: u64, idle_threshold_ms: u64) -> bool {
         if self.state != TabLifecycleState::Background {
             return false;

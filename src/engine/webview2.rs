@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_8,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
-    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
-    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    ICoreWebView2Environment, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND,
+    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
@@ -17,13 +17,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    DownloadStartingEventHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    DownloadStartingEventHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, TrySuspendCompletedHandler,
 };
 use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::Com::IStream;
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -33,6 +35,7 @@ use crate::core::permissions::{PermissionDecision, PermissionKind, PermissionsMa
 use crate::core::tab::TabId;
 
 pub const WM_APP_BROWSER_EVENT: u32 = 0x8001;
+const MAX_QUEUED_EVENTS: usize = 512;
 
 #[derive(Debug)]
 pub enum BrowserEvent {
@@ -62,9 +65,10 @@ pub enum BrowserEvent {
         tab_id: TabId,
         title: String,
     },
-    FaviconChanged {
-        _tab_id: TabId,
-        _favicon_uri: String,
+    FaviconBytes {
+        tab_id: TabId,
+        uri: String,
+        png_bytes: Vec<u8>,
     },
     NewWindowRequested {
         uri: String,
@@ -83,11 +87,82 @@ pub enum BrowserEvent {
         tab_id: TabId,
         _filename: String,
     },
+    SuspendResult {
+        tab_id: TabId,
+        succeeded: bool,
+    },
+}
+
+#[derive(Default)]
+struct EventTokens {
+    nav_starting: Option<EventRegistrationToken>,
+    source_changed: Option<EventRegistrationToken>,
+    history_changed: Option<EventRegistrationToken>,
+    nav_completed: Option<EventRegistrationToken>,
+    title_changed: Option<EventRegistrationToken>,
+    new_window: Option<EventRegistrationToken>,
+    process_failed: Option<EventRegistrationToken>,
+    permission_requested: Option<EventRegistrationToken>,
+    accel_key: Option<EventRegistrationToken>,
+    audible_changed: Option<EventRegistrationToken>,
+    favicon_changed: Option<EventRegistrationToken>,
+    download_starting: Option<EventRegistrationToken>,
 }
 
 pub struct TabController {
     pub controller: ICoreWebView2Controller,
     pub webview: ICoreWebView2,
+    tokens: EventTokens,
+}
+
+impl TabController {
+    fn teardown(self) {
+        unsafe {
+            if let Some(t) = self.tokens.nav_starting {
+                let _ = self.webview.remove_NavigationStarting(t);
+            }
+            if let Some(t) = self.tokens.source_changed {
+                let _ = self.webview.remove_SourceChanged(t);
+            }
+            if let Some(t) = self.tokens.history_changed {
+                let _ = self.webview.remove_HistoryChanged(t);
+            }
+            if let Some(t) = self.tokens.nav_completed {
+                let _ = self.webview.remove_NavigationCompleted(t);
+            }
+            if let Some(t) = self.tokens.title_changed {
+                let _ = self.webview.remove_DocumentTitleChanged(t);
+            }
+            if let Some(t) = self.tokens.new_window {
+                let _ = self.webview.remove_NewWindowRequested(t);
+            }
+            if let Some(t) = self.tokens.process_failed {
+                let _ = self.webview.remove_ProcessFailed(t);
+            }
+            if let Some(t) = self.tokens.permission_requested {
+                let _ = self.webview.remove_PermissionRequested(t);
+            }
+            if let Some(t) = self.tokens.accel_key {
+                let _ = self.controller.remove_AcceleratorKeyPressed(t);
+            }
+            if let Some(t) = self.tokens.audible_changed {
+                if let Ok(wv8) = self.webview.cast::<ICoreWebView2_8>() {
+                    let _ = wv8.remove_IsDocumentPlayingAudioChanged(t);
+                }
+            }
+            if let Some(t) = self.tokens.favicon_changed {
+                if let Ok(wv15) = self.webview.cast::<ICoreWebView2_15>() {
+                    let _ = wv15.remove_FaviconChanged(t);
+                }
+            }
+            if let Some(t) = self.tokens.download_starting {
+                if let Ok(wv4) = self.webview.cast::<ICoreWebView2_4>() {
+                    let _ = wv4.remove_DownloadStarting(t);
+                }
+            }
+            let _ = self.controller.Close();
+        }
+    }
 }
 
 pub struct WebView2Host {
@@ -191,9 +266,19 @@ impl WebView2Host {
         bounds: RECT,
         visible: bool,
     ) -> Option<String> {
-        let initial_url = self.pending_tabs.remove(&tab_id);
+        // Guard against orphaned controllers if the tab was closed while creation was in flight.
+        let Some(initial_url) = self.pending_tabs.remove(&tab_id) else {
+            unsafe {
+                let _ = controller.Close();
+            }
+            return None;
+        };
+
         let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
-            return initial_url;
+            unsafe {
+                let _ = controller.Close();
+            }
+            return Some(initial_url);
         };
 
         unsafe {
@@ -209,14 +294,12 @@ impl WebView2Host {
             }
         }
 
-        self.subscribe_events(tab_id, &controller, &webview);
+        let tokens = self.subscribe_events(tab_id, &controller, &webview);
 
-        if let Some(ref url) = initial_url {
-            if is_safe_navigation_uri(url) {
-                let hurl = HSTRING::from(url.as_str());
-                unsafe {
-                    let _ = webview.Navigate(&hurl);
-                }
+        if is_safe_navigation_uri(&initial_url) {
+            let hurl = HSTRING::from(initial_url.as_str());
+            unsafe {
+                let _ = webview.Navigate(&hurl);
             }
         }
 
@@ -225,9 +308,10 @@ impl WebView2Host {
             TabController {
                 controller,
                 webview,
+                tokens,
             },
         );
-        initial_url
+        Some(initial_url)
     }
 
     fn subscribe_events(
@@ -235,10 +319,11 @@ impl WebView2Host {
         tab_id: TabId,
         controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
-    ) {
+    ) -> EventTokens {
         let hwnd = self.hwnd;
+        let mut tokens = EventTokens::default();
 
-        // NavigationStarting: validate URI before loading
+        // NavigationStarting
         {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
@@ -262,8 +347,8 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_NavigationStarting(&handler, &mut token);
+            if unsafe { webview.add_NavigationStarting(&handler, &mut token) }.is_ok() {
+                tokens.nav_starting = Some(token);
             }
         }
 
@@ -281,8 +366,8 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_SourceChanged(&handler, &mut token);
+            if unsafe { webview.add_SourceChanged(&handler, &mut token) }.is_ok() {
+                tokens.source_changed = Some(token);
             }
         }
 
@@ -310,8 +395,8 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_HistoryChanged(&handler, &mut token);
+            if unsafe { webview.add_HistoryChanged(&handler, &mut token) }.is_ok() {
+                tokens.history_changed = Some(token);
             }
         }
 
@@ -333,8 +418,8 @@ impl WebView2Host {
                 );
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_NavigationCompleted(&handler, &mut token);
+            if unsafe { webview.add_NavigationCompleted(&handler, &mut token) }.is_ok() {
+                tokens.nav_completed = Some(token);
             }
         }
 
@@ -356,36 +441,40 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_DocumentTitleChanged(&handler, &mut token);
+            if unsafe { webview.add_DocumentTitleChanged(&handler, &mut token) }.is_ok() {
+                tokens.title_changed = Some(token);
             }
         }
 
-        // NewWindowRequested -> open in a new browser tab instead of an unmanaged popup
+        // NewWindowRequested (user-initiated safe URLs open in a new tab)
         {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
             let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut uri_ptr = PWSTR::null();
+                    let mut user_initiated = BOOL(0);
+                    unsafe {
+                        let _ = args.IsUserInitiated(&mut user_initiated);
+                    }
                     if unsafe { args.Uri(&mut uri_ptr) }.is_ok() {
                         let uri = take_pwstr(uri_ptr);
                         unsafe {
                             let _ = args.SetHandled(true);
                         }
-                        if is_safe_navigation_uri(&uri) {
+                        if user_initiated.as_bool() && is_safe_navigation_uri(&uri) {
                             push_event(&events, hwnd, BrowserEvent::NewWindowRequested { uri });
                         }
                     }
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_NewWindowRequested(&handler, &mut token);
+            if unsafe { webview.add_NewWindowRequested(&handler, &mut token) }.is_ok() {
+                tokens.new_window = Some(token);
             }
         }
 
-        // ProcessFailed -> isolate renderer crash to the affected tab
+        // ProcessFailed
         {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
@@ -393,12 +482,12 @@ impl WebView2Host {
                 push_event(&events, hwnd, BrowserEvent::ProcessFailed { tab_id });
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_ProcessFailed(&handler, &mut token);
+            if unsafe { webview.add_ProcessFailed(&handler, &mut token) }.is_ok() {
+                tokens.process_failed = Some(token);
             }
         }
 
-        // PermissionRequested -> enforce PermissionsManager policy
+        // PermissionRequested
         {
             let mut token = EventRegistrationToken::default();
             let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -422,12 +511,12 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = webview.add_PermissionRequested(&handler, &mut token);
+            if unsafe { webview.add_PermissionRequested(&handler, &mut token) }.is_ok() {
+                tokens.permission_requested = Some(token);
             }
         }
 
-        // AcceleratorKeyPressed -> forward browser shortcuts when WebView2 has focus
+        // AcceleratorKeyPressed
         {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
@@ -435,11 +524,9 @@ impl WebView2Host {
                 if let Some(args) = args {
                     let mut kind = Default::default();
                     let mut key = 0u32;
-                    let mut lparam = 0i32;
                     unsafe {
                         let _ = args.KeyEventKind(&mut kind);
                         let _ = args.VirtualKey(&mut key);
-                        let _ = args.KeyEventLParam(&mut lparam);
                     }
                     if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
                         || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
@@ -453,8 +540,8 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+            if unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }.is_ok() {
+                tokens.accel_key = Some(token);
             }
         }
 
@@ -479,12 +566,12 @@ impl WebView2Host {
                     }
                     Ok(())
                 }));
-            unsafe {
-                let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+            if unsafe { wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token) }.is_ok() {
+                tokens.audible_changed = Some(token);
             }
         }
 
-        // FaviconChanged (ICoreWebView2_15)
+        // FaviconChanged (ICoreWebView2_15) -> fetch PNG bytes from WebView2 cache without extra network requests
         if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
@@ -493,27 +580,46 @@ impl WebView2Host {
                     let mut uri_ptr = PWSTR::null();
                     if unsafe { wv.FaviconUri(&mut uri_ptr) }.is_ok() {
                         let favicon_uri = take_pwstr(uri_ptr);
-                        push_event(
-                            &events,
-                            hwnd,
-                            BrowserEvent::FaviconChanged {
-                                _tab_id: tab_id,
-                                _favicon_uri: favicon_uri,
-                            },
-                        );
+                        if !favicon_uri.is_empty() {
+                            let ev_clone = Arc::clone(&events);
+                            let get_handler =
+                                GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+                                    if hr.is_ok() {
+                                        if let Some(st) = stream {
+                                            let bytes = read_istream_bounded(&st, 64 * 1024);
+                                            if !bytes.is_empty() {
+                                                push_event(
+                                                    &ev_clone,
+                                                    hwnd,
+                                                    BrowserEvent::FaviconBytes {
+                                                        tab_id,
+                                                        uri: favicon_uri.clone(),
+                                                        png_bytes: bytes,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }));
+                            unsafe {
+                                let _ = wv.GetFavicon(
+                                    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                                    &get_handler,
+                                );
+                            }
+                        }
                     }
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = wv15.add_FaviconChanged(&handler, &mut token);
+            if unsafe { wv15.add_FaviconChanged(&handler, &mut token) }.is_ok() {
+                tokens.favicon_changed = Some(token);
             }
         }
 
-        // DownloadStarting (ICoreWebView2_4+)
-        if let Ok(wv4) =
-            webview.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4>()
-        {
+        // DownloadStarting (ICoreWebView2_4)
+        if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
             let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
@@ -534,10 +640,12 @@ impl WebView2Host {
                 }
                 Ok(())
             }));
-            unsafe {
-                let _ = wv4.add_DownloadStarting(&handler, &mut token);
+            if unsafe { wv4.add_DownloadStarting(&handler, &mut token) }.is_ok() {
+                tokens.download_starting = Some(token);
             }
         }
+
+        tokens
     }
 
     pub fn navigate(&self, tab_id: TabId, url: &str) {
@@ -597,7 +705,20 @@ impl WebView2Host {
             return false;
         };
         if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
-            let handler = webview2_com::TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let events = Arc::clone(&self.events);
+            let hwnd = self.hwnd;
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
+                let ok = hr.is_ok() && is_successful;
+                push_event(
+                    &events,
+                    hwnd,
+                    BrowserEvent::SuspendResult {
+                        tab_id,
+                        succeeded: ok,
+                    },
+                );
+                Ok(())
+            }));
             unsafe {
                 return wv3.TrySuspend(&handler).is_ok();
             }
@@ -631,24 +752,41 @@ impl WebView2Host {
     pub fn close_tab(&mut self, tab_id: TabId) {
         self.pending_tabs.remove(&tab_id);
         if let Some(tc) = self.controllers.remove(&tab_id) {
-            unsafe {
-                let _ = tc.controller.Close();
-            }
+            tc.teardown();
         }
     }
 
     pub fn close_all(&mut self) {
         self.pending_tabs.clear();
         for (_, tc) in self.controllers.drain() {
-            unsafe {
-                let _ = tc.controller.Close();
-            }
+            tc.teardown();
         }
     }
 }
 
+fn read_istream_bounded(stream: &IStream, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let mut read = 0u32;
+        let to_read = buf.len().min(max_bytes - out.len()) as u32;
+        let hr = unsafe { stream.Read(buf.as_mut_ptr() as *mut _, to_read, Some(&mut read)) };
+        if hr.is_err() || read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+    }
+    out
+}
+
 fn push_event(events: &Arc<Mutex<VecDeque<BrowserEvent>>>, hwnd: HWND, event: BrowserEvent) {
     if let Ok(mut guard) = events.lock() {
+        if guard.len() >= MAX_QUEUED_EVENTS {
+            guard.pop_front();
+        }
         guard.push_back(event);
     }
     unsafe {
@@ -674,20 +812,32 @@ fn map_permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> PermissionKind {
 fn is_browser_shortcut(vk: u32) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F11, VK_F12, VK_F5, VK_I, VK_L, VK_LEFT,
-        VK_MENU, VK_R, VK_RIGHT, VK_T, VK_TAB, VK_W,
+        VK_MENU, VK_R, VK_RIGHT, VK_SHIFT, VK_T, VK_TAB, VK_W,
     };
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
 
     if vk == VK_F11.0 as u32
         || vk == VK_F12.0 as u32
         || vk == VK_F5.0 as u32
-        || vk == VK_ESCAPE.0 as u32
+        || (vk == VK_ESCAPE.0 as u32 && !ctrl && !alt)
     {
         return true;
     }
+    if shift && vk == VK_ESCAPE.0 as u32 {
+        return true;
+    }
     if ctrl
-        && matches!(vk as u16, x if x == VK_T.0 || x == VK_W.0 || x == VK_L.0 || x == VK_R.0 || x == VK_TAB.0 || x == VK_I.0)
+        && matches!(
+            vk as u16,
+            x if x == VK_T.0
+                || x == VK_W.0
+                || x == VK_L.0
+                || x == VK_R.0
+                || x == VK_TAB.0
+                || x == VK_I.0
+        )
     {
         return true;
     }
