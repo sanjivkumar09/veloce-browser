@@ -6,7 +6,8 @@ use crate::core::resource_manager::PerformanceProfile;
 use crate::core::shield::ShieldConfig;
 use crate::core::shortcuts::ShortcutMap;
 use crate::core::theme::{
-    BackdropStyle, MotionIntensity, NewTabStyle, ThemeMode, UiDensity, ACCENT_PRESETS,
+    BackdropStyle, LightThemeVariant, MotionIntensity, NewTabStyle, ThemeMode, UiDensity,
+    ACCENT_PRESETS,
 };
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
@@ -131,6 +132,7 @@ impl Default for NewTabConfig {
 pub struct BrowserSettings {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
+    pub light_variant: LightThemeVariant,
     pub accent_rgb: u32,
     pub density: UiDensity,
     pub motion_intensity: MotionIntensity,
@@ -170,6 +172,7 @@ impl Default for BrowserSettings {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme_mode: ThemeMode::System,
+            light_variant: LightThemeVariant::Ivory,
             accent_rgb: ACCENT_PRESETS[0].rgb,
             density: UiDensity::Comfortable,
             motion_intensity: MotionIntensity::Full,
@@ -181,8 +184,8 @@ impl Default for BrowserSettings {
             show_bookmarks_bar: false,
             show_bookmark_btn: true,
             show_downloads_btn: true,
-            show_devtools_btn: true,
-            show_task_manager_btn: true,
+            show_devtools_btn: false,
+            show_task_manager_btn: false,
             show_profile_btn: true,
             show_workspace_switcher: false,
             search_engine: SearchEngine::Google,

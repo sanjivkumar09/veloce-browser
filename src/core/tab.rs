@@ -506,7 +506,9 @@ impl TabManager {
     }
 
     pub fn move_group_step(&mut self, id: TabGroupId, forward: bool) -> bool {
-        let active_id = self.active_index.and_then(|i| self.tabs.get(i).map(|t| t.id));
+        let active_id = self
+            .active_index
+            .and_then(|i| self.tabs.get(i).map(|t| t.id));
         let indices: Vec<usize> = self
             .tabs
             .iter()

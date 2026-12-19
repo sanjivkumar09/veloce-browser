@@ -52,7 +52,9 @@ impl UiDensity {
 pub enum ThemeMode {
     #[default]
     System,
+    #[serde(alias = "ivory")]
     Light,
+    #[serde(alias = "graphite")]
     Dark,
 }
 
@@ -62,8 +64,27 @@ impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
+            Self::Light => "Ivory (Light)",
+            Self::Dark => "Graphite (Dark)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LightThemeVariant {
+    #[default]
+    Ivory,
+    Porcelain,
+}
+
+impl LightThemeVariant {
+    pub const ALL: [LightThemeVariant; 2] = [Self::Ivory, Self::Porcelain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ivory => "Ivory",
+            Self::Porcelain => "Porcelain",
         }
     }
 }
@@ -77,24 +98,24 @@ pub struct AccentColor {
 
 pub const ACCENT_PRESETS: [AccentColor; 5] = [
     AccentColor {
-        name: "Cobalt",
+        name: "Champagne",
+        rgb: 0xB69B78,
+    },
+    AccentColor {
+        name: "Slate Blue",
         rgb: 0x2563EB,
     },
     AccentColor {
-        name: "Teal",
-        rgb: 0x0D9488,
+        name: "Sage",
+        rgb: 0x4A7C6F,
     },
     AccentColor {
-        name: "Amber",
-        rgb: 0xD97706,
+        name: "Burgundy",
+        rgb: 0x9F3A4B,
     },
     AccentColor {
-        name: "Rose",
-        rgb: 0xE11D48,
-    },
-    AccentColor {
-        name: "Violet",
-        rgb: 0x7C3AED,
+        name: "Lavender",
+        rgb: 0x7C6B9E,
     },
 ];
 
@@ -191,20 +212,28 @@ impl BackdropStyle {
 pub enum NewTabStyle {
     #[default]
     Default,
-    Aurora,
-    Dusk,
-    Slate,
+    #[serde(alias = "aurora")]
+    WarmStone,
+    #[serde(alias = "dusk")]
+    Silk,
+    #[serde(alias = "slate")]
+    MountainMist,
 }
 
 impl NewTabStyle {
-    pub const ALL: [NewTabStyle; 4] = [Self::Default, Self::Aurora, Self::Dusk, Self::Slate];
+    pub const ALL: [NewTabStyle; 4] = [
+        Self::Default,
+        Self::WarmStone,
+        Self::Silk,
+        Self::MountainMist,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Default => "Obsidian / Porcelain",
-            Self::Aurora => "Aurora",
-            Self::Dusk => "Dusk",
-            Self::Slate => "Slate",
+            Self::Default => "Canvas",
+            Self::WarmStone => "Warm Stone",
+            Self::Silk => "Abstract Silk",
+            Self::MountainMist => "Mountain Mist",
         }
     }
 }
@@ -280,53 +309,126 @@ impl ThemePalette {
         Self::resolve_with_private(mode, accent_rgb, false)
     }
 
+    pub fn resolve_with_variant(
+        mode: ThemeMode,
+        light_variant: LightThemeVariant,
+        accent_rgb: u32,
+        is_private: bool,
+    ) -> Self {
+        if is_private {
+            return Self::resolve_with_private(mode, accent_rgb, true);
+        }
+        let is_dark = match mode {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => detect_windows_dark_mode(),
+        };
+        if !is_dark && light_variant == LightThemeVariant::Porcelain {
+            return Self::porcelain(accent_rgb);
+        }
+        Self::from_dark_flag(is_dark, accent_rgb)
+    }
+
+    pub fn porcelain(accent_rgb: u32) -> Self {
+        let accent = if accent_rgb == 0xB69B78 {
+            rgb_to_colorref(0x2563EB)
+        } else {
+            rgb_to_colorref(accent_rgb)
+        };
+        let accent_hover = lerp_colorref(accent, rgb_to_colorref(0x000000), 0.12);
+        Self {
+            is_dark: false,
+            is_private: false,
+            window_bg: rgb_to_colorref(0xECEEF2),
+            titlebar_bg: rgb_to_colorref(0xECEEF2),
+            tab_strip_bg: rgb_to_colorref(0xECEEF2),
+            tab_active_bg: rgb_to_colorref(0xFFFFFF),
+            tab_inactive_bg: rgb_to_colorref(0xECEEF2),
+            tab_hover_bg: rgb_to_colorref(0xE3E6EC),
+            toolbar_bg: rgb_to_colorref(0xFFFFFF),
+            omnibox_bg: rgb_to_colorref(0xF4F5F8),
+            omnibox_border: rgb_to_colorref(0xD8DCE4),
+            input_bg: rgb_to_colorref(0xF4F5F8),
+            input_border: rgb_to_colorref(0xD8DCE4),
+            menu_bg: rgb_to_colorref(0xFFFFFF),
+            menu_border: rgb_to_colorref(0xD8DCE4),
+            menu_hover_bg: rgb_to_colorref(0xF1F3F7),
+            page_bg: rgb_to_colorref(0xF7F8FA),
+            card_bg: rgb_to_colorref(0xFFFFFF),
+            dialog_bg: rgb_to_colorref(0xFFFFFF),
+            text_primary: rgb_to_colorref(0x16181D),
+            text_muted: rgb_to_colorref(0x5F6673),
+            text_disabled: rgb_to_colorref(0x9BA3B0),
+            icon_primary: rgb_to_colorref(0x22262E),
+            icon_muted: rgb_to_colorref(0x646C79),
+            hover_bg: rgb_to_colorref(0xEBEEF4),
+            pressed_bg: rgb_to_colorref(0xDFE3EB),
+            selection_bg: accent,
+            selection_text: rgb_to_colorref(0xFFFFFF),
+            border: rgb_to_colorref(0xD8DCE4),
+            border_subtle: rgb_to_colorref(0xE7EAEF),
+            separator: rgb_to_colorref(0xE2E5EC),
+            accent,
+            accent_hover,
+            accent_text: rgb_to_colorref(0xFFFFFF),
+            danger: rgb_to_colorref(0xC83A4B),
+            success: rgb_to_colorref(0x2E7D5B),
+            warning: rgb_to_colorref(0xB4690E),
+            surface_elevated: rgb_to_colorref(0xFFFFFF),
+            surface_subtle: rgb_to_colorref(0xF1F3F6),
+            focus_ring: accent,
+            ntp_bg_top: rgb_to_colorref(0xF7F8FA),
+            ntp_bg_bottom: rgb_to_colorref(0xF0F2F6),
+        }
+    }
+
     pub fn resolve_with_private(mode: ThemeMode, accent_rgb: u32, is_private: bool) -> Self {
         if is_private {
-            // Refined private-mode palette with subtle violet-indigo distinguishing accent
-            let private_accent = rgb_to_colorref(0x8B5CF6);
+            // Deep graphite surfaces with muted lavender accent
+            let private_accent = rgb_to_colorref(0x9B8AC4);
             return Self {
                 is_dark: true,
                 is_private: true,
-                window_bg: rgb_to_colorref(0x110E1A),
-                titlebar_bg: rgb_to_colorref(0x141020),
-                tab_strip_bg: rgb_to_colorref(0x141020),
-                tab_active_bg: rgb_to_colorref(0x1E192D),
-                tab_inactive_bg: rgb_to_colorref(0x141020),
-                tab_hover_bg: rgb_to_colorref(0x251F38),
-                toolbar_bg: rgb_to_colorref(0x1E192D),
-                omnibox_bg: rgb_to_colorref(0x151122),
-                omnibox_border: rgb_to_colorref(0x342B4F),
-                input_bg: rgb_to_colorref(0x151122),
-                input_border: rgb_to_colorref(0x342B4F),
-                menu_bg: rgb_to_colorref(0x221C33),
-                menu_border: rgb_to_colorref(0x3A3056),
-                menu_hover_bg: rgb_to_colorref(0x2E2645),
-                page_bg: rgb_to_colorref(0x141020),
-                card_bg: rgb_to_colorref(0x1E192D),
-                dialog_bg: rgb_to_colorref(0x221C33),
-                text_primary: rgb_to_colorref(0xF5F3FF),
-                text_muted: rgb_to_colorref(0xA69EC2),
-                text_disabled: rgb_to_colorref(0x6D658A),
-                icon_primary: rgb_to_colorref(0xEDE9FE),
-                icon_muted: rgb_to_colorref(0xA69EC2),
-                hover_bg: rgb_to_colorref(0x2A2340),
-                pressed_bg: rgb_to_colorref(0x332B4D),
+                window_bg: rgb_to_colorref(0x151517),
+                titlebar_bg: rgb_to_colorref(0x151517),
+                tab_strip_bg: rgb_to_colorref(0x151517),
+                tab_active_bg: rgb_to_colorref(0x1D1D20),
+                tab_inactive_bg: rgb_to_colorref(0x151517),
+                tab_hover_bg: rgb_to_colorref(0x242428),
+                toolbar_bg: rgb_to_colorref(0x1D1D20),
+                omnibox_bg: rgb_to_colorref(0x27272B),
+                omnibox_border: rgb_to_colorref(0x37373D),
+                input_bg: rgb_to_colorref(0x27272B),
+                input_border: rgb_to_colorref(0x37373D),
+                menu_bg: rgb_to_colorref(0x222226),
+                menu_border: rgb_to_colorref(0x35353B),
+                menu_hover_bg: rgb_to_colorref(0x2C2C32),
+                page_bg: rgb_to_colorref(0x151517),
+                card_bg: rgb_to_colorref(0x1D1D20),
+                dialog_bg: rgb_to_colorref(0x222226),
+                text_primary: rgb_to_colorref(0xF3F2EF),
+                text_muted: rgb_to_colorref(0xA9A8A5),
+                text_disabled: rgb_to_colorref(0x6B6A68),
+                icon_primary: rgb_to_colorref(0xE8E6E1),
+                icon_muted: rgb_to_colorref(0xA9A8A5),
+                hover_bg: rgb_to_colorref(0x2B2B2F),
+                pressed_bg: rgb_to_colorref(0x343439),
                 selection_bg: private_accent,
-                selection_text: rgb_to_colorref(0xFFFFFF),
-                border: rgb_to_colorref(0x342B4F),
-                border_subtle: rgb_to_colorref(0x28213D),
-                separator: rgb_to_colorref(0x2B2442),
+                selection_text: rgb_to_colorref(0x151517),
+                border: rgb_to_colorref(0x37373D),
+                border_subtle: rgb_to_colorref(0x28282D),
+                separator: rgb_to_colorref(0x2B2B30),
                 accent: private_accent,
-                accent_hover: rgb_to_colorref(0x9D75FA),
-                accent_text: rgb_to_colorref(0xFFFFFF),
-                danger: rgb_to_colorref(0xF43F5E),
-                success: rgb_to_colorref(0x10B981),
-                warning: rgb_to_colorref(0xF59E0B),
-                surface_elevated: rgb_to_colorref(0x241E36),
-                surface_subtle: rgb_to_colorref(0x181326),
+                accent_hover: rgb_to_colorref(0xAEA0D2),
+                accent_text: rgb_to_colorref(0x151517),
+                danger: rgb_to_colorref(0xD96B78),
+                success: rgb_to_colorref(0x5DA884),
+                warning: rgb_to_colorref(0xD4A15A),
+                surface_elevated: rgb_to_colorref(0x26262A),
+                surface_subtle: rgb_to_colorref(0x19191C),
                 focus_ring: private_accent,
-                ntp_bg_top: rgb_to_colorref(0x120E1D),
-                ntp_bg_bottom: rgb_to_colorref(0x1B152B),
+                ntp_bg_top: rgb_to_colorref(0x151517),
+                ntp_bg_bottom: rgb_to_colorref(0x1B1B1E),
             };
         }
 
@@ -339,99 +441,103 @@ impl ThemePalette {
     }
 
     pub fn from_dark_flag(is_dark: bool, accent_rgb: u32) -> Self {
-        let accent = rgb_to_colorref(accent_rgb);
-        let accent_hover = lerp_colorref(accent, rgb_to_colorref(0xFFFFFF), 0.16);
+        let accent = if is_dark && accent_rgb == 0xB69B78 {
+            rgb_to_colorref(0xB9A78F)
+        } else {
+            rgb_to_colorref(accent_rgb)
+        };
+        let accent_hover = lerp_colorref(accent, rgb_to_colorref(0xFFFFFF), 0.14);
         if is_dark {
-            // Obsidian default dark theme
+            // Graphite signature dark theme
             Self {
                 is_dark: true,
                 is_private: false,
-                window_bg: rgb_to_colorref(0x0E1015),
-                titlebar_bg: rgb_to_colorref(0x0E1015),
-                tab_strip_bg: rgb_to_colorref(0x0E1015),
-                tab_active_bg: rgb_to_colorref(0x181C24),
-                tab_inactive_bg: rgb_to_colorref(0x0E1015),
-                tab_hover_bg: rgb_to_colorref(0x151922),
-                toolbar_bg: rgb_to_colorref(0x181C24),
-                omnibox_bg: rgb_to_colorref(0x11141B),
-                omnibox_border: rgb_to_colorref(0x282E3B),
-                input_bg: rgb_to_colorref(0x11141B),
-                input_border: rgb_to_colorref(0x282E3B),
-                menu_bg: rgb_to_colorref(0x1E232D),
-                menu_border: rgb_to_colorref(0x2E3545),
-                menu_hover_bg: rgb_to_colorref(0x272E3B),
-                page_bg: rgb_to_colorref(0x12151C),
-                card_bg: rgb_to_colorref(0x181C24),
-                dialog_bg: rgb_to_colorref(0x1E232D),
-                text_primary: rgb_to_colorref(0xF3F6FA),
-                text_muted: rgb_to_colorref(0x8D99AE),
-                text_disabled: rgb_to_colorref(0x566074),
-                icon_primary: rgb_to_colorref(0xE2E8F0),
-                icon_muted: rgb_to_colorref(0x8D99AE),
-                hover_bg: rgb_to_colorref(0x222834),
-                pressed_bg: rgb_to_colorref(0x2A3140),
+                window_bg: rgb_to_colorref(0x151516),
+                titlebar_bg: rgb_to_colorref(0x151516),
+                tab_strip_bg: rgb_to_colorref(0x151516),
+                tab_active_bg: rgb_to_colorref(0x1D1D1F),
+                tab_inactive_bg: rgb_to_colorref(0x151516),
+                tab_hover_bg: rgb_to_colorref(0x232326),
+                toolbar_bg: rgb_to_colorref(0x1D1D1F),
+                omnibox_bg: rgb_to_colorref(0x2B2B2E),
+                omnibox_border: rgb_to_colorref(0x3A3A3E),
+                input_bg: rgb_to_colorref(0x2B2B2E),
+                input_border: rgb_to_colorref(0x3A3A3E),
+                menu_bg: rgb_to_colorref(0x222224),
+                menu_border: rgb_to_colorref(0x343438),
+                menu_hover_bg: rgb_to_colorref(0x2E2E32),
+                page_bg: rgb_to_colorref(0x151516),
+                card_bg: rgb_to_colorref(0x1D1D1F),
+                dialog_bg: rgb_to_colorref(0x222224),
+                text_primary: rgb_to_colorref(0xF3F2EF),
+                text_muted: rgb_to_colorref(0xA9A8A5),
+                text_disabled: rgb_to_colorref(0x696865),
+                icon_primary: rgb_to_colorref(0xEAE9E5),
+                icon_muted: rgb_to_colorref(0xA9A8A5),
+                hover_bg: rgb_to_colorref(0x2B2B2E),
+                pressed_bg: rgb_to_colorref(0x353538),
                 selection_bg: accent,
-                selection_text: rgb_to_colorref(0xFFFFFF),
-                border: rgb_to_colorref(0x282E3B),
-                border_subtle: rgb_to_colorref(0x1F242F),
-                separator: rgb_to_colorref(0x232834),
+                selection_text: rgb_to_colorref(0x151516),
+                border: rgb_to_colorref(0x3A3A3E),
+                border_subtle: rgb_to_colorref(0x27272A),
+                separator: rgb_to_colorref(0x2C2C2F),
                 accent,
                 accent_hover,
-                accent_text: rgb_to_colorref(0xFFFFFF),
-                danger: rgb_to_colorref(0xF43F5E),
-                success: rgb_to_colorref(0x10B981),
-                warning: rgb_to_colorref(0xF59E0B),
-                surface_elevated: rgb_to_colorref(0x1E232D),
-                surface_subtle: rgb_to_colorref(0x13161E),
+                accent_text: rgb_to_colorref(0x151516),
+                danger: rgb_to_colorref(0xD96B78),
+                success: rgb_to_colorref(0x5DA884),
+                warning: rgb_to_colorref(0xD4A15A),
+                surface_elevated: rgb_to_colorref(0x262629),
+                surface_subtle: rgb_to_colorref(0x19191B),
                 focus_ring: accent,
-                ntp_bg_top: rgb_to_colorref(0x0F1218),
-                ntp_bg_bottom: rgb_to_colorref(0x161B26),
+                ntp_bg_top: rgb_to_colorref(0x151516),
+                ntp_bg_bottom: rgb_to_colorref(0x1B1B1D),
             }
         } else {
-            // Porcelain default light theme
+            // Ivory signature light theme
             Self {
                 is_dark: false,
                 is_private: false,
-                window_bg: rgb_to_colorref(0xEAECEF),
-                titlebar_bg: rgb_to_colorref(0xEAECEF),
-                tab_strip_bg: rgb_to_colorref(0xEAECEF),
+                window_bg: rgb_to_colorref(0xECEBE7),
+                titlebar_bg: rgb_to_colorref(0xECEBE7),
+                tab_strip_bg: rgb_to_colorref(0xECEBE7),
                 tab_active_bg: rgb_to_colorref(0xFFFFFF),
-                tab_inactive_bg: rgb_to_colorref(0xEAECEF),
-                tab_hover_bg: rgb_to_colorref(0xF2F4F8),
+                tab_inactive_bg: rgb_to_colorref(0xECEBE7),
+                tab_hover_bg: rgb_to_colorref(0xE3E2DD),
                 toolbar_bg: rgb_to_colorref(0xFFFFFF),
-                omnibox_bg: rgb_to_colorref(0xF3F5F9),
-                omnibox_border: rgb_to_colorref(0xD3DAE6),
-                input_bg: rgb_to_colorref(0xF3F5F9),
-                input_border: rgb_to_colorref(0xD3DAE6),
+                omnibox_bg: rgb_to_colorref(0xF7F6F2),
+                omnibox_border: rgb_to_colorref(0xDCDAD3),
+                input_bg: rgb_to_colorref(0xF7F6F2),
+                input_border: rgb_to_colorref(0xDCDAD3),
                 menu_bg: rgb_to_colorref(0xFFFFFF),
-                menu_border: rgb_to_colorref(0xD3DAE6),
-                menu_hover_bg: rgb_to_colorref(0xEFF2F7),
-                page_bg: rgb_to_colorref(0xF5F7FA),
+                menu_border: rgb_to_colorref(0xDCDAD3),
+                menu_hover_bg: rgb_to_colorref(0xF2F1ED),
+                page_bg: rgb_to_colorref(0xF7F6F2),
                 card_bg: rgb_to_colorref(0xFFFFFF),
                 dialog_bg: rgb_to_colorref(0xFFFFFF),
-                text_primary: rgb_to_colorref(0x0F172A),
-                text_muted: rgb_to_colorref(0x5B687D),
-                text_disabled: rgb_to_colorref(0x94A3B8),
-                icon_primary: rgb_to_colorref(0x1E293B),
-                icon_muted: rgb_to_colorref(0x64748B),
-                hover_bg: rgb_to_colorref(0xE8ECF3),
-                pressed_bg: rgb_to_colorref(0xDCE2EC),
+                text_primary: rgb_to_colorref(0x252525),
+                text_muted: rgb_to_colorref(0x72716D),
+                text_disabled: rgb_to_colorref(0xA6A49E),
+                icon_primary: rgb_to_colorref(0x2D2D2C),
+                icon_muted: rgb_to_colorref(0x72716D),
+                hover_bg: rgb_to_colorref(0xE8E6E1),
+                pressed_bg: rgb_to_colorref(0xDDDBD5),
                 selection_bg: accent,
                 selection_text: rgb_to_colorref(0xFFFFFF),
-                border: rgb_to_colorref(0xD3DAE6),
-                border_subtle: rgb_to_colorref(0xE4E8F0),
-                separator: rgb_to_colorref(0xE1E6EF),
+                border: rgb_to_colorref(0xDCDAD3),
+                border_subtle: rgb_to_colorref(0xE6E4DE),
+                separator: rgb_to_colorref(0xE4E2DC),
                 accent,
                 accent_hover,
                 accent_text: rgb_to_colorref(0xFFFFFF),
-                danger: rgb_to_colorref(0xE11D48),
-                success: rgb_to_colorref(0x059669),
-                warning: rgb_to_colorref(0xD97706),
-                surface_elevated: rgb_to_colorref(0xF8FAFC),
-                surface_subtle: rgb_to_colorref(0xEFF2F7),
+                danger: rgb_to_colorref(0xB84A52),
+                success: rgb_to_colorref(0x3D7A5E),
+                warning: rgb_to_colorref(0xA67432),
+                surface_elevated: rgb_to_colorref(0xFFFFFF),
+                surface_subtle: rgb_to_colorref(0xEFECE7),
                 focus_ring: accent,
-                ntp_bg_top: rgb_to_colorref(0xF6F8FB),
-                ntp_bg_bottom: rgb_to_colorref(0xEAEFF6),
+                ntp_bg_top: rgb_to_colorref(0xF7F6F2),
+                ntp_bg_bottom: rgb_to_colorref(0xEFECE6),
             }
         }
     }
@@ -439,12 +545,20 @@ impl ThemePalette {
     pub fn ntp_gradient(self, style: NewTabStyle) -> (u32, u32) {
         match (style, self.is_dark) {
             (NewTabStyle::Default, _) => (self.ntp_bg_top, self.ntp_bg_bottom),
-            (NewTabStyle::Aurora, true) => (rgb_to_colorref(0x0B1622), rgb_to_colorref(0x12262A)),
-            (NewTabStyle::Aurora, false) => (rgb_to_colorref(0xECFDF5), rgb_to_colorref(0xE0F2FE)),
-            (NewTabStyle::Dusk, true) => (rgb_to_colorref(0x161122), rgb_to_colorref(0x27192D)),
-            (NewTabStyle::Dusk, false) => (rgb_to_colorref(0xFDF2F8), rgb_to_colorref(0xEDE9FE)),
-            (NewTabStyle::Slate, true) => (rgb_to_colorref(0x111827), rgb_to_colorref(0x1E293B)),
-            (NewTabStyle::Slate, false) => (rgb_to_colorref(0xF1F5F9), rgb_to_colorref(0xE2E8F0)),
+            (NewTabStyle::WarmStone, true) => {
+                (rgb_to_colorref(0x181715), rgb_to_colorref(0x22201C))
+            }
+            (NewTabStyle::WarmStone, false) => {
+                (rgb_to_colorref(0xF5F3EE), rgb_to_colorref(0xEAE6DD))
+            }
+            (NewTabStyle::Silk, true) => (rgb_to_colorref(0x17161B), rgb_to_colorref(0x211F27)),
+            (NewTabStyle::Silk, false) => (rgb_to_colorref(0xF6F4F7), rgb_to_colorref(0xEBE8EE)),
+            (NewTabStyle::MountainMist, true) => {
+                (rgb_to_colorref(0x14171A), rgb_to_colorref(0x1E2328))
+            }
+            (NewTabStyle::MountainMist, false) => {
+                (rgb_to_colorref(0xF2F4F6), rgb_to_colorref(0xE5E9EE))
+            }
         }
     }
 }

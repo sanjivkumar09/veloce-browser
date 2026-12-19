@@ -37,12 +37,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::bookmarks::{export_netscape_html, parse_netscape_html};
+use crate::core::branding::BRANDING;
 use crate::core::browsing_data::BrowsingDataSelection;
 use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::downloads::{default_downloads_dir, DownloadRecord, DownloadStatus};
 use crate::core::favicon_cache::FaviconCache;
 use crate::core::history::BookmarkEntry;
-use crate::core::branding::BRANDING;
 use crate::core::importer::{parse_chromium_bookmarks_json, read_chromium_history};
 use crate::core::navigation::{resolve_omnibox_input, NavigationTarget};
 use crate::core::performance::{CpuSampler, StartupMetrics};
@@ -60,7 +60,7 @@ use crate::core::theme::{BackdropStyle, ThemeManager, ThemePalette, ACCENT_PRESE
 use crate::core::workspace::{TabGroupId, WORKSPACE_ICONS};
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
-use crate::ui::chrome::{paint_chrome_d2d, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::chrome::{paint_chrome_d2d, pt_in_rect, scale_px, ChromeHit, ChromeLayout};
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::find_bar::{
     FindBar, FindHit, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
@@ -344,7 +344,11 @@ impl BrowserApp {
                 return;
             }
         }
-        let q = self.internal_state.library_search.trim().to_ascii_lowercase();
+        let q = self
+            .internal_state
+            .library_search
+            .trim()
+            .to_ascii_lowercase();
         if q.is_empty() {
             self.internal_state.downloads = self.downloads.clone();
         } else {
@@ -479,6 +483,9 @@ impl BrowserApp {
                 self.webview.ensure_tab_controller(tab_id, url);
             }
         }
+        if let Some(InternalPageKind::Library(tab)) = self.active_internal_page() {
+            self.internal_state.library_tab = tab;
+        }
         if self.active_internal_page().is_some() {
             self.refresh_internal_data();
         }
@@ -516,6 +523,9 @@ impl BrowserApp {
                 t.title = kind.title().to_string();
                 t.state = TabLifecycleState::Active;
             }
+            if let InternalPageKind::Library(ltab) = kind {
+                self.internal_state.library_tab = ltab;
+            }
             self.refresh_internal_data();
         } else if self.webview.has_environment() {
             self.webview.ensure_tab_controller(tab_id, url);
@@ -545,6 +555,9 @@ impl BrowserApp {
                     self.webview.ensure_tab_controller(id, target_url);
                 }
             }
+        }
+        if let Some(InternalPageKind::Library(ltab)) = is_internal {
+            self.internal_state.library_tab = ltab;
         }
         if is_internal.is_some() {
             self.refresh_internal_data();
@@ -915,6 +928,10 @@ impl BrowserApp {
                     !self.settings.current.show_workspace_switcher;
                 self.apply_settings_change();
             }
+            InternalHitAction::SetLightVariant(v) => {
+                self.settings.current.light_variant = v;
+                self.apply_settings_change();
+            }
             InternalHitAction::Settings(cmd) => {
                 self.handle_settings_cmd(cmd);
             }
@@ -1033,7 +1050,9 @@ impl BrowserApp {
                             self.font,
                         ) {
                             if !new_name.trim().is_empty()
-                                && self.profile_registry.rename(&id, new_name.trim().to_string())
+                                && self
+                                    .profile_registry
+                                    .rename(&id, new_name.trim().to_string())
                             {
                                 self.profile_registry.save(&self.profile.profiles_root);
                                 self.internal_state.status_message =
@@ -1042,14 +1061,16 @@ impl BrowserApp {
                         }
                     }
                     ProfileAction::CycleProfileIcon(id) => {
-                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id) {
+                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id)
+                        {
                             let cur_idx = PROFILE_ICONS
                                 .iter()
                                 .position(|&ic| ic == p.icon)
                                 .unwrap_or(0);
                             let next_icon =
                                 PROFILE_ICONS[(cur_idx + 1) % PROFILE_ICONS.len()].to_string();
-                            let next_color = ACCENT_PRESETS[(cur_idx + 1) % ACCENT_PRESETS.len()].rgb;
+                            let next_color =
+                                ACCENT_PRESETS[(cur_idx + 1) % ACCENT_PRESETS.len()].rgb;
                             let name = p.name.clone();
                             self.profile_registry
                                 .update_profile(&id, name, next_icon, next_color);
@@ -1057,7 +1078,8 @@ impl BrowserApp {
                         }
                     }
                     ProfileAction::SetProfileColor(id, col) => {
-                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id) {
+                        if let Some(p) = self.profile_registry.profiles.iter().find(|p| p.id == id)
+                        {
                             let name = p.name.clone();
                             let icon = p.icon.clone();
                             self.profile_registry.update_profile(&id, name, icon, col);
@@ -1148,11 +1170,8 @@ impl BrowserApp {
                     if let Ok(move_sub) = CreatePopupMenu() {
                         for (i, ws) in workspaces.iter().enumerate() {
                             if ws.id != self.tabs.active_workspace_id() {
-                                let wide: Vec<u16> = ws
-                                    .name
-                                    .encode_utf16()
-                                    .chain(std::iter::once(0))
-                                    .collect();
+                                let wide: Vec<u16> =
+                                    ws.name.encode_utf16().chain(std::iter::once(0)).collect();
                                 let _ = AppendMenuW(
                                     move_sub,
                                     MF_STRING,
@@ -1787,7 +1806,8 @@ impl BrowserApp {
                         .tabs()
                         .iter()
                         .filter(|t| {
-                            t.url != VELOCE_NEWTAB_URL && InternalPageKind::from_url(&t.url).is_none()
+                            t.url != VELOCE_NEWTAB_URL
+                                && InternalPageKind::from_url(&t.url).is_none()
                         })
                         .map(|t| (t.id, t.url.clone()))
                         .collect();
@@ -2038,8 +2058,9 @@ impl BrowserApp {
     }
 
     unsafe fn apply_settings_change(&mut self) {
-        self.palette = ThemeManager::resolve(
+        self.palette = ThemePalette::resolve_with_variant(
             self.settings.current.theme_mode,
+            self.settings.current.light_variant,
             self.settings.current.accent_rgb,
             self.profile.is_private,
         );
@@ -2743,8 +2764,9 @@ pub fn run_browser(
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
-        let palette = ThemeManager::resolve(
+        let palette = ThemePalette::resolve_with_variant(
             initial_settings.theme_mode,
+            initial_settings.light_variant,
             initial_settings.accent_rgb,
             profile.is_private,
         );
@@ -3021,7 +3043,6 @@ unsafe extern "system" fn wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1) as u32;
             let h = (rc.bottom - rc.top).max(1) as u32;
-            let active_internal = app.active_internal_page();
             if let Some(ref mut d2d) = app.d2d {
                 d2d.resize(w, h);
             }
@@ -3186,18 +3207,35 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if let Some(from_idx) = app.dragging_tab {
-                for &(tab_idx, tr, _) in &app.chrome_layout.tab_entries {
-                    if x >= tr.left
-                        && x < tr.right
-                        && y >= tr.top
-                        && y < tr.bottom
-                        && tab_idx != from_idx
-                    {
-                        if app.tabs.reorder_tab(from_idx, tab_idx) {
-                            app.dragging_tab = Some(tab_idx);
-                            app.relayout();
+                // Dragging onto a group header assigns the tab to that group.
+                let mut handled = false;
+                for &(gid, gr) in &app.chrome_layout.group_headers {
+                    if pt_in_rect(gr, x, y) {
+                        if let Some(from_id) = app.tabs.tabs().get(from_idx).map(|t| t.id) {
+                            if app.tabs.tabs().get(from_idx).and_then(|t| t.group_id) != Some(gid) {
+                                app.tabs.move_tab_to_group(from_id, Some(gid));
+                                app.relayout();
+                            }
                         }
+                        handled = true;
                         break;
+                    }
+                }
+                if !handled {
+                    for &(tab_idx, tr, _) in &app.chrome_layout.tab_entries {
+                        if pt_in_rect(tr, x, y) && tab_idx != from_idx {
+                            let target_group =
+                                app.tabs.tabs().get(tab_idx).and_then(|t| t.group_id);
+                            let from_id = app.tabs.tabs().get(from_idx).map(|t| t.id);
+                            if app.tabs.reorder_tab(from_idx, tab_idx) {
+                                if let Some(fid) = from_id {
+                                    app.tabs.move_tab_to_group(fid, target_group);
+                                }
+                                app.dragging_tab = Some(tab_idx);
+                                app.relayout();
+                            }
+                            break;
+                        }
                     }
                 }
             } else {
@@ -3522,6 +3560,30 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if let Some(kind) = app.active_internal_page() {
+                let step = match wparam.0 as u16 {
+                    0x26 => Some(-48),  // VK_UP
+                    0x28 => Some(48),   // VK_DOWN
+                    0x21 => Some(-240), // VK_PRIOR (PageUp)
+                    0x22 => Some(240),  // VK_NEXT (PageDown)
+                    _ => None,
+                };
+                if let Some(delta) = step {
+                    match kind {
+                        InternalPageKind::Settings => {
+                            app.internal_state.settings_scroll =
+                                (app.internal_state.settings_scroll + delta).max(0);
+                        }
+                        InternalPageKind::Library(_) => {
+                            app.internal_state.library_scroll =
+                                (app.internal_state.library_scroll + delta).max(0);
+                        }
+                        InternalPageKind::Profiles => {}
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             if app.handle_shortcut(wparam.0 as u16) {
                 return LRESULT(0);
             }
@@ -3605,8 +3667,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            app.palette = ThemeManager::resolve(
+            app.palette = ThemePalette::resolve_with_variant(
                 app.settings.current.theme_mode,
+                app.settings.current.light_variant,
                 app.settings.current.accent_rgb,
                 app.profile.is_private,
             );
@@ -3824,7 +3887,10 @@ unsafe extern "system" fn wnd_proc(
             if !app.profile.is_private && app.settings.current.new_tab.show_frequent {
                 app.frequent_cache = app.storage.frequent_sites(4);
             }
-            if app.active_internal_page().is_some() {
+            if let Some(kind) = app.active_internal_page() {
+                if let InternalPageKind::Library(ltab) = kind {
+                    app.internal_state.library_tab = ltab;
+                }
                 app.refresh_internal_data();
             }
             app.relayout();

@@ -385,12 +385,12 @@ impl D2dRenderer {
         let wide: Vec<u16> = text.encode_utf16().collect();
         if (dpi_scale - 1.0).abs() > 0.05 {
             let base_sz = match style {
-                TextStyle::Caption => 11.5,
-                TextStyle::Body => 13.0,
-                TextStyle::BodySemiBold => 13.0,
-                TextStyle::Title => 16.0,
+                TextStyle::Caption => 12.0,
+                TextStyle::Body => 13.5,
+                TextStyle::BodySemiBold => 13.5,
+                TextStyle::Title => 18.0,
                 TextStyle::Heading => 22.0,
-                TextStyle::Clock => 48.0,
+                TextStyle::Clock => 46.0,
             };
             let weight = match style {
                 TextStyle::BodySemiBold | TextStyle::Title | TextStyle::Clock => {
@@ -443,6 +443,64 @@ impl D2dRenderer {
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             Default::default(),
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_text_wrapped(
+        &self,
+        text: &str,
+        r: RECT,
+        colorref: u32,
+        alpha: f32,
+        style: TextStyle,
+        align: TextAlign,
+        dpi_scale: f32,
+    ) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.set_brush(colorref, alpha))
+        else {
+            return;
+        };
+        let base_sz = match style {
+            TextStyle::Caption => 12.0,
+            TextStyle::Body => 13.5,
+            TextStyle::BodySemiBold => 13.5,
+            TextStyle::Title => 18.0,
+            TextStyle::Heading => 22.0,
+            TextStyle::Clock => 46.0,
+        };
+        let weight = match style {
+            TextStyle::BodySemiBold | TextStyle::Title | TextStyle::Clock => {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            }
+            TextStyle::Heading => DWRITE_FONT_WEIGHT_BOLD,
+            _ => DWRITE_FONT_WEIGHT_NORMAL,
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if let Ok(fmt) = self.dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable Text"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            base_sz * dpi_scale.max(1.0),
+            w!("en-us"),
+        ) {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = fmt.SetTextAlignment(match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            target.DrawText(
+                &wide,
+                &fmt,
+                &rect_to_d2d(r),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                Default::default(),
+            );
+        }
     }
 
     pub unsafe fn draw_bgra_bitmap(

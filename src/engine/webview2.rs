@@ -9,9 +9,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Environment10,
     ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2Profile2,
-    ICoreWebView2Settings4, ICoreWebView2_11,
-    ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16, ICoreWebView2_3, ICoreWebView2_4,
-    ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    ICoreWebView2Settings4, ICoreWebView2_11, ICoreWebView2_13, ICoreWebView2_15, ICoreWebView2_16,
+    ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_BROWSING_DATA_KINDS,
     COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE, COREWEBVIEW2_BROWSING_DATA_KINDS_COOKIES,
     COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
@@ -39,13 +38,13 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
     ClearBrowsingDataCompletedHandler, ContextMenuRequestedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
-    DownloadStartingEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
+    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+    ExecuteScriptCompletedHandler, FaviconChangedEventHandler, GetFaviconCompletedHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, StateChangedEventHandler, TrySuspendCompletedHandler,
+    WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
@@ -781,10 +780,8 @@ impl WebView2Host {
                             if unsafe { target.SelectionText(&mut sel_ptr) }.is_ok() {
                                 let sel_text = take_pwstr(sel_ptr).trim().to_string();
                                 if !sel_text.is_empty() {
-                                    let engine = search_engine
-                                        .lock()
-                                        .map(|g| *g)
-                                        .unwrap_or_default();
+                                    let engine =
+                                        search_engine.lock().map(|g| *g).unwrap_or_default();
                                     let preview: String = if sel_text.chars().count() > 28 {
                                         let mut p: String = sel_text.chars().take(28).collect();
                                         p.push_str("...");
@@ -808,18 +805,19 @@ impl WebView2Host {
                                             let events_cmd = Arc::clone(&events);
                                             let url = engine.search_url(&sel_text);
                                             let mut sel_tok = EventRegistrationToken::default();
-                                            let sel_handler = CustomItemSelectedEventHandler::create(
-                                                Box::new(move |_, _| {
-                                                    push_event(
-                                                        &events_cmd,
-                                                        hwnd,
-                                                        BrowserEvent::NewWindowRequested {
-                                                            uri: url.clone(),
-                                                        },
-                                                    );
-                                                    Ok(())
-                                                }),
-                                            );
+                                            let sel_handler =
+                                                CustomItemSelectedEventHandler::create(Box::new(
+                                                    move |_, _| {
+                                                        push_event(
+                                                            &events_cmd,
+                                                            hwnd,
+                                                            BrowserEvent::NewWindowRequested {
+                                                                uri: url.clone(),
+                                                            },
+                                                        );
+                                                        Ok(())
+                                                    },
+                                                ));
                                             let _ = unsafe {
                                                 item.add_CustomItemSelected(
                                                     &sel_handler,

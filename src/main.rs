@@ -111,16 +111,15 @@ fn main() {
     let _unclean_previous = CrashRecoveryGuard::check_and_mark_running(&profile.crash_marker_path);
 
     let (storage, settings, session) =
-        match StorageHandle::open(&profile.database_path, is_private || is_guest)
-    {
-        Ok(res) => res,
-        Err(e) => {
-            eprintln!("Failed to open profile SQLite database: {e}");
-            CrashRecoveryGuard::mark_clean_shutdown(&profile.crash_marker_path);
-            profile.cleanup_private_dir();
-            return;
-        }
-    };
+        match StorageHandle::open(&profile.database_path, is_private || is_guest) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("Failed to open profile SQLite database: {e}");
+                CrashRecoveryGuard::mark_clean_shutdown(&profile.crash_marker_path);
+                profile.cleanup_private_dir();
+                return;
+            }
+        };
 
     let cleanup_profile = profile.clone();
     if let Err(e) = ui::window::run_browser(

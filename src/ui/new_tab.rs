@@ -198,7 +198,9 @@ impl NewTabLayout {
         };
         y += search_h + scale_px(20, dpi);
         if is_private {
-            y += scale_px(78, dpi);
+            let info_w_dp = ((search_w * 96) / dpi.max(96) as i32).max(240);
+            let est_lines = ((125 * 7) / (info_w_dp - 28).max(160) + 1).clamp(2, 5);
+            y += scale_px(24 + est_lines * 18 + 14, dpi);
         }
 
         // Workspace pills (only when multiple workspaces exist, avoiding duplication with tab strip)
@@ -644,23 +646,26 @@ pub unsafe fn paint_new_tab_d2d(
     );
 
     if is_private {
-        let info_w = (sb.right - sb.left).max(scale_px(320, dpi));
+        let info_w = (sb.right - sb.left).max(scale_px(240, dpi));
+        let info_w_dp = ((info_w * 96) / dpi.max(96) as i32).max(240);
+        let est_lines = ((125 * 7) / (info_w_dp - 28).max(160) + 1).clamp(2, 5);
+        let info_h = scale_px(20 + est_lines * 18, dpi);
         let info_r = RECT {
             left: sb.left,
             top: sb.bottom + scale_px(14, dpi),
             right: sb.left + info_w,
-            bottom: sb.bottom + scale_px(76, dpi),
+            bottom: sb.bottom + scale_px(14, dpi) + info_h,
         };
-        d2d.fill_rounded_rect(info_r, 10.0 * dpi_s, palette.card_bg, 0.86 * ent);
+        d2d.fill_rounded_rect(info_r, 10.0 * dpi_s, palette.card_bg, 0.88 * ent);
         d2d.stroke_rounded_rect(info_r, 10.0 * dpi_s, palette.border_subtle, 0.85 * ent, 1.0);
         let pad_in = scale_px(14, dpi);
-        d2d.draw_text_scaled(
+        d2d.draw_text_wrapped(
             "History, cookies, and site data are cleared when Private windows close. Your network or sites can still see activity.",
             RECT {
                 left: info_r.left + pad_in,
-                top: info_r.top + scale_px(8, dpi),
+                top: info_r.top + scale_px(10, dpi),
                 right: info_r.right - pad_in,
-                bottom: info_r.bottom - scale_px(8, dpi),
+                bottom: info_r.bottom - scale_px(10, dpi),
             },
             palette.text_muted,
             ent,
@@ -672,35 +677,35 @@ pub unsafe fn paint_new_tab_d2d(
 
     if !is_private {
         for (ws_id, r) in &layout.ws_pills {
-        if let Some(ws) = workspaces.iter().find(|w| w.id == *ws_id) {
-            let active = *ws_id == active_ws;
-            let wr = RECT {
-                left: r.left,
-                top: r.top + slide_y,
-                right: r.right,
-                bottom: r.bottom + slide_y,
-            };
-            let bg = if active {
-                rgb_to_colorref(ws.color_rgb)
-            } else {
-                palette.surface_elevated
-            };
-            d2d.fill_rounded_rect(wr, 14.0 * dpi_s, bg, ent);
-            d2d.draw_text_scaled(
-                &format!("{} {}", ws.icon, ws.name),
-                wr,
-                if active {
-                    0x00FFFFFF
+            if let Some(ws) = workspaces.iter().find(|w| w.id == *ws_id) {
+                let active = *ws_id == active_ws;
+                let wr = RECT {
+                    left: r.left,
+                    top: r.top + slide_y,
+                    right: r.right,
+                    bottom: r.bottom + slide_y,
+                };
+                let bg = if active {
+                    rgb_to_colorref(ws.color_rgb)
                 } else {
-                    palette.text_primary
-                },
-                ent,
-                TextStyle::Caption,
-                TextAlign::Center,
-                dpi_s,
-            );
+                    palette.surface_elevated
+                };
+                d2d.fill_rounded_rect(wr, 14.0 * dpi_s, bg, ent);
+                d2d.draw_text_scaled(
+                    &format!("{} {}", ws.icon, ws.name),
+                    wr,
+                    if active {
+                        0x00FFFFFF
+                    } else {
+                        palette.text_primary
+                    },
+                    ent,
+                    TextStyle::Caption,
+                    TextAlign::Center,
+                    dpi_s,
+                );
+            }
         }
-    }
     }
 
     for (title, _, r) in &layout.shortcut_cards {
@@ -710,8 +715,8 @@ pub unsafe fn paint_new_tab_d2d(
             right: r.right,
             bottom: r.bottom + slide_y,
         };
-        d2d.fill_rounded_rect(cr, 12.0 * dpi_s, palette.surface_elevated, 0.92 * ent);
-        d2d.stroke_rounded_rect(cr, 12.0 * dpi_s, palette.omnibox_border, 0.65 * ent, 1.0);
+        d2d.fill_rounded_rect(cr, 10.0 * dpi_s, palette.card_bg, 0.94 * ent);
+        d2d.stroke_rounded_rect(cr, 10.0 * dpi_s, palette.border_subtle, 0.9 * ent, 1.0);
 
         let badge_sz = scale_px(30, dpi);
         let bx = cr.left + ((cr.right - cr.left) - badge_sz) / 2;
@@ -722,7 +727,7 @@ pub unsafe fn paint_new_tab_d2d(
             right: bx + badge_sz,
             bottom: by + badge_sz,
         };
-        d2d.fill_rounded_rect(badge, 9.0 * dpi_s, palette.accent, 0.16 * ent);
+        d2d.fill_rounded_rect(badge, (badge_sz as f32) * 0.5, palette.surface_subtle, ent);
         let mono = title
             .chars()
             .next()
@@ -732,7 +737,7 @@ pub unsafe fn paint_new_tab_d2d(
         d2d.draw_text_scaled(
             &mono,
             badge,
-            palette.accent,
+            palette.text_primary,
             ent,
             TextStyle::BodySemiBold,
             TextAlign::Center,
@@ -763,8 +768,8 @@ pub unsafe fn paint_new_tab_d2d(
             right: layout.add_shortcut_rect.right,
             bottom: layout.add_shortcut_rect.bottom + slide_y,
         };
-        d2d.fill_rounded_rect(ar, 12.0 * dpi_s, palette.surface_subtle, 0.75 * ent);
-        d2d.stroke_rounded_rect(ar, 12.0 * dpi_s, palette.omnibox_border, 0.55 * ent, 1.0);
+        d2d.fill_rounded_rect(ar, 10.0 * dpi_s, palette.surface_subtle, 0.85 * ent);
+        d2d.stroke_rounded_rect(ar, 10.0 * dpi_s, palette.border_subtle, 0.8 * ent, 1.0);
         let ic_r = RECT {
             left: ar.left,
             top: ar.top + scale_px(10, dpi),

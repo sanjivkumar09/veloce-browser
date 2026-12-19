@@ -170,8 +170,8 @@ impl ChromeLayout {
             let ws_w = scale_px(84, dpi);
 
             let mut x = pad;
-            let show_ws = !is_private
-                && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
+            let show_ws =
+                !is_private && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
             if show_ws {
                 for ws in tab_mgr.workspaces().iter().take(4) {
                     layout.workspace_pills.push((
@@ -328,8 +328,8 @@ impl ChromeLayout {
             };
             sy += mode_h + scale_px(8, dpi);
 
-            let show_ws = !is_private
-                && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
+            let show_ws =
+                !is_private && (settings.show_workspace_switcher || tab_mgr.workspaces().len() > 1);
             if settings.sidebar_mode == SidebarMode::Expanded && show_ws {
                 let pill_h = scale_px(24, dpi);
                 let count = tab_mgr.workspaces().len().clamp(1, 3) as i32;
@@ -351,25 +351,7 @@ impl ChromeLayout {
 
             let row_h = scale_px(28, dpi);
             let close_sz = scale_px(16, dpi);
-            for g in tab_mgr
-                .groups()
-                .iter()
-                .filter(|g| g.workspace_id == tab_mgr.active_workspace_id())
-            {
-                if sy + row_h < height - scale_px(40, dpi) {
-                    layout.group_headers.push((
-                        g.id,
-                        RECT {
-                            left: pad,
-                            top: sy,
-                            right: sw - pad,
-                            bottom: sy + scale_px(22, dpi),
-                        },
-                    ));
-                    sy += scale_px(24, dpi);
-                }
-            }
-
+            let mut seen_groups: Vec<TabGroupId> = Vec::new();
             for &tab_idx in &visible_indices {
                 if sy + row_h > height - scale_px(40, dpi) {
                     break;
@@ -379,6 +361,21 @@ impl ChromeLayout {
                 };
                 if let Some(gid) = tab.group_id {
                     if let Some(g) = tab_mgr.group(gid) {
+                        if !seen_groups.contains(&gid) {
+                            seen_groups.push(gid);
+                            if sy + scale_px(24, dpi) <= height - scale_px(40, dpi) {
+                                layout.group_headers.push((
+                                    gid,
+                                    RECT {
+                                        left: pad,
+                                        top: sy,
+                                        right: sw - pad,
+                                        bottom: sy + scale_px(22, dpi),
+                                    },
+                                ));
+                                sy += scale_px(24, dpi);
+                            }
+                        }
                         if g.collapsed && tab_mgr.active_index() != Some(tab_idx) {
                             continue;
                         }
@@ -1770,20 +1767,21 @@ pub unsafe fn paint_chrome_d2d(
 
         if is_active {
             d2d.fill_rounded_rect(draw_tr, corner, palette.tab_active_bg, 1.0);
-            // Active tab subtle accent bar
             if layout.sidebar_width > 0 {
+                d2d.stroke_rounded_rect(draw_tr, corner, palette.border_subtle, 1.0, 1.0);
                 d2d.fill_rounded_rect(
                     RECT {
-                        left: draw_tr.left + scale_px(2, layout.dpi),
-                        top: draw_tr.top + scale_px(6, layout.dpi),
+                        left: draw_tr.left + scale_px(3, layout.dpi),
+                        top: draw_tr.top + scale_px(7, layout.dpi),
                         right: draw_tr.left + scale_px(5, layout.dpi),
-                        bottom: draw_tr.bottom - scale_px(6, layout.dpi),
+                        bottom: draw_tr.bottom - scale_px(7, layout.dpi),
                     },
-                    2.0 * dpi_s,
+                    1.0 * dpi_s,
                     palette.accent,
-                    1.0,
+                    0.85,
                 );
             } else {
+                // Merge active tab bottom seamlessly into toolbar_bg
                 d2d.fill_rect(
                     RECT {
                         left: draw_tr.left,
@@ -1792,17 +1790,6 @@ pub unsafe fn paint_chrome_d2d(
                         bottom: draw_tr.bottom,
                     },
                     palette.tab_active_bg,
-                    1.0,
-                );
-                d2d.fill_rounded_rect(
-                    RECT {
-                        left: draw_tr.left + scale_px(10, layout.dpi),
-                        top: draw_tr.top + scale_px(2, layout.dpi),
-                        right: draw_tr.right - scale_px(10, layout.dpi),
-                        bottom: draw_tr.top + scale_px(4, layout.dpi),
-                    },
-                    1.5 * dpi_s,
-                    palette.accent,
                     1.0,
                 );
             }
@@ -2023,17 +2010,17 @@ pub unsafe fn paint_chrome_d2d(
         None,
     );
 
-    // 7. Omnibox pill with animated focus glow
+    // 7. Capsule omnibox with restrained focus border
     let focus_t = motion.omnibox_focus_t.value_at(now);
-    let omni_border = lerp_colorref(palette.omnibox_border, palette.accent, focus_t);
-    let omni_r = 10.0 * dpi_s;
+    let omni_border = lerp_colorref(palette.omnibox_border, palette.focus_ring, focus_t);
+    let omni_r = ((layout.omnibox_outer_rect.bottom - layout.omnibox_outer_rect.top) as f32) * 0.5;
     d2d.fill_rounded_rect(layout.omnibox_outer_rect, omni_r, palette.omnibox_bg, 1.0);
     d2d.stroke_rounded_rect(
         layout.omnibox_outer_rect,
         omni_r,
         omni_border,
         1.0,
-        1.0 + focus_t * 0.75,
+        1.0 + focus_t * 0.4,
     );
 
     let is_https = active_tab
@@ -2110,7 +2097,9 @@ pub unsafe fn paint_chrome_d2d(
             None,
         );
     }
-    if (is_private || settings.show_profile_btn) && layout.profile_rect.right > layout.profile_rect.left {
+    if (is_private || settings.show_profile_btn)
+        && layout.profile_rect.right > layout.profile_rect.left
+    {
         let hov = hover == ChromeHit::Profile;
         if is_private {
             d2d.fill_rounded_rect(layout.profile_rect, 7.0 * dpi_s, palette.accent, 0.22);

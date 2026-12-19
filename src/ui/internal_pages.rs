@@ -28,8 +28,8 @@ use crate::core::settings::{BrowserSettings, StartupBehavior, TabLayoutMode};
 use crate::core::shield::ShieldMode;
 use crate::core::shortcuts::BrowserCommand;
 use crate::core::theme::{
-    rgb_to_colorref, BackdropStyle, MotionIntensity, NewTabStyle, ThemeMode, ThemePalette,
-    UiDensity, ACCENT_PRESETS,
+    rgb_to_colorref, BackdropStyle, LightThemeVariant, MotionIntensity, NewTabStyle, ThemeMode,
+    ThemePalette, UiDensity, ACCENT_PRESETS,
 };
 use crate::core::workspace::Workspace;
 use crate::ui::chrome::{pt_in_rect, scale_px};
@@ -97,6 +97,7 @@ pub enum InternalHitAction {
     Profile(ProfileAction),
     FocusSearch,
     ToggleShowWorkspaceSwitcher,
+    SetLightVariant(LightThemeVariant),
 }
 
 #[derive(Default)]
@@ -182,7 +183,9 @@ pub unsafe fn paint_internal_page_d2d(
 
     match kind {
         InternalPageKind::Settings => {
-            paint_settings_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, settings, workspaces, st);
+            paint_settings_page(
+                d2d, sidebar_r, main_r, dpi, dpi_s, palette, settings, workspaces, st,
+            );
         }
         InternalPageKind::Library(_) => {
             paint_library_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, is_private, st);
@@ -236,7 +239,15 @@ unsafe fn draw_search_box(
     } else {
         (query, palette.text_primary)
     };
-    d2d.draw_text_scaled(txt, text_r, col, 1.0, TextStyle::Body, TextAlign::Left, dpi_s);
+    d2d.draw_text_scaled(
+        txt,
+        text_r,
+        col,
+        1.0,
+        TextStyle::Body,
+        TextAlign::Left,
+        dpi_s,
+    );
 }
 
 unsafe fn draw_pill_btn(
@@ -250,15 +261,18 @@ unsafe fn draw_pill_btn(
     hit_rects: &mut Vec<(RECT, InternalHitAction)>,
     action: InternalHitAction,
 ) {
-    let (bg, fg, border) = if active {
-        (palette.accent, palette.accent_text, palette.accent)
+    let (bg, fg, border, fill_alpha) = if active {
+        (palette.accent, palette.accent, palette.accent, 0.14)
     } else if danger {
-        (palette.card_bg, palette.danger, palette.danger)
+        (palette.card_bg, palette.danger, palette.danger, 1.0)
     } else {
-        (palette.card_bg, palette.text_primary, palette.border)
+        (palette.card_bg, palette.text_primary, palette.border, 1.0)
     };
-    d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, 1.0);
-    d2d.stroke_rounded_rect(r, 7.0 * dpi_s, border, 1.0, 1.0);
+    if active {
+        d2d.fill_rounded_rect(r, 7.0 * dpi_s, palette.card_bg, 1.0);
+    }
+    d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, fill_alpha);
+    d2d.stroke_rounded_rect(r, 7.0 * dpi_s, border, 1.0, if active { 1.5 } else { 1.0 });
     d2d.draw_text_scaled(
         label,
         r,
@@ -297,7 +311,11 @@ unsafe fn draw_toggle_switch(
     d2d.fill_rounded_rect(tr, (track_h as f32) * 0.5, bg, 1.0);
     let knob = scale_px(16, dpi);
     let pad = scale_px(3, dpi);
-    let kx = if on { tr.right - knob - pad } else { tr.left + pad };
+    let kx = if on {
+        tr.right - knob - pad
+    } else {
+        tr.left + pad
+    };
     let kr = RECT {
         left: kx,
         top: tr.top + pad,
@@ -572,20 +590,24 @@ unsafe fn paint_settings_page(
                     };
                     let active = settings.theme_mode == *mode;
                     let preview_bg = match mode {
-                        ThemeMode::Light => rgb_to_colorref(0xF6F8FB),
-                        ThemeMode::Dark => rgb_to_colorref(0x11141B),
+                        ThemeMode::Light => rgb_to_colorref(0xF7F6F2),
+                        ThemeMode::Dark => rgb_to_colorref(0x151516),
                         ThemeMode::System => palette.card_bg,
                     };
                     let preview_fg = match mode {
-                        ThemeMode::Light => rgb_to_colorref(0x0F172A),
-                        ThemeMode::Dark => rgb_to_colorref(0xF3F6FA),
+                        ThemeMode::Light => rgb_to_colorref(0x252525),
+                        ThemeMode::Dark => rgb_to_colorref(0xF3F2EF),
                         ThemeMode::System => palette.text_primary,
                     };
                     d2d.fill_rounded_rect(cr, 10.0 * dpi_s, preview_bg, 1.0);
                     d2d.stroke_rounded_rect(
                         cr,
                         10.0 * dpi_s,
-                        if active { palette.accent } else { palette.border },
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
                         1.0,
                         if active { 2.0 } else { 1.0 },
                     );
@@ -608,7 +630,34 @@ unsafe fn paint_settings_page(
                     ));
                 }
             }
-            y += card_h + scale_px(18, dpi);
+            y += card_h + scale_px(14, dpi);
+
+            section_hdr(d2d, &mut y, "Light Theme Style");
+            let lv_h = scale_px(30, dpi);
+            let lv_w = scale_px(136, dpi);
+            if y + lv_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for v in LightThemeVariant::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + lv_w,
+                            bottom: y + lv_h,
+                        },
+                        v.label(),
+                        settings.light_variant == v,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::SetLightVariant(v),
+                    );
+                    px += lv_w + scale_px(10, dpi);
+                }
+            }
+            y += lv_h + scale_px(18, dpi);
 
             section_hdr(d2d, &mut y, "Accent Color");
             let sw_sz = scale_px(32, dpi);
@@ -894,7 +943,10 @@ unsafe fn paint_settings_page(
                     &mut y,
                     hit_rects,
                     prof.label(),
-                    &format!("Background tab sleep after {}s", prof.default_sleep_seconds()),
+                    &format!(
+                        "Background tab sleep after {}s",
+                        prof.default_sleep_seconds()
+                    ),
                     settings.performance_profile == prof,
                     InternalHitAction::Settings(SettingsCmd::SetPerfProfile(prof)),
                 );
@@ -1061,7 +1113,11 @@ unsafe fn paint_library_page(
     );
     sy += scale_px(38, dpi);
 
-    for tab in [ManagerTab::Bookmarks, ManagerTab::History, ManagerTab::Downloads] {
+    for tab in [
+        ManagerTab::Bookmarks,
+        ManagerTab::History,
+        ManagerTab::Downloads,
+    ] {
         let item_r = RECT {
             left: sidebar_r.left + scale_px(10, dpi),
             top: sy,
@@ -1237,9 +1293,15 @@ unsafe fn paint_library_page(
     }
     y += scale_px(44, dpi);
 
-    let sel_bm = st.library_selected.and_then(|i| st.bookmarks.get(i)).cloned();
+    let sel_bm = st
+        .library_selected
+        .and_then(|i| st.bookmarks.get(i))
+        .cloned();
     let sel_he = st.library_selected.and_then(|i| st.history.get(i)).cloned();
-    let sel_dl = st.library_selected.and_then(|i| st.downloads.get(i)).cloned();
+    let sel_dl = st
+        .library_selected
+        .and_then(|i| st.downloads.get(i))
+        .cloned();
     let sort_az = st.bookmark_sort_az;
 
     // Toolbar row for current section (wraps cleanly)
@@ -1483,7 +1545,11 @@ unsafe fn paint_library_page(
         d2d.fill_rounded_rect(
             rr,
             8.0 * dpi_s,
-            if sel { palette.hover_bg } else { palette.card_bg },
+            if sel {
+                palette.hover_bg
+            } else {
+                palette.card_bg
+            },
             1.0,
         );
         d2d.stroke_rounded_rect(
@@ -1524,11 +1590,7 @@ unsafe fn paint_library_page(
                     Some(t) if t > 0 => format!("{} / {} B", d.bytes_received, t),
                     _ => format!("{} B", d.bytes_received),
                 };
-                (
-                    d.filename.clone(),
-                    format!("{} — {}", st_lbl, prog),
-                    frac,
-                )
+                (d.filename.clone(), format!("{} — {}", st_lbl, prog), frac)
             }
             ManagerTab::ProfilesAndImport => (String::new(), String::new(), None),
         };
@@ -1587,7 +1649,8 @@ unsafe fn paint_library_page(
             }
         }
 
-        st.hit_rects.push((rr, InternalHitAction::SelectLibraryRow(i)));
+        st.hit_rects
+            .push((rr, InternalHitAction::SelectLibraryRow(i)));
         ry += row_h + scale_px(6, dpi);
     }
 }
@@ -1616,13 +1679,13 @@ unsafe fn paint_profiles_page(
         TextAlign::Left,
         dpi_s,
     );
-    d2d.draw_text_scaled(
+    d2d.draw_text_wrapped(
         "Each profile keeps isolated cookies, storage, history, bookmarks, and settings.",
         RECT {
             left: sidebar_r.left + pad,
             top: sidebar_r.top + pad + scale_px(38, dpi),
             right: sidebar_r.right - pad,
-            bottom: sidebar_r.top + pad + scale_px(110, dpi),
+            bottom: sidebar_r.top + pad + scale_px(130, dpi),
         },
         palette.text_muted,
         1.0,
@@ -1701,7 +1764,11 @@ unsafe fn paint_profiles_page(
         d2d.stroke_rounded_rect(
             card,
             10.0 * dpi_s,
-            if is_cur { palette.accent } else { palette.border_subtle },
+            if is_cur {
+                palette.accent
+            } else {
+                palette.border_subtle
+            },
             1.0,
             1.0,
         );
@@ -2040,14 +2107,26 @@ unsafe extern "system" fn prompt_wnd_proc(
     match msg {
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.text_primary));
-            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.dialog_bg));
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.text_primary),
+            );
+            SetBkColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.dialog_bg),
+            );
             LRESULT(st.bg_brush.0 as isize)
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
-            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.text_primary));
-            SetBkColor(hdc, windows::Win32::Foundation::COLORREF(st.palette.input_bg));
+            SetTextColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.text_primary),
+            );
+            SetBkColor(
+                hdc,
+                windows::Win32::Foundation::COLORREF(st.palette.input_bg),
+            );
             LRESULT(st.edit_brush.0 as isize)
         }
         WM_COMMAND => {
