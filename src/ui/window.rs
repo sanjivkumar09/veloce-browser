@@ -59,7 +59,10 @@ use crate::core::session::SessionSnapshot;
 use crate::core::settings::{
     BrowserSettings, DebouncedSettings, SidebarMode, StartupBehavior, TabLayoutMode,
 };
-use crate::core::shield::{extract_host_str, fetch_https_filter_list, ShieldEngine, ShieldMode};
+use crate::core::shield::{
+    extract_host_str, fetch_default_filter_lists, load_cached_filter_rules, ShieldEngine,
+    ShieldMode,
+};
 use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
 use crate::core::theme::{BackdropStyle, ThemePalette, ACCENT_PRESETS};
@@ -2455,9 +2458,7 @@ impl BrowserApp {
             SettingsCmd::UpdateFilterLists => {
                 let hwnd_raw = self.hwnd.0 as isize;
                 std::thread::spawn(move || {
-                    if let Ok(rules) =
-                        fetch_https_filter_list("https://easylist.to/easylist/easylist.txt")
-                    {
+                    if let Ok(rules) = fetch_default_filter_lists() {
                         let ptr = Box::into_raw(Box::new(rules)) as usize;
                         unsafe {
                             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -2516,6 +2517,7 @@ impl BrowserApp {
             mode: self.settings.current.shield.mode,
             site_disabled,
             counts,
+            diagnostics: self.shield.diagnostics(),
         }
     }
 
@@ -3059,6 +3061,33 @@ pub fn run_browser(
             initial_settings.shield.mode = m;
         }
         let shield = ShieldEngine::new_arc(initial_settings.shield.clone());
+        {
+            let hwnd_raw = hwnd.0 as isize;
+            let auto_upd = initial_settings.shield.auto_update_lists;
+            std::thread::spawn(move || {
+                let rules = {
+                    let cached = load_cached_filter_rules();
+                    if !cached.is_empty() {
+                        Some(cached)
+                    } else if auto_upd {
+                        fetch_default_filter_lists().ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rules) = rules {
+                    let ptr = Box::into_raw(Box::new(rules)) as usize;
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            HWND(hwnd_raw as *mut core::ffi::c_void),
+                            WM_APP_FILTER_RULES,
+                            WPARAM(ptr),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
+        }
         let permissions = Arc::new(RwLock::new(PermissionsManager::from_rules(
             &initial_settings.site_permissions,
         )));

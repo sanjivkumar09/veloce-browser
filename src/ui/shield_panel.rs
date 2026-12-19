@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_CAPTION, WS_POPUPWINDOW,
 };
 
-use crate::core::shield::{ShieldMode, TabShieldCounts};
+use crate::core::shield::{ShieldDiagnostics, ShieldMode, TabShieldCounts};
 use crate::core::theme::ThemePalette;
 use crate::ui::chrome::{pt_in_rect, scale_px};
 use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
@@ -32,6 +32,7 @@ pub struct ShieldPanelSnapshot {
     pub mode: ShieldMode,
     pub site_disabled: bool,
     pub counts: TabShieldCounts,
+    pub diagnostics: ShieldDiagnostics,
 }
 
 struct ShieldPanelState {
@@ -93,8 +94,8 @@ impl ShieldPanelWindow {
             HWND::default(),
             x,
             y,
-            scale_px(330, dpi),
-            scale_px(310, dpi),
+            scale_px(350, dpi),
+            scale_px(396, dpi),
             windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE,
         );
@@ -242,7 +243,7 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
     let inner_w = w - pad * 2;
     let btn_h = scale_px(30, dpi);
 
-    let mut y = pad + scale_px(108, dpi);
+    let mut y = pad + scale_px(184, dpi);
     st.toggle_site_rect = RECT {
         left: pad,
         top: y,
@@ -350,15 +351,30 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
     );
 
     let mut cy = pad + scale_px(54, dpi);
-    let ads_txt = format!(
-        "Blocked Advertising Requests: {}",
-        st.snap.counts.blocked_ads
-    );
-    let trk_txt = format!(
-        "Blocked Tracking Requests: {}",
-        st.snap.counts.blocked_trackers
-    );
-    for line in [ads_txt, trk_txt] {
+    let d = &st.snap.diagnostics;
+    let upd = match d.last_updated_epoch_s {
+        Some(ts) => format!("Updated epoch: {ts}"),
+        None => "Updated: Built-in baseline".to_string(),
+    };
+    let lines = [
+        format!(
+            "Page Blocked: {} ads, {} trackers, {} cosmetic",
+            st.snap.counts.blocked_ads,
+            st.snap.counts.blocked_trackers,
+            st.snap.counts.cosmetic_applied
+        ),
+        format!(
+            "Session: {} eval / {} blocked ({} cosmetic)",
+            d.requests_evaluated, d.requests_blocked, d.cosmetic_filters_applied
+        ),
+        format!(
+            "Active Rules: {}  |  Exceptions: {}",
+            d.active_rules, d.disabled_site_count
+        ),
+        format!("Engine: {}", d.list_status),
+        upd,
+    ];
+    for line in lines {
         d2d.draw_text_scaled(
             &line,
             RECT {
@@ -373,7 +389,7 @@ unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState
             TextAlign::Left,
             dpi_s,
         );
-        cy += scale_px(20, dpi);
+        cy += scale_px(22, dpi);
     }
 
     let toggle_lbl = if st.snap.site_disabled {

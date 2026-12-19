@@ -598,10 +598,13 @@ impl WebView2Host {
     ) -> EventTokens {
         let hwnd = self.hwnd;
         let mut tokens = EventTokens::default();
+        let active_page_url = Arc::new(std::sync::RwLock::new(String::new()));
 
         // NavigationStarting
         {
             let events = Arc::clone(&self.events);
+            let shield = Arc::clone(&self.shield);
+            let active_url = Arc::clone(&active_page_url);
             let mut token = EventRegistrationToken::default();
             let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
@@ -618,6 +621,10 @@ impl WebView2Host {
                             }
                             return Ok(());
                         }
+                        if let Ok(mut g) = active_url.write() {
+                            *g = uri.clone();
+                        }
+                        shield.reset_tab_counts(tab_id);
                         push_event(
                             &events,
                             hwnd,
@@ -639,12 +646,16 @@ impl WebView2Host {
         // SourceChanged
         {
             let events = Arc::clone(&self.events);
+            let active_url = Arc::clone(&active_page_url);
             let mut token = EventRegistrationToken::default();
             let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(wv) = sender {
                     let mut uri_ptr = PWSTR::null();
                     if unsafe { wv.Source(&mut uri_ptr) }.is_ok() {
                         let uri = take_pwstr(uri_ptr);
+                        if let Ok(mut g) = active_url.write() {
+                            *g = uri.clone();
+                        }
                         push_event(&events, hwnd, BrowserEvent::SourceChanged { tab_id, uri });
                     }
                 }
@@ -687,8 +698,10 @@ impl WebView2Host {
         // NavigationCompleted
         {
             let events = Arc::clone(&self.events);
+            let shield = Arc::clone(&self.shield);
+            let active_url = Arc::clone(&active_page_url);
             let mut token = EventRegistrationToken::default();
-            let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            let handler = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                 let (is_success, nav_id) = args
                     .map(|a| {
                         let mut ok = BOOL(0);
@@ -700,6 +713,28 @@ impl WebView2Host {
                         (ok.as_bool(), nid)
                     })
                     .unwrap_or((false, 0));
+                if is_success {
+                    if let Some(wv) = sender {
+                        let page_url = {
+                            let mut s_ptr = PWSTR::null();
+                            if unsafe { wv.Source(&mut s_ptr) }.is_ok() {
+                                take_pwstr(s_ptr)
+                            } else {
+                                active_url.read().map(|g| g.clone()).unwrap_or_default()
+                            }
+                        };
+                        if let Some((css, _)) = shield.cosmetic_css_for_url(tab_id, &page_url) {
+                            let css_json = serde_json::to_string(&css).unwrap_or_default();
+                            let js = format!(
+                                "(()=>{{let s=document.getElementById('veloce-shield-cosmetic');if(!s){{s=document.createElement('style');s.id='veloce-shield-cosmetic';(document.head||document.documentElement).appendChild(s);}}s.textContent={css_json};}})();"
+                            );
+                            let hjs = HSTRING::from(js);
+                            unsafe {
+                                let _ = wv.ExecuteScript(&hjs, None);
+                            }
+                        }
+                    }
+                }
                 push_event(
                     &events,
                     hwnd,
@@ -1143,6 +1178,7 @@ impl WebView2Host {
         // WebResourceRequested -> Veloce Shield ad & tracker filtering
         if let Some(env_clone) = self.env.clone() {
             let shield = Arc::clone(&self.shield);
+            let active_url = Arc::clone(&active_page_url);
             let mut token = EventRegistrationToken::default();
             unsafe {
                 let _ = webview
@@ -1162,14 +1198,26 @@ impl WebView2Host {
                     }
                     let req_uri = take_pwstr(uri_ptr);
 
-                    let source_uri = sender
-                        .and_then(|wv| {
-                            let mut s_ptr = PWSTR::null();
-                            unsafe { wv.Source(&mut s_ptr) }
-                                .ok()
-                                .map(|_| take_pwstr(s_ptr))
-                        })
-                        .unwrap_or_else(|| req_uri.clone());
+                    let mut method_ptr = PWSTR::null();
+                    let method = if unsafe { req.Method(&mut method_ptr) }.is_ok() {
+                        take_pwstr(method_ptr)
+                    } else {
+                        String::from("GET")
+                    };
+
+                    let tracked = active_url.read().map(|g| g.clone()).unwrap_or_default();
+                    let source_uri = if !tracked.is_empty() && tracked != "about:blank" {
+                        tracked
+                    } else {
+                        sender
+                            .and_then(|wv| {
+                                let mut s_ptr = PWSTR::null();
+                                unsafe { wv.Source(&mut s_ptr) }
+                                    .ok()
+                                    .map(|_| take_pwstr(s_ptr))
+                            })
+                            .unwrap_or_else(|| req_uri.clone())
+                    };
 
                     let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                     unsafe {
@@ -1177,9 +1225,13 @@ impl WebView2Host {
                     }
                     let res_type = map_resource_context(ctx);
 
-                    if let ShieldDecision::Block(_) =
-                        shield.evaluate_request(tab_id, &req_uri, &source_uri, res_type)
-                    {
+                    if let ShieldDecision::Block(_) = shield.evaluate_request_with_method(
+                        tab_id,
+                        &req_uri,
+                        &source_uri,
+                        res_type,
+                        &method,
+                    ) {
                         if let Ok(resp) = unsafe {
                             env_clone.CreateWebResourceResponse(
                                 None,

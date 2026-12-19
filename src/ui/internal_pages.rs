@@ -1988,6 +1988,7 @@ pub unsafe fn prompt_text_dialog(
         lpfnWndProc: Some(prompt_wnd_proc),
         hInstance: hinstance.into(),
         lpszClassName: class_name,
+        hIcon: crate::core::branding::load_brand_icon(32),
         hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
         hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
         ..Default::default()
@@ -2219,9 +2220,14 @@ struct ShortcutDialogState {
     url_hwnd: HWND,
     err_hwnd: HWND,
     done_hwnd: HWND,
+    cancel_hwnd: HWND,
+    name_box: RECT,
+    url_box: RECT,
     bg_brush: HBRUSH,
     edit_brush: HBRUSH,
     palette: ThemePalette,
+    dpi: u32,
+    dirty: bool,
     result: Option<(String, String)>,
     done: bool,
 }
@@ -2247,15 +2253,18 @@ unsafe fn update_shortcut_dialog_validation(st: &ShortcutDialogState) -> Option<
                 windows::core::PCWSTR(empty_w.as_ptr()),
             );
             let _ = EnableWindow(st.done_hwnd, true);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(st.done_hwnd, None, false);
             Some(pair)
         }
         Err(msg) => {
-            let wmsg: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+            let shown = if st.dirty { msg.as_str() } else { "" };
+            let wmsg: Vec<u16> = shown.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
                 st.err_hwnd,
                 windows::core::PCWSTR(wmsg.as_ptr()),
             );
             let _ = EnableWindow(st.done_hwnd, false);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(st.done_hwnd, None, false);
             None
         }
     }
@@ -2270,12 +2279,17 @@ pub unsafe fn prompt_shortcut_dialog(
     palette: ThemePalette,
     font: HFONT,
 ) -> Option<(String, String)> {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let dpi = GetDpiForWindow(parent).max(96);
+    let sc = |dp: i32| scale_px(dp, dpi);
+
     let hinstance = GetModuleHandleW(None).ok()?;
     let class_name = w!("VeloceShortcutDialog");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(shortcut_dlg_proc),
         hInstance: hinstance.into(),
         lpszClassName: class_name,
+        hIcon: crate::core::branding::load_brand_icon(32),
         hCursor: LoadCursorW(None, IDC_ARROW).ok()?,
         hbrBackground: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
         ..Default::default()
@@ -2284,8 +2298,8 @@ pub unsafe fn prompt_shortcut_dialog(
 
     let mut pr = RECT::default();
     let _ = GetWindowRect(parent, &mut pr);
-    let dw = 420;
-    let dh = 238;
+    let dw = sc(440);
+    let dh = sc(282);
     let dx = pr.left + ((pr.right - pr.left) - dw) / 2;
     let dy = pr.top + ((pr.bottom - pr.top) - dh) / 2;
 
@@ -2306,6 +2320,7 @@ pub unsafe fn prompt_shortcut_dialog(
     )
     .ok()?;
 
+    crate::core::branding::apply_window_icons(hwnd, dpi);
     let dark: i32 = if palette.is_dark { 1 } else { 0 };
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -2313,16 +2328,30 @@ pub unsafe fn prompt_shortcut_dialog(
         &dark as *const i32 as *const core::ffi::c_void,
         std::mem::size_of::<i32>() as u32,
     );
+    let cap_c = palette.dialog_bg;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+        &cap_c as *const u32 as *const core::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+
+    let mut cr = RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut cr);
+    let cw = (cr.right - cr.left).max(sc(380));
+    let pad = sc(24);
+    let field_w = cw - pad * 2;
+    let input_h = sc(36);
 
     let lbl1 = CreateWindowExW(
         Default::default(),
         w!("STATIC"),
         w!("Name"),
         WS_CHILD | WS_VISIBLE,
-        18,
-        14,
-        368,
-        18,
+        pad,
+        sc(16),
+        field_w,
+        sc(20),
         hwnd,
         None,
         hinstance,
@@ -2331,6 +2360,12 @@ pub unsafe fn prompt_shortcut_dialog(
     .ok()?;
     SendMessageW(lbl1, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
+    let name_box = RECT {
+        left: pad,
+        top: sc(40),
+        right: pad + field_w,
+        bottom: sc(40) + input_h,
+    };
     let init_nw: Vec<u16> = initial_name
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -2341,13 +2376,12 @@ pub unsafe fn prompt_shortcut_dialog(
         windows::core::PCWSTR(init_nw.as_ptr()),
         WS_CHILD
             | WS_VISIBLE
-            | WS_BORDER
             | WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        34,
-        368,
-        26,
+        name_box.left + sc(12),
+        name_box.top + sc(8),
+        field_w - sc(24),
+        sc(20),
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HMENU(101 as _),
         hinstance,
@@ -2361,10 +2395,10 @@ pub unsafe fn prompt_shortcut_dialog(
         w!("STATIC"),
         w!("URL"),
         WS_CHILD | WS_VISIBLE,
-        18,
-        70,
-        368,
-        18,
+        pad,
+        sc(88),
+        field_w,
+        sc(20),
         hwnd,
         None,
         hinstance,
@@ -2373,6 +2407,12 @@ pub unsafe fn prompt_shortcut_dialog(
     .ok()?;
     SendMessageW(lbl2, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
+    let url_box = RECT {
+        left: pad,
+        top: sc(112),
+        right: pad + field_w,
+        bottom: sc(112) + input_h,
+    };
     let init_uw: Vec<u16> = initial_url
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -2383,13 +2423,12 @@ pub unsafe fn prompt_shortcut_dialog(
         windows::core::PCWSTR(init_uw.as_ptr()),
         WS_CHILD
             | WS_VISIBLE
-            | WS_BORDER
             | WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        90,
-        368,
-        26,
+        url_box.left + sc(12),
+        url_box.top + sc(8),
+        field_w - sc(24),
+        sc(20),
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HMENU(102 as _),
         hinstance,
@@ -2403,10 +2442,10 @@ pub unsafe fn prompt_shortcut_dialog(
         w!("STATIC"),
         w!(""),
         WS_CHILD | WS_VISIBLE,
-        18,
-        122,
-        368,
-        20,
+        pad,
+        sc(156),
+        field_w,
+        sc(20),
         hwnd,
         None,
         hinstance,
@@ -2415,32 +2454,24 @@ pub unsafe fn prompt_shortcut_dialog(
     .ok()?;
     SendMessageW(err_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
-    let done_hwnd = CreateWindowExW(
-        Default::default(),
-        w!("BUTTON"),
-        w!("Done"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        214,
-        154,
-        82,
-        30,
-        hwnd,
-        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
-        hinstance,
-        None,
-    )
-    .ok()?;
-    SendMessageW(done_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+    let btn_w = sc(90);
+    let btn_h = sc(34);
+    let btn_y = sc(188);
+    let done_x = cw - pad - btn_w;
+    let cancel_x = done_x - sc(10) - btn_w;
 
     let cancel_hwnd = CreateWindowExW(
         Default::default(),
         w!("BUTTON"),
         w!("Cancel"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        304,
-        154,
-        82,
-        30,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0000_000B), // BS_OWNERDRAW
+        cancel_x,
+        btn_y,
+        btn_w,
+        btn_h,
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::HMENU(2 as _),
         hinstance,
@@ -2449,14 +2480,39 @@ pub unsafe fn prompt_shortcut_dialog(
     .ok()?;
     SendMessageW(cancel_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
 
+    let done_hwnd = CreateWindowExW(
+        Default::default(),
+        w!("BUTTON"),
+        w!("Done"),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(0x0000_000B), // BS_OWNERDRAW
+        done_x,
+        btn_y,
+        btn_w,
+        btn_h,
+        hwnd,
+        windows::Win32::UI::WindowsAndMessaging::HMENU(1 as _),
+        hinstance,
+        None,
+    )
+    .ok()?;
+    SendMessageW(done_hwnd, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+
     let st = Box::new(ShortcutDialogState {
         name_hwnd,
         url_hwnd,
         err_hwnd,
         done_hwnd,
+        cancel_hwnd,
+        name_box,
+        url_box,
         bg_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.dialog_bg)),
         edit_brush: CreateSolidBrush(windows::Win32::Foundation::COLORREF(palette.input_bg)),
         palette,
+        dpi,
+        dirty: false,
         result: None,
         done: false,
     });
@@ -2472,18 +2528,20 @@ pub unsafe fn prompt_shortcut_dialog(
     while !(*st_ptr).done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
         if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
             if msg.wParam.0 == 0x0D {
-                // Enter -> submit if valid
+                (*st_ptr).dirty = true;
                 if let Some(pair) = update_shortcut_dialog_validation(&*st_ptr) {
                     (*st_ptr).result = Some(pair);
                     (*st_ptr).done = true;
                     break;
                 }
             } else if msg.wParam.0 == 0x1B {
-                // Escape -> cancel
                 (*st_ptr).result = None;
                 (*st_ptr).done = true;
                 break;
             }
+        }
+        if windows::Win32::UI::WindowsAndMessaging::IsDialogMessageW(hwnd, &msg).as_bool() {
+            continue;
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -2493,6 +2551,22 @@ pub unsafe fn prompt_shortcut_dialog(
     let _ = EnableWindow(parent, true);
     let _ = DestroyWindow(hwnd);
     res
+}
+
+unsafe fn draw_rounded_gdi_box(hdc: HDC, r: RECT, radius: i32, fill_rgb: u32, border_rgb: u32) {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::{
+        CreatePen, CreateSolidBrush, DeleteObject, RoundRect, SelectObject, PS_SOLID,
+    };
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(border_rgb));
+    let brush = CreateSolidBrush(COLORREF(fill_rgb));
+    let old_pen = SelectObject(hdc, pen);
+    let old_brush = SelectObject(hdc, brush);
+    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(brush);
 }
 
 unsafe extern "system" fn shortcut_dlg_proc(
@@ -2507,6 +2581,84 @@ unsafe extern "system" fn shortcut_dlg_proc(
     }
     let st = &mut *ptr;
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
+            use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let focus = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            let rad = scale_px(10, st.dpi);
+            let name_border = if focus == st.name_hwnd {
+                st.palette.accent
+            } else {
+                st.palette.omnibox_border
+            };
+            let url_border = if focus == st.url_hwnd {
+                st.palette.accent
+            } else {
+                st.palette.omnibox_border
+            };
+            draw_rounded_gdi_box(hdc, st.name_box, rad, st.palette.input_bg, name_border);
+            draw_rounded_gdi_box(hdc, st.url_box, rad, st.palette.input_bg, url_border);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        0x002B => {
+            // WM_DRAWITEM for modern rounded Done / Cancel buttons
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::Graphics::Gdi::{
+                DrawTextW, FillRect, SetBkMode, SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+                TRANSPARENT,
+            };
+            #[repr(C)]
+            struct DrawItemStruct {
+                ctl_type: u32,
+                ctl_id: u32,
+                item_id: u32,
+                item_action: u32,
+                item_state: u32,
+                hwnd_item: HWND,
+                hdc: HDC,
+                rc_item: RECT,
+                item_data: usize,
+            }
+            let dis = &*(lparam.0 as *const DrawItemStruct);
+            let _ = FillRect(dis.hdc, &dis.rc_item, st.bg_brush);
+            let is_done = dis.ctl_id == 1;
+            let disabled = (dis.item_state & 0x0004) != 0; // ODS_DISABLED
+            let (fill, border, fg) = if is_done {
+                if disabled {
+                    (
+                        st.palette.surface_subtle,
+                        st.palette.border_subtle,
+                        st.palette.text_muted,
+                    )
+                } else {
+                    (st.palette.accent, st.palette.accent, 0x00FF_FFFF)
+                }
+            } else {
+                (
+                    st.palette.surface_subtle,
+                    st.palette.border_subtle,
+                    st.palette.text_primary,
+                )
+            };
+            let rad = scale_px(10, st.dpi);
+            draw_rounded_gdi_box(dis.hdc, dis.rc_item, rad, fill, border);
+            let _ = SetBkMode(dis.hdc, TRANSPARENT);
+            let _ = SetTextColor(dis.hdc, COLORREF(fg));
+            let mut txt: Vec<u16> = if is_done { "Done" } else { "Cancel" }
+                .encode_utf16()
+                .collect();
+            let mut rc = dis.rc_item;
+            let _ = DrawTextW(
+                dis.hdc,
+                &mut txt,
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = st.cancel_hwnd;
+            LRESULT(1)
+        }
         WM_CTLCOLORSTATIC => {
             let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
             let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
@@ -2538,6 +2690,7 @@ unsafe extern "system" fn shortcut_dlg_proc(
             let id = (wparam.0 & 0xFFFF) as usize;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if id == 1 {
+                st.dirty = true;
                 if let Some(pair) = update_shortcut_dialog_validation(st) {
                     st.result = Some(pair);
                     st.done = true;
@@ -2548,7 +2701,11 @@ unsafe extern "system" fn shortcut_dlg_proc(
             } else if (id == 101 || id == 102)
                 && code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE
             {
+                st.dirty = true;
                 let _ = update_shortcut_dialog_validation(st);
+            } else if (id == 101 || id == 102) && (code == 0x0100 || code == 0x0200) {
+                // EN_SETFOCUS / EN_KILLFOCUS -> repaint rounded input border
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
