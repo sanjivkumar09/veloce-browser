@@ -2622,11 +2622,26 @@ impl BrowserApp {
             SettingsCmd::SetAccent(rgb) => self.settings.current.accent_rgb = rgb,
             SettingsCmd::SetDensity(d) => self.settings.current.density = d,
             SettingsCmd::SetTabLayout(tl) => self.settings.current.tab_layout = tl,
+            SettingsCmd::SetTabShape(ts) => self.settings.current.tab_shape = ts,
             SettingsCmd::SetSidebarMode(sm) => self.settings.current.sidebar_mode = sm,
             SettingsCmd::ToggleBookmarksBar => {
                 self.settings.current.show_bookmarks_bar =
                     !self.settings.current.show_bookmarks_bar;
+                self.settings.current.bookmarks_bar_mode =
+                    if self.settings.current.show_bookmarks_bar {
+                        crate::core::settings::BookmarksBarMode::Always
+                    } else {
+                        crate::core::settings::BookmarksBarMode::Never
+                    };
                 if self.settings.current.show_bookmarks_bar {
+                    self.bookmarks_cache = self.storage.list_bookmarks(10);
+                }
+            }
+            SettingsCmd::SetBookmarksBarMode(mode) => {
+                self.settings.current.bookmarks_bar_mode = mode;
+                self.settings.current.show_bookmarks_bar =
+                    mode == crate::core::settings::BookmarksBarMode::Always;
+                if mode != crate::core::settings::BookmarksBarMode::Never {
                     self.bookmarks_cache = self.storage.list_bookmarks(10);
                 }
             }
@@ -2688,8 +2703,14 @@ impl BrowserApp {
             SettingsCmd::SetNewTabStyle(nts) => {
                 self.settings.current.new_tab.style = nts;
             }
+            SettingsCmd::SetBuiltinWallpaper(id) => {
+                self.settings.current.new_tab.wallpaper_path = id.map(str::to_string);
+            }
             SettingsCmd::SetWallpaperDim(d) => {
                 self.settings.current.new_tab.wallpaper_dim = d as f32 / 100.0;
+            }
+            SettingsCmd::SetWallpaperBlur(b) => {
+                self.settings.current.new_tab.wallpaper_blur = b as f32 / 100.0;
             }
             SettingsCmd::ResetAppearance => {
                 let def = BrowserSettings::default();

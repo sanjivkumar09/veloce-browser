@@ -27,8 +27,11 @@ pub enum NewTabHit {
 #[derive(Default)]
 pub struct WallpaperCache {
     loaded_path: Option<String>,
+    loaded_blur_pct: u8,
     bitmap: Option<(HBITMAP, i32, i32)>,
+    raw_bgra: Option<(Vec<u8>, u32, u32)>,
     bgra: Option<(Vec<u8>, u32, u32)>,
+    cache_key: u64,
 }
 
 impl Drop for WallpaperCache {
@@ -44,32 +47,150 @@ impl Drop for WallpaperCache {
 }
 
 impl WallpaperCache {
-    pub fn get_or_load_bgra(&mut self, path: Option<&str>) -> Option<(&[u8], u32, u32)> {
-        let _ = self.get_or_load(path)?;
-        self.bgra.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h))
-    }
-
-    pub fn get_or_load(&mut self, path: Option<&str>) -> Option<(HBITMAP, i32, i32)> {
+    pub fn get_or_load_bgra_with_blur(
+        &mut self,
+        path: Option<&str>,
+        blur: f32,
+    ) -> Option<(u64, &[u8], u32, u32)> {
         let p = path.filter(|s| !s.trim().is_empty())?;
-        if self.loaded_path.as_deref() == Some(p) {
-            return self.bitmap;
-        }
-        if let Some((old, _, _)) = self.bitmap.take() {
-            if !old.is_invalid() {
-                unsafe {
-                    let _ = DeleteObject(old);
+        let blur_pct = (blur.clamp(0.0, 1.0) * 100.0).round() as u8;
+        if self.loaded_path.as_deref() != Some(p) {
+            if let Some((old, _, _)) = self.bitmap.take() {
+                if !old.is_invalid() {
+                    unsafe {
+                        let _ = DeleteObject(old);
+                    }
                 }
             }
+            self.loaded_path = Some(p.to_string());
+            self.loaded_blur_pct = 255; // force blur recompute
+            if let Some(builtin_id) = p.strip_prefix("builtin:") {
+                let (buf, w, h) = generate_builtin_wallpaper(builtin_id);
+                self.raw_bgra = Some((buf, w, h));
+                self.bitmap = None;
+            } else if let Some((hbmp, w, h, bgra)) = load_wallpaper_hbitmap(p) {
+                self.bitmap = Some((hbmp, w, h));
+                self.raw_bgra = Some((bgra, w as u32, h as u32));
+            } else {
+                self.bitmap = None;
+                self.raw_bgra = None;
+                self.bgra = None;
+            }
         }
-        self.loaded_path = Some(p.to_string());
-        if let Some((hbmp, w, h, bgra)) = load_wallpaper_hbitmap(p) {
-            self.bitmap = Some((hbmp, w, h));
-            self.bgra = Some((bgra, w as u32, h as u32));
-        } else {
-            self.bitmap = None;
-            self.bgra = None;
+        let (raw, w, h) = self.raw_bgra.as_ref()?;
+        if self.loaded_blur_pct != blur_pct || self.bgra.is_none() {
+            self.loaded_blur_pct = blur_pct;
+            let mut out = raw.clone();
+            if blur_pct > 2 {
+                let radius = ((blur_pct as u32) / 14).clamp(1, 7) as usize;
+                box_blur_bgra(&mut out, *w as usize, *h as usize, radius);
+            }
+            let mut hash: u64 = 0x7777_0000_0000_0001 ^ (blur_pct as u64);
+            for b in p.bytes() {
+                hash = hash.wrapping_mul(1099511628211).wrapping_add(b as u64);
+            }
+            self.cache_key = hash;
+            self.bgra = Some((out, *w, *h));
         }
-        self.bitmap
+        self.bgra
+            .as_ref()
+            .map(|(v, bw, bh)| (self.cache_key, v.as_slice(), *bw, *bh))
+    }
+
+    #[allow(dead_code)]
+    pub fn get_or_load_bgra(&mut self, path: Option<&str>) -> Option<(&[u8], u32, u32)> {
+        let (_, slice, w, h) = self.get_or_load_bgra_with_blur(path, 0.0)?;
+        Some((slice, w, h))
+    }
+}
+
+fn generate_builtin_wallpaper(id: &str) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (480u32, 270u32);
+    let (c0, c1, accent): ([f32; 3], [f32; 3], [f32; 3]) = match id {
+        "ocean" => (
+            [24.0, 56.0, 82.0],
+            [16.0, 32.0, 50.0],
+            [120.0, 185.0, 210.0],
+        ),
+        "forest" => (
+            [26.0, 48.0, 36.0],
+            [15.0, 26.0, 21.0],
+            [126.0, 168.0, 134.0],
+        ),
+        "silk" => (
+            [234.0, 224.0, 208.0],
+            [198.0, 180.0, 155.0],
+            [248.0, 244.0, 236.0],
+        ),
+        "dusk" => (
+            [28.0, 26.0, 34.0],
+            [16.0, 16.0, 20.0],
+            [182.0, 155.0, 120.0],
+        ),
+        _ => (
+            [235.0, 231.0, 222.0],
+            [208.0, 202.0, 190.0],
+            [182.0, 155.0, 120.0],
+        ), // stone
+    };
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        let ty = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let tx = x as f32 / (w - 1) as f32;
+            let wave = ((tx * 4.5 + ty * 2.2).sin() * 0.5 + 0.5) * 0.22;
+            let diag = (tx * 0.45 + ty * 0.55).clamp(0.0, 1.0);
+            let idx = ((y * w + x) * 4) as usize;
+            for ch in 0..3 {
+                let base = c0[ch] * (1.0 - diag) + c1[ch] * diag;
+                let v = (base * (1.0 - wave) + accent[ch] * wave).clamp(0.0, 255.0) as u8;
+                buf[idx + (2 - ch)] = v; // BGRA
+            }
+            buf[idx + 3] = 255;
+        }
+    }
+    (buf, w, h)
+}
+
+fn box_blur_bgra(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if w < 2 || h < 2 || radius == 0 {
+        return;
+    }
+    let mut tmp = buf.to_vec();
+    let div = (radius * 2 + 1) as u32;
+    // Horizontal pass
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
+            for dx in -(radius as isize)..=(radius as isize) {
+                let sx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                let i = (y * w + sx) * 4;
+                sb += buf[i] as u32;
+                sg += buf[i + 1] as u32;
+                sr += buf[i + 2] as u32;
+            }
+            let o = (y * w + x) * 4;
+            tmp[o] = (sb / div) as u8;
+            tmp[o + 1] = (sg / div) as u8;
+            tmp[o + 2] = (sr / div) as u8;
+        }
+    }
+    // Vertical pass
+    for y in 0..h {
+        for x in 0..w {
+            let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
+            for dy in -(radius as isize)..=(radius as isize) {
+                let sy = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                let i = (sy * w + x) * 4;
+                sb += tmp[i] as u32;
+                sg += tmp[i + 1] as u32;
+                sr += tmp[i + 2] as u32;
+            }
+            let o = (y * w + x) * 4;
+            buf[o] = (sb / div) as u8;
+            buf[o + 1] = (sg / div) as u8;
+            buf[o + 2] = (sr / div) as u8;
+        }
     }
 }
 
@@ -592,8 +713,10 @@ pub unsafe fn paint_new_tab_d2d(
     }
 
     if !is_private {
-        if let Some((bgra, bw, bh)) = wallpapers.get_or_load_bgra(cfg.wallpaper_path.as_deref()) {
-            d2d.draw_bgra_bitmap(0x7777_0001, bw, bh, bgra, layout.area, 1.0);
+        if let Some((key, bgra, bw, bh)) =
+            wallpapers.get_or_load_bgra_with_blur(cfg.wallpaper_path.as_deref(), cfg.wallpaper_blur)
+        {
+            d2d.draw_bgra_bitmap(key, bw, bh, bgra, layout.area, 1.0);
             if cfg.wallpaper_dim > 0.01 {
                 d2d.fill_rect(
                     layout.area,

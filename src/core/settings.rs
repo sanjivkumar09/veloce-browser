@@ -82,6 +82,66 @@ pub struct NewTabShortcut {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TabShape {
+    #[default]
+    Classic,
+    Pill,
+    Sharp,
+}
+
+impl TabShape {
+    pub const ALL: [Self; 3] = [Self::Classic, Self::Pill, Self::Sharp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Pill => "Pill",
+            Self::Sharp => "Sharp",
+        }
+    }
+
+    pub fn radius_dp(self, vertical: bool) -> f32 {
+        match (self, vertical) {
+            (Self::Classic, false) => 8.0,
+            (Self::Classic, true) => 7.0,
+            (Self::Pill, false) => 15.0,
+            (Self::Pill, true) => 14.0,
+            (Self::Sharp, _) => 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarksBarMode {
+    Always,
+    NewTabOnly,
+    #[default]
+    Never,
+}
+
+impl BookmarksBarMode {
+    pub const ALL: [Self; 3] = [Self::Always, Self::NewTabOnly, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::NewTabOnly => "New Tab Only",
+            Self::Never => "Never",
+        }
+    }
+}
+
+pub const BUILTIN_WALLPAPERS: [(&str, &str); 5] = [
+    ("builtin:stone", "Stone"),
+    ("builtin:ocean", "Ocean"),
+    ("builtin:forest", "Forest"),
+    ("builtin:silk", "Silk"),
+    ("builtin:dusk", "Dusk"),
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewTabConfig {
@@ -93,6 +153,7 @@ pub struct NewTabConfig {
     pub background_rgb: Option<u32>,
     pub wallpaper_path: Option<String>,
     pub wallpaper_dim: f32,
+    pub wallpaper_blur: f32,
     pub shortcuts: Vec<NewTabShortcut>,
     pub hidden_frequent: Vec<String>,
 }
@@ -108,6 +169,7 @@ impl Default for NewTabConfig {
             background_rgb: None,
             wallpaper_path: None,
             wallpaper_dim: 0.35,
+            wallpaper_blur: 0.0,
             shortcuts: vec![
                 NewTabShortcut {
                     id: 1,
@@ -146,10 +208,12 @@ pub struct BrowserSettings {
     pub motion_intensity: MotionIntensity,
     pub backdrop_style: BackdropStyle,
     pub tab_layout: TabLayoutMode,
+    pub tab_shape: TabShape,
     pub sidebar_mode: SidebarMode,
     pub sidebar_width: i32,
     pub sidebar_visible: bool,
     pub show_bookmarks_bar: bool,
+    pub bookmarks_bar_mode: BookmarksBarMode,
     pub show_bookmark_btn: bool,
     pub show_downloads_btn: bool,
     pub show_devtools_btn: bool,
@@ -186,10 +250,12 @@ impl Default for BrowserSettings {
             motion_intensity: MotionIntensity::Full,
             backdrop_style: BackdropStyle::Solid,
             tab_layout: TabLayoutMode::Horizontal,
+            tab_shape: TabShape::Classic,
             sidebar_mode: SidebarMode::Expanded,
             sidebar_width: 236,
             sidebar_visible: true,
             show_bookmarks_bar: false,
+            bookmarks_bar_mode: BookmarksBarMode::Never,
             show_bookmark_btn: true,
             show_downloads_btn: true,
             show_devtools_btn: false,
@@ -218,6 +284,14 @@ impl Default for BrowserSettings {
 }
 
 impl BrowserSettings {
+    pub fn effective_bookmarks_bar_visible(&self, is_new_tab: bool) -> bool {
+        match self.bookmarks_bar_mode {
+            BookmarksBarMode::Always => true,
+            BookmarksBarMode::NewTabOnly => is_new_tab,
+            BookmarksBarMode::Never => self.show_bookmarks_bar,
+        }
+    }
+
     pub fn migrate(mut self) -> Self {
         if self.schema_version < SETTINGS_SCHEMA_VERSION {
             self.schema_version = SETTINGS_SCHEMA_VERSION;

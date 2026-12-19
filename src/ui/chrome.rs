@@ -152,11 +152,12 @@ impl ChromeLayout {
             scale_px(settings.density.tab_strip_height_dp(), dpi)
         };
         let toolbar_h = scale_px(settings.density.toolbar_height_dp(), dpi);
-        let bookmarks_h = if settings.show_bookmarks_bar {
-            scale_px(28, dpi)
-        } else {
-            0
-        };
+        let show_bookmarks = settings.effective_bookmarks_bar_visible(
+            tab_mgr
+                .active_tab()
+                .is_some_and(|t| t.url == crate::ui::window::VELOCE_NEWTAB_URL),
+        );
+        let bookmarks_h = if show_bookmarks { scale_px(28, dpi) } else { 0 };
 
         layout.tab_strip_height = tab_strip_h;
         layout.top_chrome_height = tab_strip_h + toolbar_h + bookmarks_h;
@@ -524,7 +525,7 @@ impl ChromeLayout {
         };
 
         // Optional Bookmarks Bar
-        if settings.show_bookmarks_bar {
+        if show_bookmarks {
             let b_top = tab_strip_h + toolbar_h;
             layout.bookmarks_bar_rect = RECT {
                 left: 0,
@@ -1620,6 +1621,7 @@ pub unsafe fn paint_chrome_d2d(
     }
     let dpi_s = (layout.dpi as f32 / 96.0).max(1.0);
     let corner = settings.density.corner_radius_dp() as f32 * dpi_s;
+    let tab_corner = settings.tab_shape.radius_dp(layout.sidebar_width > 0) * dpi_s;
     let strip_bg = palette.tab_strip_bg;
 
     // 1. Tab strip / Sidebar background
@@ -1773,9 +1775,9 @@ pub unsafe fn paint_chrome_d2d(
         }
 
         if is_active {
-            d2d.fill_rounded_rect(draw_tr, corner, palette.tab_active_bg, 1.0);
+            d2d.fill_rounded_rect(draw_tr, tab_corner, palette.tab_active_bg, 1.0);
             if layout.sidebar_width > 0 {
-                d2d.stroke_rounded_rect(draw_tr, corner, palette.border_subtle, 1.0, 1.0);
+                d2d.stroke_rounded_rect(draw_tr, tab_corner, palette.border_subtle, 1.0, 1.0);
                 d2d.fill_rounded_rect(
                     RECT {
                         left: draw_tr.left + scale_px(3, layout.dpi),
@@ -1787,7 +1789,7 @@ pub unsafe fn paint_chrome_d2d(
                     palette.accent,
                     0.85,
                 );
-            } else {
+            } else if settings.tab_shape != crate::core::settings::TabShape::Pill {
                 // Merge active tab bottom seamlessly into toolbar_bg
                 d2d.fill_rect(
                     RECT {
@@ -1802,10 +1804,10 @@ pub unsafe fn paint_chrome_d2d(
             }
         } else if pressed_hit == Some(ChromeHit::Tab(tab_idx)) {
             let bg = lerp_colorref(strip_bg, palette.pressed_bg, press_t.max(0.75));
-            d2d.fill_rounded_rect(draw_tr, corner, bg, 1.0);
+            d2d.fill_rounded_rect(draw_tr, tab_corner, bg, 1.0);
         } else if is_hover {
             let bg = lerp_colorref(strip_bg, palette.tab_hover_bg, tab_hover_t.max(0.25));
-            d2d.fill_rounded_rect(draw_tr, corner, bg, 1.0);
+            d2d.fill_rounded_rect(draw_tr, tab_corner, bg, 1.0);
         }
 
         if let Some(gid) = tab.group_id {
@@ -2232,9 +2234,7 @@ pub unsafe fn paint_chrome_d2d(
     );
 
     // 9. Optional Bookmarks Bar
-    if settings.show_bookmarks_bar
-        && layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top
-    {
+    if layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top {
         d2d.fill_rect(layout.bookmarks_bar_rect, palette.toolbar_bg, 1.0);
         for (i, r) in layout.bookmark_item_rects.iter().enumerate() {
             if let Some(bm) = bookmarks.get(i) {

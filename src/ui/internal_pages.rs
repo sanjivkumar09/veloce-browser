@@ -798,18 +798,63 @@ unsafe fn paint_settings_page(
                     px += pill_w + scale_px(10, dpi);
                 }
             }
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for shape in crate::core::settings::TabShape::ALL {
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + pill_w,
+                            bottom: y + pill_h,
+                        },
+                        shape.label(),
+                        settings.tab_shape == shape,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetTabShape(shape)),
+                    );
+                    px += pill_w + scale_px(10, dpi);
+                }
+            }
             y += pill_h + scale_px(18, dpi);
 
-            section_hdr(d2d, &mut y, "Toolbar Customization");
-            toggle_row(
-                d2d,
-                &mut y,
-                hit_rects,
-                "Show Bookmarks Bar",
-                "Display saved bookmarks directly below the address bar",
-                settings.show_bookmarks_bar,
-                InternalHitAction::Settings(SettingsCmd::ToggleBookmarksBar),
-            );
+            section_hdr(d2d, &mut y, "Toolbar & Bookmarks Bar");
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
+                for bm_mode in crate::core::settings::BookmarksBarMode::ALL {
+                    let bw = scale_px(116, dpi);
+                    let cur = if settings.bookmarks_bar_mode
+                        == crate::core::settings::BookmarksBarMode::Never
+                        && settings.show_bookmarks_bar
+                    {
+                        crate::core::settings::BookmarksBarMode::Always
+                    } else {
+                        settings.bookmarks_bar_mode
+                    };
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + bw,
+                            bottom: y + pill_h,
+                        },
+                        bm_mode.label(),
+                        cur == bm_mode,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetBookmarksBarMode(bm_mode)),
+                    );
+                    px += bw + scale_px(10, dpi);
+                }
+            }
+            y += pill_h + scale_px(14, dpi);
             toggle_row(
                 d2d,
                 &mut y,
@@ -917,7 +962,7 @@ unsafe fn paint_settings_page(
                 InternalHitAction::Settings(SettingsCmd::ToggleNewTabFrequent),
             );
 
-            section_hdr(d2d, &mut y, "Wallpaper & Reset");
+            section_hdr(d2d, &mut y, "Curated Wallpapers, Blur & Dim");
             if y + pill_h > main_r.top && y < main_r.bottom {
                 let mut px = left;
                 draw_pill_btn(
@@ -925,37 +970,63 @@ unsafe fn paint_settings_page(
                     RECT {
                         left: px,
                         top: y,
-                        right: px + scale_px(156, dpi),
+                        right: px + scale_px(76, dpi),
                         bottom: y + pill_h,
                     },
-                    "Choose Wallpaper...",
-                    settings.new_tab.wallpaper_path.is_some(),
+                    "Solid",
+                    settings.new_tab.wallpaper_path.is_none(),
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::SetBuiltinWallpaper(None)),
+                );
+                px += scale_px(84, dpi);
+                for (id, label) in crate::core::settings::BUILTIN_WALLPAPERS {
+                    let sel = settings.new_tab.wallpaper_path.as_deref() == Some(id);
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + scale_px(82, dpi),
+                            bottom: y + pill_h,
+                        },
+                        label,
+                        sel,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetBuiltinWallpaper(Some(id))),
+                    );
+                    px += scale_px(90, dpi);
+                }
+                let is_custom = settings
+                    .new_tab
+                    .wallpaper_path
+                    .as_deref()
+                    .is_some_and(|p| !p.starts_with("builtin:"));
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left: px,
+                        top: y,
+                        right: px + scale_px(110, dpi),
+                        bottom: y + pill_h,
+                    },
+                    "Custom...",
+                    is_custom,
                     false,
                     dpi_s,
                     palette,
                     hit_rects,
                     InternalHitAction::ChooseWallpaper,
                 );
-                px += scale_px(164, dpi);
-                if settings.new_tab.wallpaper_path.is_some() {
-                    draw_pill_btn(
-                        d2d,
-                        RECT {
-                            left: px,
-                            top: y,
-                            right: px + scale_px(124, dpi),
-                            bottom: y + pill_h,
-                        },
-                        "Clear Wallpaper",
-                        false,
-                        false,
-                        dpi_s,
-                        palette,
-                        hit_rects,
-                        InternalHitAction::ClearWallpaper,
-                    );
-                    px += scale_px(132, dpi);
-                }
+            }
+            y += pill_h + scale_px(10, dpi);
+            if y + pill_h > main_r.top && y < main_r.bottom {
+                let mut px = left;
                 for dim in [0u8, 15, 35, 55] {
                     let sel = ((settings.new_tab.wallpaper_dim * 100.0).round() as i32
                         - dim as i32)
@@ -966,7 +1037,7 @@ unsafe fn paint_settings_page(
                         RECT {
                             left: px,
                             top: y,
-                            right: px + scale_px(78, dpi),
+                            right: px + scale_px(76, dpi),
                             bottom: y + pill_h,
                         },
                         &format!("Dim {dim}%"),
@@ -978,6 +1049,29 @@ unsafe fn paint_settings_page(
                         InternalHitAction::Settings(SettingsCmd::SetWallpaperDim(dim)),
                     );
                     px += scale_px(84, dpi);
+                }
+                for blur in [0u8, 25, 50, 75, 100] {
+                    let sel = ((settings.new_tab.wallpaper_blur * 100.0).round() as i32
+                        - blur as i32)
+                        .abs()
+                        <= 8;
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: px,
+                            top: y,
+                            right: px + scale_px(80, dpi),
+                            bottom: y + pill_h,
+                        },
+                        &format!("Blur {blur}%"),
+                        sel,
+                        false,
+                        dpi_s,
+                        palette,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SetWallpaperBlur(blur)),
+                    );
+                    px += scale_px(86, dpi);
                 }
             }
             y += pill_h + scale_px(12, dpi);
