@@ -1,11 +1,7 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, SetBkMode, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HFONT, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -17,7 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::shield::{ShieldMode, TabShieldCounts};
 use crate::core::theme::ThemePalette;
-use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
+use crate::ui::chrome::{pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
 
 pub const WM_APP_SHIELD_CMD: u32 = 0x8060;
 pub const WM_APP_SHIELD_CLOSED: u32 = 0x8061;
@@ -41,11 +38,13 @@ struct ShieldPanelState {
     browser_hwnd: HWND,
     snap: ShieldPanelSnapshot,
     palette: ThemePalette,
+    #[allow(dead_code)]
     font: HFONT,
     dpi: u32,
     toggle_site_rect: RECT,
     mode_rects: [(ShieldMode, RECT); 3],
     privacy_settings_rect: RECT,
+    d2d: Option<D2dRenderer>,
 }
 
 pub struct ShieldPanelWindow {
@@ -119,6 +118,7 @@ impl ShieldPanelWindow {
                 (ShieldMode::Strict, RECT::default()),
             ],
             privacy_settings_rect: RECT::default(),
+            d2d: D2dRenderer::new().ok(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -202,21 +202,12 @@ unsafe extern "system" fn shield_wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
-            let mem = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old = SelectObject(mem, bmp);
-
-            paint_shield(mem, w, h, st);
-
-            let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
+            paint_shield_d2d(hwnd, w, h, st);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -235,18 +226,54 @@ unsafe extern "system" fn shield_wnd_proc(
     }
 }
 
-unsafe fn paint_shield(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    w: i32,
-    h: i32,
-    st: &mut ShieldPanelState,
-) {
-    let p = &st.palette;
+unsafe fn paint_shield_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ShieldPanelState) {
+    let p = st.palette;
     let dpi = st.dpi;
-    let prev = SelectObject(hdc, st.font);
-    SetBkMode(hdc, TRANSPARENT);
-    fill_solid(
-        hdc,
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
+    let pad = scale_px(16, dpi);
+    let inner_w = w - pad * 2;
+    let btn_h = scale_px(30, dpi);
+
+    let mut y = pad + scale_px(108, dpi);
+    st.toggle_site_rect = RECT {
+        left: pad,
+        top: y,
+        right: w - pad,
+        bottom: y + btn_h,
+    };
+    y += btn_h + scale_px(12, dpi);
+    let seg_w = (inner_w - scale_px(8, dpi)) / 3;
+    for (i, m) in ShieldMode::ALL.iter().enumerate() {
+        st.mode_rects[i] = (
+            *m,
+            RECT {
+                left: pad + i as i32 * (seg_w + scale_px(4, dpi)),
+                top: y,
+                right: if i == 2 {
+                    w - pad
+                } else {
+                    pad + i as i32 * (seg_w + scale_px(4, dpi)) + seg_w
+                },
+                bottom: y + btn_h,
+            },
+        );
+    }
+    y += btn_h + scale_px(12, dpi);
+    st.privacy_settings_rect = RECT {
+        left: pad,
+        top: y,
+        right: w - pad,
+        bottom: y + btn_h,
+    };
+
+    let Some(ref mut d2d) = st.d2d else {
+        return;
+    };
+    if !d2d.begin_draw(hwnd, w as u32, h as u32) {
+        return;
+    }
+
+    d2d.fill_rect(
         RECT {
             left: 0,
             top: 0,
@@ -254,26 +281,42 @@ unsafe fn paint_shield(
             bottom: h,
         },
         p.toolbar_bg,
+        1.0,
     );
 
-    let pad = scale_px(16, dpi);
-    let inner_w = w - pad * 2;
+    let icon_r = RECT {
+        left: pad,
+        top: pad,
+        right: pad + scale_px(24, dpi),
+        bottom: pad + scale_px(24, dpi),
+    };
+    let active = st.snap.mode != ShieldMode::Off && !st.snap.site_disabled;
+    d2d.draw_icon(
+        VectorIcon::Shield,
+        icon_r,
+        if active { p.accent } else { p.text_muted },
+        1.0,
+        dpi_s,
+    );
+
     let host_lbl = if st.snap.host.is_empty() {
         "Internal / Local Page"
     } else {
         &st.snap.host
     };
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         host_lbl,
         RECT {
-            left: pad,
+            left: icon_r.right + scale_px(8, dpi),
             top: pad,
             right: w - pad,
             bottom: pad + scale_px(22, dpi),
         },
         p.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        1.0,
+        TextStyle::BodySemiBold,
+        TextAlign::Left,
+        dpi_s,
     );
 
     let status = if st.snap.mode == ShieldMode::Off {
@@ -283,23 +326,22 @@ unsafe fn paint_shield(
     } else {
         "Status: Active Filtering"
     };
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         status,
         RECT {
             left: pad,
-            top: pad + scale_px(24, dpi),
+            top: pad + scale_px(26, dpi),
             right: w - pad,
-            bottom: pad + scale_px(44, dpi),
+            bottom: pad + scale_px(46, dpi),
         },
-        if st.snap.mode != ShieldMode::Off && !st.snap.site_disabled {
-            p.accent
-        } else {
-            p.text_muted
-        },
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        if active { p.accent } else { p.text_muted },
+        1.0,
+        TextStyle::Caption,
+        TextAlign::Left,
+        dpi_s,
     );
 
+    let mut cy = pad + scale_px(54, dpi);
     let ads_txt = format!(
         "Blocked Advertising Requests: {}",
         st.snap.counts.blocked_ads
@@ -308,110 +350,88 @@ unsafe fn paint_shield(
         "Blocked Tracking Requests: {}",
         st.snap.counts.blocked_trackers
     );
-    draw_text_aligned(
-        hdc,
-        &ads_txt,
-        RECT {
-            left: pad,
-            top: pad + scale_px(54, dpi),
-            right: w - pad,
-            bottom: pad + scale_px(74, dpi),
-        },
-        p.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
-    draw_text_aligned(
-        hdc,
-        &trk_txt,
-        RECT {
-            left: pad,
-            top: pad + scale_px(76, dpi),
-            right: w - pad,
-            bottom: pad + scale_px(96, dpi),
-        },
-        p.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
+    for line in [ads_txt, trk_txt] {
+        d2d.draw_text_scaled(
+            &line,
+            RECT {
+                left: pad,
+                top: cy,
+                right: w - pad,
+                bottom: cy + scale_px(20, dpi),
+            },
+            p.text_primary,
+            0.9,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+        cy += scale_px(20, dpi);
+    }
 
-    let btn_h = scale_px(28, dpi);
-    let mut y = pad + scale_px(108, dpi);
-    st.toggle_site_rect = RECT {
-        left: pad,
-        top: y,
-        right: w - pad,
-        bottom: y + btn_h,
-    };
-    let site_btn_lbl = if st.snap.site_disabled {
+    let toggle_lbl = if st.snap.site_disabled {
         "Enable Shield for This Site"
     } else {
         "Disable Shield for This Site"
     };
-    draw_round_box(
-        hdc,
-        st.toggle_site_rect,
-        scale_px(6, dpi),
-        p.omnibox_bg,
-        p.omnibox_border,
-    );
-    draw_text_aligned(
-        hdc,
-        site_btn_lbl,
+    d2d.fill_rounded_rect(st.toggle_site_rect, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+    d2d.stroke_rounded_rect(st.toggle_site_rect, 7.0 * dpi_s, p.omnibox_border, 1.0, 1.0);
+    d2d.draw_text_scaled(
+        toggle_lbl,
         st.toggle_site_rect,
         p.text_primary,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        1.0,
+        TextStyle::Body,
+        TextAlign::Center,
+        dpi_s,
     );
 
-    y += btn_h + scale_px(14, dpi);
-    let seg_w = (inner_w - scale_px(8, dpi)) / 3;
-    for (i, m) in ShieldMode::ALL.iter().enumerate() {
-        let r = RECT {
-            left: pad + i as i32 * (seg_w + scale_px(4, dpi)),
-            top: y,
-            right: if i == 2 {
-                w - pad
-            } else {
-                pad + i as i32 * (seg_w + scale_px(4, dpi)) + seg_w
-            },
-            bottom: y + btn_h,
-        };
-        st.mode_rects[i] = (*m, r);
-        let sel = st.snap.mode == *m;
+    for (m, r) in st.mode_rects {
+        let sel = st.snap.mode == m;
         let (bg, fg) = if sel {
             (p.accent, 0x00FFFFFF)
         } else {
             (p.omnibox_bg, p.text_primary)
         };
-        draw_round_box(hdc, r, scale_px(6, dpi), bg, p.omnibox_border);
-        draw_text_aligned(
-            hdc,
+        d2d.fill_rounded_rect(r, 7.0 * dpi_s, bg, 1.0);
+        d2d.stroke_rounded_rect(
+            r,
+            7.0 * dpi_s,
+            if sel { p.accent } else { p.omnibox_border },
+            1.0,
+            1.0,
+        );
+        d2d.draw_text_scaled(
             m.label(),
             r,
             fg,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            1.0,
+            if sel {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Center,
+            dpi_s,
         );
     }
 
-    y += btn_h + scale_px(14, dpi);
-    st.privacy_settings_rect = RECT {
-        left: pad,
-        top: y,
-        right: w - pad,
-        bottom: y + btn_h,
-    };
-    draw_round_box(
-        hdc,
+    d2d.fill_rounded_rect(st.privacy_settings_rect, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+    d2d.stroke_rounded_rect(
         st.privacy_settings_rect,
-        scale_px(6, dpi),
-        p.omnibox_bg,
+        7.0 * dpi_s,
         p.omnibox_border,
+        1.0,
+        1.0,
     );
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         "Privacy & Security Settings...",
         st.privacy_settings_rect,
         p.text_primary,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+        1.0,
+        TextStyle::Body,
+        TextAlign::Center,
+        dpi_s,
     );
 
-    SelectObject(hdc, prev);
+    d2d.end_draw();
 }

@@ -10,8 +10,10 @@ use crate::core::favicon_cache::FaviconCache;
 use crate::core::history::BookmarkEntry;
 use crate::core::settings::{BrowserSettings, SidebarMode, TabLayoutMode};
 use crate::core::tab::{TabLifecycleState, TabManager};
-use crate::core::theme::{rgb_to_colorref, ThemePalette};
+use crate::core::theme::{lerp_colorref, rgb_to_colorref, ThemePalette};
 use crate::core::workspace::{TabGroupId, WorkspaceId};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
+use crate::ui::motion::MotionState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromeHit {
@@ -37,6 +39,10 @@ pub enum ChromeHit {
     Profile,
     Fullscreen,
     Settings,
+    Menu,
+    CaptionMinimize,
+    CaptionMaximize,
+    CaptionClose,
     BookmarkBarItem(usize),
 }
 
@@ -71,6 +77,10 @@ pub struct ChromeLayout {
     pub profile_rect: RECT,
     pub fullscreen_rect: RECT,
     pub settings_rect: RECT,
+    pub menu_rect: RECT,
+    pub caption_min_rect: RECT,
+    pub caption_max_rect: RECT,
+    pub caption_close_rect: RECT,
     pub bookmark_item_rects: Vec<RECT>,
     pub overflow_active: bool,
 }
@@ -121,6 +131,10 @@ impl ChromeLayout {
             profile_rect: RECT::default(),
             fullscreen_rect: RECT::default(),
             settings_rect: RECT::default(),
+            menu_rect: RECT::default(),
+            caption_min_rect: RECT::default(),
+            caption_max_rect: RECT::default(),
+            caption_close_rect: RECT::default(),
             bookmark_item_rects: Vec::new(),
             overflow_active: false,
         };
@@ -168,9 +182,30 @@ impl ChromeLayout {
                 x += ws_w + scale_px(4, dpi);
             }
 
+            let cap_w = scale_px(42, dpi);
+            let cap_total = cap_w * 3;
+            layout.caption_min_rect = RECT {
+                left: width - cap_total,
+                top: 0,
+                right: width - cap_w * 2,
+                bottom: tab_strip_h,
+            };
+            layout.caption_max_rect = RECT {
+                left: width - cap_w * 2,
+                top: 0,
+                right: width - cap_w,
+                bottom: tab_strip_h,
+            };
+            layout.caption_close_rect = RECT {
+                left: width - cap_w,
+                top: 0,
+                right: width,
+                bottom: tab_strip_h,
+            };
+
             let tabs_start = x + scale_px(4, dpi);
-            let tabs_end =
-                (width - pad - new_tab_w - scroll_w * 2 - scale_px(8, dpi)).max(tabs_start + 40);
+            let tabs_end = (width - cap_total - pad - new_tab_w - scroll_w * 2 - scale_px(8, dpi))
+                .max(tabs_start + 40);
             let avail_w = tabs_end - tabs_start;
 
             let pinned_w = scale_px(36, dpi);
@@ -232,16 +267,17 @@ impl ChromeLayout {
                 bottom: tab_strip_h - scale_px(2, dpi),
             };
             if layout.overflow_active {
+                let cap_total = scale_px(42, dpi) * 3;
                 layout.scroll_prev_rect = RECT {
-                    left: width - pad - scroll_w * 2 - scale_px(2, dpi),
+                    left: width - cap_total - pad - scroll_w * 2 - scale_px(2, dpi),
                     top: tab_top + scale_px(2, dpi),
-                    right: width - pad - scroll_w - scale_px(2, dpi),
+                    right: width - cap_total - pad - scroll_w - scale_px(2, dpi),
                     bottom: tab_strip_h - scale_px(2, dpi),
                 };
                 layout.scroll_next_rect = RECT {
-                    left: width - pad - scroll_w,
+                    left: width - cap_total - pad - scroll_w,
                     top: tab_top + scale_px(2, dpi),
-                    right: width - pad,
+                    right: width - cap_total - pad,
                     bottom: tab_strip_h - scale_px(2, dpi),
                 };
             }
@@ -381,6 +417,29 @@ impl ChromeLayout {
 
         // Right-side customizable buttons
         let mut rx = width - pad;
+        if vertical {
+            let cap_w = scale_px(42, dpi);
+            let cap_total = cap_w * 3;
+            layout.caption_min_rect = RECT {
+                left: width - cap_total,
+                top: 0,
+                right: width - cap_w * 2,
+                bottom: toolbar_h,
+            };
+            layout.caption_max_rect = RECT {
+                left: width - cap_w * 2,
+                top: 0,
+                right: width - cap_w,
+                bottom: toolbar_h,
+            };
+            layout.caption_close_rect = RECT {
+                left: width - cap_w,
+                top: 0,
+                right: width,
+                bottom: toolbar_h,
+            };
+            rx = width - cap_total - pad;
+        }
         let mut alloc_right = |enabled: bool| -> RECT {
             if !enabled {
                 return RECT::default();
@@ -395,6 +454,7 @@ impl ChromeLayout {
             r
         };
 
+        layout.menu_rect = alloc_right(true);
         layout.settings_rect = alloc_right(true);
         layout.fullscreen_rect = alloc_right(true);
         layout.profile_rect = alloc_right(settings.show_profile_btn);
@@ -538,6 +598,18 @@ impl ChromeLayout {
         if pt_in_rect(self.settings_rect, x, y) {
             return ChromeHit::Settings;
         }
+        if pt_in_rect(self.menu_rect, x, y) {
+            return ChromeHit::Menu;
+        }
+        if pt_in_rect(self.caption_min_rect, x, y) {
+            return ChromeHit::CaptionMinimize;
+        }
+        if pt_in_rect(self.caption_max_rect, x, y) {
+            return ChromeHit::CaptionMaximize;
+        }
+        if pt_in_rect(self.caption_close_rect, x, y) {
+            return ChromeHit::CaptionClose;
+        }
         for (i, r) in self.bookmark_item_rects.iter().enumerate() {
             if pt_in_rect(*r, x, y) {
                 return ChromeHit::BookmarkBarItem(i);
@@ -546,6 +618,7 @@ impl ChromeLayout {
         ChromeHit::None
     }
 
+    #[allow(dead_code)]
     pub fn rect_for_hit(&self, hit: ChromeHit) -> Option<RECT> {
         let r = match hit {
             ChromeHit::Back => self.back_rect,
@@ -558,6 +631,7 @@ impl ChromeLayout {
             ChromeHit::Profile => self.profile_rect,
             ChromeHit::Fullscreen => self.fullscreen_rect,
             ChromeHit::Settings => self.settings_rect,
+            ChromeHit::Menu => self.menu_rect,
             ChromeHit::NewTab => self.new_tab_rect,
             _ => return None,
         };
@@ -567,6 +641,18 @@ impl ChromeLayout {
             None
         }
     }
+
+    pub fn is_caption_drag(&self, x: i32, y: i32) -> bool {
+        if self.top_chrome_height == 0 {
+            return false;
+        }
+        let in_top_bar = if self.tab_strip_height > 0 {
+            y >= 0 && y < self.tab_strip_height
+        } else {
+            y >= 0 && y < self.top_chrome_height
+        };
+        in_top_bar && self.hit_test(x, y) == ChromeHit::None
+    }
 }
 
 pub fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
@@ -574,6 +660,7 @@ pub fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub unsafe fn paint_chrome(
     hdc: HDC,
     layout: &ChromeLayout,
@@ -1128,6 +1215,7 @@ pub unsafe fn paint_chrome(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 unsafe fn draw_icon_btn(
     hdc: HDC,
     rect: RECT,
@@ -1242,6 +1330,7 @@ unsafe fn draw_icon_btn(
     let _ = DeleteObject(pen);
 }
 
+#[allow(dead_code)]
 unsafe fn draw_line_x(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
@@ -1256,6 +1345,7 @@ unsafe fn draw_line_x(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
     let _ = DeleteObject(pen);
 }
 
+#[allow(dead_code)]
 unsafe fn draw_line_reload(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
     let cx = (rect.left + rect.right) / 2;
     let cy = (rect.top + rect.bottom) / 2;
@@ -1272,6 +1362,7 @@ unsafe fn draw_line_reload(hdc: HDC, rect: RECT, fg: u32, dpi: u32) {
     let _ = DeleteObject(pen);
 }
 
+#[allow(dead_code)]
 unsafe fn draw_site_info_icon(
     hdc: HDC,
     rect: RECT,
@@ -1315,6 +1406,7 @@ unsafe fn draw_site_info_icon(
     let _ = DeleteObject(pen);
 }
 
+#[allow(dead_code)]
 unsafe fn draw_shield_icon(
     hdc: HDC,
     rect: RECT,
@@ -1382,6 +1474,7 @@ unsafe fn draw_shield_icon(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 unsafe fn draw_toolbar_btn(
     hdc: HDC,
     rect: RECT,
@@ -1422,12 +1515,14 @@ unsafe fn draw_toolbar_btn(
     );
 }
 
+#[allow(dead_code)]
 pub unsafe fn fill_solid(hdc: HDC, rect: RECT, colorref: u32) {
     let brush = CreateSolidBrush(COLORREF(colorref));
     FillRect(hdc, &rect, brush);
     let _ = DeleteObject(brush);
 }
 
+#[allow(dead_code)]
 pub unsafe fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: u32, border: u32) {
     let brush = CreateSolidBrush(COLORREF(fill));
     let pen = CreatePen(PS_SOLID, 1, COLORREF(border));
@@ -1448,6 +1543,7 @@ pub unsafe fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: u32, borde
     let _ = DeleteObject(pen);
 }
 
+#[allow(dead_code)]
 pub unsafe fn draw_text_aligned(
     hdc: HDC,
     text: &str,
@@ -1459,5 +1555,689 @@ pub unsafe fn draw_text_aligned(
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     if !wide.is_empty() {
         DrawTextW(hdc, &mut wide, &mut rect, flags);
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn paint_chrome_d2d(
+    d2d: &mut D2dRenderer,
+    layout: &ChromeLayout,
+    tab_mgr: &TabManager,
+    settings: &BrowserSettings,
+    bookmarks: &[BookmarkEntry],
+    favicons: &FaviconCache,
+    hover: ChromeHit,
+    focused_hit: Option<ChromeHit>,
+    palette: &ThemePalette,
+    is_private: bool,
+    profile_name: &str,
+    shield_active: bool,
+    is_maximized: bool,
+    motion: &MotionState,
+    now: std::time::Instant,
+) {
+    if layout.top_chrome_height == 0 && layout.sidebar_width == 0 {
+        return;
+    }
+    let dpi_s = (layout.dpi as f32 / 96.0).max(1.0);
+    let corner = settings.density.corner_radius_dp() as f32 * dpi_s;
+    let strip_bg = if is_private {
+        rgb_to_colorref(0x161224)
+    } else {
+        palette.tab_strip_bg
+    };
+
+    // 1. Tab strip / Sidebar background
+    if layout.tab_strip_height > 0 {
+        d2d.fill_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: layout.width,
+                bottom: layout.tab_strip_height,
+            },
+            strip_bg,
+            1.0,
+        );
+    }
+    if layout.sidebar_width > 0 {
+        d2d.fill_rect(
+            RECT {
+                left: 0,
+                top: layout.top_chrome_height,
+                right: layout.sidebar_width,
+                bottom: layout.height,
+            },
+            strip_bg,
+            1.0,
+        );
+        d2d.draw_line(
+            (layout.sidebar_width - 1) as f32,
+            layout.top_chrome_height as f32,
+            (layout.sidebar_width - 1) as f32,
+            layout.height as f32,
+            palette.separator,
+            1.0,
+            1.0,
+        );
+        if layout.sidebar_mode_rect.right > layout.sidebar_mode_rect.left {
+            let hov = hover == ChromeHit::SidebarToggleMode;
+            if hov {
+                d2d.fill_rounded_rect(layout.sidebar_mode_rect, corner, palette.tab_hover_bg, 1.0);
+            }
+            d2d.draw_icon(
+                VectorIcon::Sidebar,
+                layout.sidebar_mode_rect,
+                palette.text_primary,
+                1.0,
+                dpi_s,
+            );
+        }
+    }
+
+    // 2. Toolbar background
+    let toolbar_top = layout.tab_strip_height;
+    let toolbar_bottom = toolbar_top + scale_px(settings.density.toolbar_height_dp(), layout.dpi);
+    d2d.fill_rect(
+        RECT {
+            left: 0,
+            top: toolbar_top,
+            right: layout.width,
+            bottom: toolbar_bottom,
+        },
+        palette.toolbar_bg,
+        1.0,
+    );
+
+    // 3. Workspace pills
+    let active_ws = tab_mgr.active_workspace_id();
+    for &(ws_id, wr) in &layout.workspace_pills {
+        if let Some(ws) = tab_mgr.workspaces().iter().find(|w| w.id == ws_id) {
+            let active = ws_id == active_ws;
+            let hov = hover == ChromeHit::WorkspacePill(ws_id);
+            let bg = if active {
+                rgb_to_colorref(ws.color_rgb)
+            } else if hov {
+                palette.tab_hover_bg
+            } else {
+                palette.surface_subtle
+            };
+            d2d.fill_rounded_rect(wr, corner, bg, 1.0);
+            let lbl =
+                if layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons {
+                    ws.icon.clone()
+                } else {
+                    format!("{} {}", ws.icon, ws.name)
+                };
+            let fg = if active {
+                0x00FFFFFF
+            } else {
+                palette.text_primary
+            };
+            d2d.draw_text_scaled(
+                &lbl,
+                wr,
+                fg,
+                1.0,
+                TextStyle::Caption,
+                TextAlign::Center,
+                dpi_s,
+            );
+        }
+    }
+
+    // 4. Tab Group headers
+    for &(gid, gr) in &layout.group_headers {
+        if let Some(g) = tab_mgr.group(gid) {
+            let gc = rgb_to_colorref(g.color_rgb);
+            d2d.fill_rounded_rect(gr, corner * 0.7, gc, 0.16);
+            d2d.stroke_rounded_rect(gr, corner * 0.7, gc, 0.7, 1.0);
+            let arrow = if g.collapsed { "▸" } else { "▾" };
+            d2d.draw_text_scaled(
+                &format!("{} {}", arrow, g.label),
+                RECT {
+                    left: gr.left + scale_px(8, layout.dpi),
+                    top: gr.top,
+                    right: gr.right - scale_px(6, layout.dpi),
+                    bottom: gr.bottom,
+                },
+                palette.text_primary,
+                1.0,
+                TextStyle::Caption,
+                TextAlign::Left,
+                dpi_s,
+            );
+        }
+    }
+
+    // 5. Tabs
+    let active_idx = tab_mgr.active_index();
+    let compact_icons =
+        layout.sidebar_width > 0 && settings.sidebar_mode == SidebarMode::CompactIcons;
+    let hover_t = motion.hover_t.value_at(now);
+
+    for &(tab_idx, tr, cr) in &layout.tab_entries {
+        let Some(tab) = tab_mgr.tabs().get(tab_idx) else {
+            continue;
+        };
+        let is_active = Some(tab_idx) == active_idx;
+        let is_hover = hover == ChromeHit::Tab(tab_idx) || hover == ChromeHit::TabClose(tab_idx);
+        let is_sleeping = matches!(
+            tab.state,
+            TabLifecycleState::Suspended
+                | TabLifecycleState::Discarded
+                | TabLifecycleState::Unloaded
+        );
+        let scale = motion.tab_scale(tab.id, now);
+        let mut draw_tr = tr;
+        if scale < 0.999 && layout.tab_strip_height > 0 {
+            let w = ((tr.right - tr.left) as f32 * scale).max(20.0) as i32;
+            draw_tr.right = draw_tr.left + w;
+        }
+
+        if is_active {
+            d2d.fill_rounded_rect(draw_tr, corner, palette.tab_active_bg, 1.0);
+            // Active tab subtle accent bar
+            if layout.sidebar_width > 0 {
+                d2d.fill_rounded_rect(
+                    RECT {
+                        left: draw_tr.left + scale_px(2, layout.dpi),
+                        top: draw_tr.top + scale_px(6, layout.dpi),
+                        right: draw_tr.left + scale_px(5, layout.dpi),
+                        bottom: draw_tr.bottom - scale_px(6, layout.dpi),
+                    },
+                    2.0 * dpi_s,
+                    palette.accent,
+                    1.0,
+                );
+            } else {
+                d2d.fill_rect(
+                    RECT {
+                        left: draw_tr.left,
+                        top: draw_tr.bottom - scale_px(6, layout.dpi),
+                        right: draw_tr.right,
+                        bottom: draw_tr.bottom,
+                    },
+                    palette.tab_active_bg,
+                    1.0,
+                );
+                d2d.fill_rounded_rect(
+                    RECT {
+                        left: draw_tr.left + scale_px(10, layout.dpi),
+                        top: draw_tr.top + scale_px(2, layout.dpi),
+                        right: draw_tr.right - scale_px(10, layout.dpi),
+                        bottom: draw_tr.top + scale_px(4, layout.dpi),
+                    },
+                    1.5 * dpi_s,
+                    palette.accent,
+                    1.0,
+                );
+            }
+        } else if is_hover {
+            let bg = lerp_colorref(strip_bg, palette.tab_hover_bg, hover_t.max(0.65));
+            d2d.fill_rounded_rect(draw_tr, corner, bg, 1.0);
+        }
+
+        if let Some(gid) = tab.group_id {
+            if let Some(g) = tab_mgr.group(gid) {
+                d2d.fill_rounded_rect(
+                    RECT {
+                        left: draw_tr.left + scale_px(4, layout.dpi),
+                        top: draw_tr.top + scale_px(8, layout.dpi),
+                        right: draw_tr.left + scale_px(7, layout.dpi),
+                        bottom: draw_tr.bottom - scale_px(8, layout.dpi),
+                    },
+                    1.5 * dpi_s,
+                    rgb_to_colorref(g.color_rgb),
+                    1.0,
+                );
+            }
+        }
+
+        let content_alpha = if is_sleeping && !is_active { 0.55 } else { 1.0 };
+        let fav_sz = scale_px(16, layout.dpi);
+        let fav_x = if tab.pinned || compact_icons {
+            draw_tr.left + ((draw_tr.right - draw_tr.left) - fav_sz) / 2
+        } else {
+            draw_tr.left + scale_px(10, layout.dpi)
+        };
+        let fav_y = draw_tr.top + ((draw_tr.bottom - draw_tr.top) - fav_sz) / 2;
+        let fav_rect = RECT {
+            left: fav_x,
+            top: fav_y,
+            right: fav_x + fav_sz,
+            bottom: fav_y + fav_sz,
+        };
+
+        let mut drew_fav = false;
+        if let Some(icon) = favicons.get_for_tab(tab.id) {
+            if !icon.bgra.is_empty() {
+                d2d.draw_bgra_bitmap(
+                    hash_str(&format!("fav:{}", tab.id.0)),
+                    icon.width as u32,
+                    icon.height as u32,
+                    &icon.bgra,
+                    fav_rect,
+                    content_alpha,
+                );
+                drew_fav = true;
+            }
+        }
+        if !drew_fav {
+            d2d.draw_icon(
+                VectorIcon::Globe,
+                fav_rect,
+                if is_active {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                },
+                content_alpha,
+                dpi_s * 0.85,
+            );
+        }
+
+        if !tab.pinned && !compact_icons {
+            let text_left = fav_x + fav_sz + scale_px(7, layout.dpi);
+            let text_right = if cr.right > cr.left {
+                cr.left - scale_px(4, layout.dpi)
+            } else {
+                draw_tr.right - scale_px(8, layout.dpi)
+            };
+            if text_right > text_left + 12 {
+                let title = if tab.title.is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.as_str()
+                };
+                d2d.draw_text_scaled(
+                    title,
+                    RECT {
+                        left: text_left,
+                        top: draw_tr.top,
+                        right: text_right,
+                        bottom: draw_tr.bottom,
+                    },
+                    if is_active {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    },
+                    content_alpha,
+                    if is_active {
+                        TextStyle::BodySemiBold
+                    } else {
+                        TextStyle::Body
+                    },
+                    TextAlign::Left,
+                    dpi_s,
+                );
+            }
+        }
+
+        if cr.right > cr.left && (is_active || is_hover) {
+            let close_hov = hover == ChromeHit::TabClose(tab_idx);
+            if close_hov {
+                d2d.fill_rounded_rect(cr, 4.0 * dpi_s, palette.omnibox_border, 1.0);
+            }
+            d2d.draw_icon(
+                VectorIcon::Close,
+                cr,
+                if close_hov {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                },
+                1.0,
+                dpi_s * 0.78,
+            );
+        }
+    }
+
+    // New Tab + Scroll buttons
+    if hover == ChromeHit::NewTab {
+        d2d.fill_rounded_rect(layout.new_tab_rect, corner, palette.tab_hover_bg, 1.0);
+    }
+    if layout.sidebar_width > 0 && !compact_icons {
+        d2d.draw_text_scaled(
+            "+ New Tab",
+            layout.new_tab_rect,
+            palette.text_primary,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
+        );
+    } else {
+        d2d.draw_icon(
+            VectorIcon::Plus,
+            layout.new_tab_rect,
+            palette.text_primary,
+            1.0,
+            dpi_s,
+        );
+    }
+
+    if layout.overflow_active {
+        let draw_small = |r: RECT, ic: VectorIcon, hit: ChromeHit| {
+            if hover == hit {
+                d2d.fill_rounded_rect(r, corner * 0.7, palette.tab_hover_bg, 1.0);
+            }
+            d2d.draw_icon(ic, r, palette.text_primary, 1.0, dpi_s * 0.9);
+        };
+        draw_small(
+            layout.scroll_prev_rect,
+            VectorIcon::ChevronLeft,
+            ChromeHit::TabScrollPrev,
+        );
+        draw_small(
+            layout.scroll_next_rect,
+            VectorIcon::ChevronRight,
+            ChromeHit::TabScrollNext,
+        );
+    }
+
+    // 6. Toolbar buttons
+    let active_tab = tab_mgr.active_tab();
+    let can_back = active_tab.map(|t| t.can_go_back).unwrap_or(false);
+    let can_fwd = active_tab.map(|t| t.can_go_forward).unwrap_or(false);
+    let is_loading = active_tab.map(|t| t.is_loading).unwrap_or(false);
+
+    let draw_tb_icon =
+        |r: RECT, ic: VectorIcon, enabled: bool, hit: ChromeHit, col_override: Option<u32>| {
+            if r.right <= r.left {
+                return;
+            }
+            let hov = hover == hit && enabled;
+            let foc = focused_hit == Some(hit);
+            if hov {
+                d2d.fill_rounded_rect(r, 7.0 * dpi_s, palette.tab_hover_bg, 1.0);
+            }
+            if foc {
+                d2d.stroke_rounded_rect(r, 7.0 * dpi_s, palette.focus_ring, 1.0, 1.5);
+            }
+            let fg = col_override.unwrap_or(if enabled {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            });
+            d2d.draw_icon(ic, r, fg, if enabled { 1.0 } else { 0.42 }, dpi_s);
+        };
+
+    draw_tb_icon(
+        layout.back_rect,
+        VectorIcon::Back,
+        can_back,
+        ChromeHit::Back,
+        None,
+    );
+    draw_tb_icon(
+        layout.forward_rect,
+        VectorIcon::Forward,
+        can_fwd,
+        ChromeHit::Forward,
+        None,
+    );
+    draw_tb_icon(
+        layout.reload_rect,
+        if is_loading {
+            VectorIcon::Stop
+        } else {
+            VectorIcon::Reload
+        },
+        active_tab.is_some(),
+        ChromeHit::ReloadOrStop,
+        None,
+    );
+
+    // 7. Omnibox pill with animated focus glow
+    let focus_t = motion.omnibox_focus_t.value_at(now);
+    let omni_border = lerp_colorref(palette.omnibox_border, palette.accent, focus_t);
+    let omni_r = 10.0 * dpi_s;
+    d2d.fill_rounded_rect(layout.omnibox_outer_rect, omni_r, palette.omnibox_bg, 1.0);
+    d2d.stroke_rounded_rect(
+        layout.omnibox_outer_rect,
+        omni_r,
+        omni_border,
+        1.0,
+        1.0 + focus_t * 0.75,
+    );
+
+    let is_https = active_tab
+        .map(|t| t.url.starts_with("https://"))
+        .unwrap_or(false);
+    draw_tb_icon(
+        layout.site_info_rect,
+        if is_https {
+            VectorIcon::Lock
+        } else {
+            VectorIcon::Globe
+        },
+        true,
+        ChromeHit::SiteInfo,
+        Some(if is_https {
+            palette.accent
+        } else {
+            palette.text_muted
+        }),
+    );
+    draw_tb_icon(
+        layout.shield_rect,
+        VectorIcon::Shield,
+        true,
+        ChromeHit::Shield,
+        Some(if shield_active {
+            palette.accent
+        } else {
+            palette.text_muted
+        }),
+    );
+
+    // Right-side toolbar buttons
+    if settings.show_bookmark_btn {
+        let is_bm = active_tab
+            .map(|t| bookmarks.iter().any(|b| b.url == t.url))
+            .unwrap_or(false);
+        draw_tb_icon(
+            layout.bookmark_rect,
+            if is_bm {
+                VectorIcon::StarFilled
+            } else {
+                VectorIcon::Star
+            },
+            active_tab.is_some(),
+            ChromeHit::Bookmark,
+            if is_bm { Some(palette.accent) } else { None },
+        );
+    }
+    if settings.show_downloads_btn {
+        draw_tb_icon(
+            layout.downloads_rect,
+            VectorIcon::Downloads,
+            true,
+            ChromeHit::Downloads,
+            None,
+        );
+    }
+    if settings.show_devtools_btn {
+        draw_tb_icon(
+            layout.devtools_rect,
+            VectorIcon::DevTools,
+            active_tab.is_some(),
+            ChromeHit::DevTools,
+            None,
+        );
+    }
+    if settings.show_task_manager_btn {
+        draw_tb_icon(
+            layout.task_manager_rect,
+            VectorIcon::TaskManager,
+            true,
+            ChromeHit::TaskManager,
+            None,
+        );
+    }
+    if settings.show_profile_btn && layout.profile_rect.right > layout.profile_rect.left {
+        let hov = hover == ChromeHit::Profile;
+        if is_private {
+            d2d.fill_rounded_rect(layout.profile_rect, 7.0 * dpi_s, palette.accent, 0.22);
+            d2d.stroke_rounded_rect(layout.profile_rect, 7.0 * dpi_s, palette.accent, 0.85, 1.0);
+            d2d.draw_text_scaled(
+                "Private",
+                layout.profile_rect,
+                palette.text_primary,
+                1.0,
+                TextStyle::Caption,
+                TextAlign::Center,
+                dpi_s,
+            );
+        } else {
+            if hov {
+                d2d.fill_rounded_rect(layout.profile_rect, 7.0 * dpi_s, palette.tab_hover_bg, 1.0);
+            }
+            let _ = profile_name;
+            d2d.draw_icon(
+                VectorIcon::Profile,
+                layout.profile_rect,
+                palette.text_primary,
+                1.0,
+                dpi_s,
+            );
+        }
+    }
+    draw_tb_icon(
+        layout.fullscreen_rect,
+        VectorIcon::Fullscreen,
+        true,
+        ChromeHit::Fullscreen,
+        None,
+    );
+    draw_tb_icon(
+        layout.settings_rect,
+        VectorIcon::Settings,
+        true,
+        ChromeHit::Settings,
+        None,
+    );
+    draw_tb_icon(
+        layout.menu_rect,
+        VectorIcon::Menu,
+        true,
+        ChromeHit::Menu,
+        None,
+    );
+
+    // 8. Integrated Window Caption Buttons
+    let draw_cap = |r: RECT, ic: VectorIcon, hit: ChromeHit, is_close: bool| {
+        if r.right <= r.left {
+            return;
+        }
+        let hov = hover == hit;
+        if hov {
+            d2d.fill_rect(
+                r,
+                if is_close {
+                    palette.danger
+                } else {
+                    palette.tab_hover_bg
+                },
+                1.0,
+            );
+        }
+        let fg = if hov && is_close {
+            0x00FFFFFF
+        } else {
+            palette.text_primary
+        };
+        d2d.draw_icon(ic, r, fg, 0.9, dpi_s);
+    };
+    draw_cap(
+        layout.caption_min_rect,
+        VectorIcon::Minimize,
+        ChromeHit::CaptionMinimize,
+        false,
+    );
+    draw_cap(
+        layout.caption_max_rect,
+        if is_maximized {
+            VectorIcon::Restore
+        } else {
+            VectorIcon::Maximize
+        },
+        ChromeHit::CaptionMaximize,
+        false,
+    );
+    draw_cap(
+        layout.caption_close_rect,
+        VectorIcon::Close,
+        ChromeHit::CaptionClose,
+        true,
+    );
+
+    // 9. Optional Bookmarks Bar
+    if settings.show_bookmarks_bar
+        && layout.bookmarks_bar_rect.bottom > layout.bookmarks_bar_rect.top
+    {
+        d2d.fill_rect(layout.bookmarks_bar_rect, palette.toolbar_bg, 1.0);
+        for (i, r) in layout.bookmark_item_rects.iter().enumerate() {
+            if let Some(bm) = bookmarks.get(i) {
+                if hover == ChromeHit::BookmarkBarItem(i) {
+                    d2d.fill_rounded_rect(*r, 6.0 * dpi_s, palette.tab_hover_bg, 1.0);
+                }
+                let lbl = if bm.title.is_empty() {
+                    &bm.url
+                } else {
+                    &bm.title
+                };
+                d2d.draw_text_scaled(
+                    lbl,
+                    RECT {
+                        left: r.left + scale_px(8, layout.dpi),
+                        top: r.top,
+                        right: r.right - scale_px(8, layout.dpi),
+                        bottom: r.bottom,
+                    },
+                    palette.text_primary,
+                    0.9,
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    dpi_s,
+                );
+            }
+        }
+    }
+
+    // 10. Bottom separator + animated loading bar
+    let sep_y = layout.top_chrome_height - 1;
+    d2d.draw_line(
+        0.0,
+        sep_y as f32,
+        layout.width as f32,
+        sep_y as f32,
+        palette.separator,
+        1.0,
+        1.0,
+    );
+    if is_loading {
+        let lw = (layout.width as f32 * 0.65) as i32;
+        d2d.fill_rect(
+            RECT {
+                left: 0,
+                top: layout.top_chrome_height - scale_px(2, layout.dpi),
+                right: lw,
+                bottom: layout.top_chrome_height,
+            },
+            palette.accent,
+            1.0,
+        );
     }
 }

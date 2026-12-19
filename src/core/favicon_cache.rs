@@ -9,6 +9,7 @@ const MAX_FAVICON_BYTES: usize = 64 * 1024;
 
 pub struct CachedFavicon {
     pub hbitmap: HBITMAP,
+    pub bgra: Vec<u8>,
     pub width: i32,
     pub height: i32,
 }
@@ -156,6 +157,7 @@ fn decode_image_to_pbgra_hbitmap(bytes: &[u8]) -> Option<CachedFavicon> {
 
         Some(CachedFavicon {
             hbitmap,
+            bgra: slice.to_vec(),
             width: width as i32,
             height: height as i32,
         })

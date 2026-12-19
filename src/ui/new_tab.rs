@@ -8,6 +8,8 @@ use crate::core::settings::NewTabConfig;
 use crate::core::theme::{rgb_to_colorref, ThemePalette};
 use crate::core::workspace::{Workspace, WorkspaceId};
 use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
+use crate::ui::motion::MotionState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewTabHit {
@@ -15,12 +17,15 @@ pub enum NewTabHit {
     FocusSearch,
     OpenUrl(String),
     SwitchWorkspace(WorkspaceId),
+    Customize,
+    AddShortcut,
 }
 
 #[derive(Default)]
 pub struct WallpaperCache {
     loaded_path: Option<String>,
     bitmap: Option<(HBITMAP, i32, i32)>,
+    bgra: Option<(Vec<u8>, u32, u32)>,
 }
 
 impl Drop for WallpaperCache {
@@ -36,6 +41,11 @@ impl Drop for WallpaperCache {
 }
 
 impl WallpaperCache {
+    pub fn get_or_load_bgra(&mut self, path: Option<&str>) -> Option<(&[u8], u32, u32)> {
+        let _ = self.get_or_load(path)?;
+        self.bgra.as_ref().map(|(v, w, h)| (v.as_slice(), *w, *h))
+    }
+
     pub fn get_or_load(&mut self, path: Option<&str>) -> Option<(HBITMAP, i32, i32)> {
         let p = path.filter(|s| !s.trim().is_empty())?;
         if self.loaded_path.as_deref() == Some(p) {
@@ -49,13 +59,19 @@ impl WallpaperCache {
             }
         }
         self.loaded_path = Some(p.to_string());
-        self.bitmap = load_wallpaper_hbitmap(p);
+        if let Some((hbmp, w, h, bgra)) = load_wallpaper_hbitmap(p) {
+            self.bitmap = Some((hbmp, w, h));
+            self.bgra = Some((bgra, w as u32, h as u32));
+        } else {
+            self.bitmap = None;
+            self.bgra = None;
+        }
         self.bitmap
     }
 }
 
 #[cfg(windows)]
-fn load_wallpaper_hbitmap(path: &str) -> Option<(HBITMAP, i32, i32)> {
+fn load_wallpaper_hbitmap(path: &str) -> Option<(HBITMAP, i32, i32, Vec<u8>)> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Gdi::{
@@ -119,22 +135,25 @@ fn load_wallpaper_hbitmap(path: &str) -> Option<(HBITMAP, i32, i32)> {
             let _ = DeleteObject(hbmp);
             return None;
         }
-        Some((hbmp, w as i32, h as i32))
+        Some((hbmp, w as i32, h as i32, slice.to_vec()))
     }
 }
 
 #[cfg(not(windows))]
-fn load_wallpaper_hbitmap(_path: &str) -> Option<(HBITMAP, i32, i32)> {
+fn load_wallpaper_hbitmap(_path: &str) -> Option<(HBITMAP, i32, i32, Vec<u8>)> {
     None
 }
 
 #[derive(Default)]
 pub struct NewTabLayout {
     pub area: RECT,
+    pub brand_rect: RECT,
     pub search_box: RECT,
     pub ws_pills: Vec<(WorkspaceId, RECT)>,
     pub shortcut_cards: Vec<(String, String, RECT)>,
+    pub add_shortcut_rect: RECT,
     pub frequent_cards: Vec<(String, String, RECT)>,
+    pub customize_rect: RECT,
 }
 
 impl NewTabLayout {
@@ -146,15 +165,30 @@ impl NewTabLayout {
         frequent: &[(String, String)],
     ) -> Self {
         let w = (area.right - area.left).max(200);
+        let h = (area.bottom - area.top).max(200);
         let cx = area.left + w / 2;
-        let mut y = area.top + scale_px(56, dpi);
+        let mut y = area.top + scale_px(48, dpi);
+
+        let brand_rect = if cfg.show_brand {
+            let sz = scale_px(36, dpi);
+            let r = RECT {
+                left: cx - sz / 2,
+                top: y,
+                right: cx + sz / 2,
+                bottom: y + sz,
+            };
+            y += sz + scale_px(10, dpi);
+            r
+        } else {
+            RECT::default()
+        };
 
         if cfg.show_clock {
-            y += scale_px(54, dpi);
+            y += scale_px(58, dpi);
         }
 
-        let search_w = scale_px(520, dpi).min(w - scale_px(48, dpi));
-        let search_h = scale_px(42, dpi);
+        let search_w = scale_px(540, dpi).min(w - scale_px(48, dpi));
+        let search_h = scale_px(46, dpi);
         let search_box = RECT {
             left: cx - search_w / 2,
             top: y,
@@ -187,14 +221,17 @@ impl NewTabLayout {
             y += pill_h + scale_px(28, dpi);
         }
 
-        // Shortcut cards
+        // Shortcut cards + Add Shortcut tile
         let mut shortcut_cards = Vec::new();
-        if cfg.show_shortcuts && !cfg.shortcuts.is_empty() {
-            let card_w = scale_px(120, dpi);
-            let card_h = scale_px(54, dpi);
+        let mut add_shortcut_rect = RECT::default();
+        if cfg.show_shortcuts {
+            let card_w = scale_px(108, dpi);
+            let card_h = scale_px(76, dpi);
             let gap = scale_px(12, dpi);
-            let count = cfg.shortcuts.len().min(6);
-            let total_w = count as i32 * card_w + (count.saturating_sub(1)) as i32 * gap;
+            let count = cfg.shortcuts.len().min(5);
+            let total_tiles = count + 1;
+            let total_w =
+                total_tiles as i32 * card_w + (total_tiles.saturating_sub(1)) as i32 * gap;
             let mut sx = cx - total_w / 2;
             for sc in cfg.shortcuts.iter().take(count) {
                 shortcut_cards.push((
@@ -209,6 +246,12 @@ impl NewTabLayout {
                 ));
                 sx += card_w + gap;
             }
+            add_shortcut_rect = RECT {
+                left: sx,
+                top: y,
+                right: sx + card_w,
+                bottom: y + card_h,
+            };
             y += card_h + scale_px(26, dpi);
         }
 
@@ -237,12 +280,25 @@ impl NewTabLayout {
             }
         }
 
+        let cust_w = scale_px(116, dpi);
+        let cust_h = scale_px(32, dpi);
+        let customize_rect = RECT {
+            left: area.right - cust_w - scale_px(20, dpi),
+            top: area.bottom - cust_h - scale_px(20, dpi),
+            right: area.right - scale_px(20, dpi),
+            bottom: area.bottom - scale_px(20, dpi),
+        };
+        let _ = h;
+
         Self {
             area,
+            brand_rect,
             search_box,
             ws_pills,
             shortcut_cards,
+            add_shortcut_rect,
             frequent_cards,
+            customize_rect,
         }
     }
 
@@ -250,8 +306,16 @@ impl NewTabLayout {
         if !pt_in_rect(self.area, x, y) {
             return NewTabHit::None;
         }
+        if pt_in_rect(self.customize_rect, x, y) {
+            return NewTabHit::Customize;
+        }
         if pt_in_rect(self.search_box, x, y) {
             return NewTabHit::FocusSearch;
+        }
+        if self.add_shortcut_rect.right > self.add_shortcut_rect.left
+            && pt_in_rect(self.add_shortcut_rect, x, y)
+        {
+            return NewTabHit::AddShortcut;
         }
         for (id, r) in &self.ws_pills {
             if pt_in_rect(*r, x, y) {
@@ -273,6 +337,7 @@ impl NewTabLayout {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub unsafe fn paint_new_tab(
     hdc: HDC,
     layout: &NewTabLayout,
@@ -422,4 +487,284 @@ pub unsafe fn paint_new_tab(
     }
 
     SelectObject(hdc, prev);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn paint_new_tab_d2d(
+    d2d: &mut D2dRenderer,
+    layout: &NewTabLayout,
+    dpi: u32,
+    cfg: &NewTabConfig,
+    workspaces: &[Workspace],
+    active_ws: WorkspaceId,
+    palette: &ThemePalette,
+    clock_str: &str,
+    wallpapers: &mut WallpaperCache,
+    is_private: bool,
+    motion: &MotionState,
+    now: std::time::Instant,
+) {
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
+    let ent = motion.ntp_entrance_t.value_at(now);
+    let slide_y = ((1.0 - ent) * 14.0 * dpi_s) as i32;
+
+    if let Some(bg_rgb) = cfg.background_rgb {
+        d2d.fill_rect(layout.area, rgb_to_colorref(bg_rgb), 1.0);
+    } else if is_private {
+        d2d.fill_linear_gradient_rect(
+            layout.area,
+            rgb_to_colorref(0x130F21),
+            rgb_to_colorref(0x1E1633),
+        );
+    } else {
+        let (top_c, bot_c) = palette.ntp_gradient(cfg.style);
+        d2d.fill_linear_gradient_rect(layout.area, top_c, bot_c);
+    }
+
+    if let Some((bgra, bw, bh)) = wallpapers.get_or_load_bgra(cfg.wallpaper_path.as_deref()) {
+        d2d.draw_bgra_bitmap(0x7777_0001, bw, bh, bgra, layout.area, 1.0);
+        if cfg.wallpaper_dim > 0.01 {
+            d2d.fill_rect(
+                layout.area,
+                rgb_to_colorref(0x000000),
+                cfg.wallpaper_dim.clamp(0.0, 0.85),
+            );
+        }
+    }
+
+    if cfg.show_brand && layout.brand_rect.right > layout.brand_rect.left {
+        let br = RECT {
+            left: layout.brand_rect.left,
+            top: layout.brand_rect.top + slide_y,
+            right: layout.brand_rect.right,
+            bottom: layout.brand_rect.bottom + slide_y,
+        };
+        d2d.fill_rounded_rect(br, 10.0 * dpi_s, palette.accent, 0.16 * ent);
+        d2d.draw_icon(VectorIcon::VeloceLogo, br, palette.accent, ent, dpi_s);
+    }
+
+    if cfg.show_clock {
+        let clock_top = if cfg.show_brand {
+            layout.brand_rect.bottom + scale_px(6, dpi) + slide_y
+        } else {
+            layout.area.top + scale_px(44, dpi) + slide_y
+        };
+        let clock_r = RECT {
+            left: layout.area.left,
+            top: clock_top,
+            right: layout.area.right,
+            bottom: clock_top + scale_px(52, dpi),
+        };
+        d2d.draw_text_scaled(
+            clock_str,
+            clock_r,
+            palette.text_primary,
+            ent,
+            TextStyle::Clock,
+            TextAlign::Center,
+            dpi_s,
+        );
+    }
+
+    let sb = RECT {
+        left: layout.search_box.left,
+        top: layout.search_box.top + slide_y,
+        right: layout.search_box.right,
+        bottom: layout.search_box.bottom + slide_y,
+    };
+    d2d.fill_rounded_rect(sb, 23.0 * dpi_s, palette.surface_elevated, 0.96 * ent);
+    d2d.stroke_rounded_rect(sb, 23.0 * dpi_s, palette.omnibox_border, ent, 1.0);
+    let icon_r = RECT {
+        left: sb.left + scale_px(14, dpi),
+        top: sb.top,
+        right: sb.left + scale_px(36, dpi),
+        bottom: sb.bottom,
+    };
+    d2d.draw_icon(VectorIcon::Search, icon_r, palette.text_muted, ent, dpi_s);
+    let prompt_r = RECT {
+        left: icon_r.right + scale_px(8, dpi),
+        top: sb.top,
+        right: sb.right - scale_px(18, dpi),
+        bottom: sb.bottom,
+    };
+    d2d.draw_text_scaled(
+        if is_private {
+            "Private search or enter web address..."
+        } else {
+            "Search the web or enter address..."
+        },
+        prompt_r,
+        palette.text_muted,
+        ent,
+        TextStyle::Body,
+        TextAlign::Left,
+        dpi_s,
+    );
+
+    for (ws_id, r) in &layout.ws_pills {
+        if let Some(ws) = workspaces.iter().find(|w| w.id == *ws_id) {
+            let active = *ws_id == active_ws;
+            let wr = RECT {
+                left: r.left,
+                top: r.top + slide_y,
+                right: r.right,
+                bottom: r.bottom + slide_y,
+            };
+            let bg = if active {
+                rgb_to_colorref(ws.color_rgb)
+            } else {
+                palette.surface_elevated
+            };
+            d2d.fill_rounded_rect(wr, 14.0 * dpi_s, bg, ent);
+            d2d.draw_text_scaled(
+                &format!("{} {}", ws.icon, ws.name),
+                wr,
+                if active {
+                    0x00FFFFFF
+                } else {
+                    palette.text_primary
+                },
+                ent,
+                TextStyle::Caption,
+                TextAlign::Center,
+                dpi_s,
+            );
+        }
+    }
+
+    for (title, _, r) in &layout.shortcut_cards {
+        let cr = RECT {
+            left: r.left,
+            top: r.top + slide_y,
+            right: r.right,
+            bottom: r.bottom + slide_y,
+        };
+        d2d.fill_rounded_rect(cr, 12.0 * dpi_s, palette.surface_elevated, 0.92 * ent);
+        d2d.stroke_rounded_rect(cr, 12.0 * dpi_s, palette.omnibox_border, 0.65 * ent, 1.0);
+
+        let badge_sz = scale_px(30, dpi);
+        let bx = cr.left + ((cr.right - cr.left) - badge_sz) / 2;
+        let by = cr.top + scale_px(10, dpi);
+        let badge = RECT {
+            left: bx,
+            top: by,
+            right: bx + badge_sz,
+            bottom: by + badge_sz,
+        };
+        d2d.fill_rounded_rect(badge, 9.0 * dpi_s, palette.accent, 0.16 * ent);
+        let mono = title
+            .chars()
+            .next()
+            .unwrap_or('V')
+            .to_ascii_uppercase()
+            .to_string();
+        d2d.draw_text_scaled(
+            &mono,
+            badge,
+            palette.accent,
+            ent,
+            TextStyle::BodySemiBold,
+            TextAlign::Center,
+            dpi_s,
+        );
+
+        let lbl_r = RECT {
+            left: cr.left + scale_px(6, dpi),
+            top: badge.bottom + scale_px(4, dpi),
+            right: cr.right - scale_px(6, dpi),
+            bottom: cr.bottom - scale_px(6, dpi),
+        };
+        d2d.draw_text_scaled(
+            title,
+            lbl_r,
+            palette.text_primary,
+            ent,
+            TextStyle::Caption,
+            TextAlign::Center,
+            dpi_s,
+        );
+    }
+
+    if layout.add_shortcut_rect.right > layout.add_shortcut_rect.left {
+        let ar = RECT {
+            left: layout.add_shortcut_rect.left,
+            top: layout.add_shortcut_rect.top + slide_y,
+            right: layout.add_shortcut_rect.right,
+            bottom: layout.add_shortcut_rect.bottom + slide_y,
+        };
+        d2d.fill_rounded_rect(ar, 12.0 * dpi_s, palette.surface_subtle, 0.75 * ent);
+        d2d.stroke_rounded_rect(ar, 12.0 * dpi_s, palette.omnibox_border, 0.55 * ent, 1.0);
+        let ic_r = RECT {
+            left: ar.left,
+            top: ar.top + scale_px(10, dpi),
+            right: ar.right,
+            bottom: ar.top + scale_px(42, dpi),
+        };
+        d2d.draw_icon(VectorIcon::Plus, ic_r, palette.text_muted, ent, dpi_s);
+        d2d.draw_text_scaled(
+            "Add",
+            RECT {
+                left: ar.left,
+                top: ic_r.bottom,
+                right: ar.right,
+                bottom: ar.bottom - scale_px(6, dpi),
+            },
+            palette.text_muted,
+            ent,
+            TextStyle::Caption,
+            TextAlign::Center,
+            dpi_s,
+        );
+    }
+
+    if !is_private {
+        for (title, _, r) in &layout.frequent_cards {
+            let fr = RECT {
+                left: r.left,
+                top: r.top + slide_y,
+                right: r.right,
+                bottom: r.bottom + slide_y,
+            };
+            d2d.fill_rounded_rect(fr, 9.0 * dpi_s, palette.surface_elevated, 0.85 * ent);
+            d2d.stroke_rounded_rect(fr, 9.0 * dpi_s, palette.omnibox_border, 0.5 * ent, 1.0);
+            d2d.draw_text_scaled(
+                title,
+                RECT {
+                    left: fr.left + scale_px(10, dpi),
+                    top: fr.top,
+                    right: fr.right - scale_px(10, dpi),
+                    bottom: fr.bottom,
+                },
+                palette.text_primary,
+                0.9 * ent,
+                TextStyle::Caption,
+                TextAlign::Center,
+                dpi_s,
+            );
+        }
+    }
+
+    // Discreet Customize Studio pill
+    d2d.fill_rounded_rect(
+        layout.customize_rect,
+        16.0 * dpi_s,
+        palette.surface_elevated,
+        0.92,
+    );
+    d2d.stroke_rounded_rect(
+        layout.customize_rect,
+        16.0 * dpi_s,
+        palette.omnibox_border,
+        0.85,
+        1.0,
+    );
+    d2d.draw_text_scaled(
+        "Customize",
+        layout.customize_rect,
+        palette.text_primary,
+        1.0,
+        TextStyle::Caption,
+        TextAlign::Center,
+        dpi_s,
+    );
 }

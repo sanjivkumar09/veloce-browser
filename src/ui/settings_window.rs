@@ -2,10 +2,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor, SetTextColor,
+    HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -22,9 +20,12 @@ use crate::core::navigation::SearchEngine;
 use crate::core::resource_manager::PerformanceProfile;
 use crate::core::settings::{BrowserSettings, SidebarMode, StartupBehavior, TabLayoutMode};
 use crate::core::shortcuts::BrowserCommand;
-use crate::core::theme::{rgb_to_colorref, ThemeMode, ThemePalette, UiDensity, ACCENT_PRESETS};
+use crate::core::theme::{
+    BackdropStyle, MotionIntensity, NewTabStyle, ThemeMode, ThemePalette, UiDensity, ACCENT_PRESETS,
+};
 use crate::core::workspace::Workspace;
-use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
+use crate::ui::chrome::{pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle};
 
 pub const WM_APP_SETTINGS_CMD: u32 = 0x8020;
 pub const WM_APP_SETTINGS_CLOSED: u32 = 0x8021;
@@ -90,8 +91,14 @@ pub enum SettingsCmd {
     ToggleSleepTabs,
     ToggleAutoDiscard,
     ToggleNewTabClock,
+    ToggleNewTabBrand,
     ToggleNewTabShortcuts,
     ToggleNewTabFrequent,
+    SetMotionIntensity(MotionIntensity),
+    SetBackdropStyle(BackdropStyle),
+    SetNewTabStyle(NewTabStyle),
+    SetWallpaperDim(u8),
+    ResetAppearance,
     CreateWorkspace,
     CreateTabGroup,
     TogglePinActiveTab,
@@ -115,12 +122,14 @@ struct SettingsWinState {
     settings: BrowserSettings,
     workspaces: Vec<Workspace>,
     palette: ThemePalette,
+    #[allow(dead_code)]
     font: HFONT,
     dpi: u32,
     active_cat: SettingsCategory,
     cat_rects: Vec<(SettingsCategory, RECT)>,
     action_rects: Vec<(SettingsCmd, String, bool, RECT)>,
     info_lines: Vec<String>,
+    d2d: Option<D2dRenderer>,
 }
 
 impl SettingsWindow {
@@ -129,7 +138,7 @@ impl SettingsWindow {
         settings: BrowserSettings,
         workspaces: Vec<Workspace>,
         palette: ThemePalette,
-        font: HFONT,
+        #[allow(dead_code)] font: HFONT,
     ) -> windows::core::Result<Self> {
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("VeloceSettingsWindow");
@@ -202,6 +211,7 @@ impl SettingsWindow {
             cat_rects: Vec::new(),
             action_rects: Vec::new(),
             info_lines: Vec::new(),
+            d2d: D2dRenderer::new().ok(),
         });
         state.rebuild_layout(880, 600);
 
@@ -509,6 +519,74 @@ impl SettingsWinState {
                     y,
                 );
                 y += btn_h + scale_px(10, dpi);
+                let third_m = (cw - gap * 2) / 3;
+                for (i, mi) in MotionIntensity::ALL.iter().enumerate() {
+                    add_btn(
+                        SettingsCmd::SetMotionIntensity(*mi),
+                        mi.label(),
+                        self.settings.motion_intensity == *mi,
+                        cx + i as i32 * (third_m + gap),
+                        third_m,
+                        y,
+                    );
+                }
+                y += btn_h + scale_px(10, dpi);
+                for (i, bs) in BackdropStyle::ALL.iter().enumerate() {
+                    add_btn(
+                        SettingsCmd::SetBackdropStyle(*bs),
+                        bs.label(),
+                        self.settings.backdrop_style == *bs,
+                        cx + i as i32 * (half + gap),
+                        half,
+                        y,
+                    );
+                }
+                y += btn_h + scale_px(10, dpi);
+                let fourth = (cw - gap * 3) / 4;
+                for (i, nts) in NewTabStyle::ALL.iter().enumerate() {
+                    add_btn(
+                        SettingsCmd::SetNewTabStyle(*nts),
+                        nts.label(),
+                        self.settings.new_tab.style == *nts,
+                        cx + i as i32 * (fourth + gap),
+                        fourth,
+                        y,
+                    );
+                }
+                y += btn_h + scale_px(10, dpi);
+                add_btn(
+                    SettingsCmd::ToggleNewTabBrand,
+                    "NTP: Brand Mark",
+                    self.settings.new_tab.show_brand,
+                    cx,
+                    fourth,
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::SetWallpaperDim(15),
+                    "Dim 15%",
+                    (self.settings.new_tab.wallpaper_dim - 0.15).abs() < 0.05,
+                    cx + fourth + gap,
+                    fourth,
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::SetWallpaperDim(35),
+                    "Dim 35%",
+                    (self.settings.new_tab.wallpaper_dim - 0.35).abs() < 0.05,
+                    cx + (fourth + gap) * 2,
+                    fourth,
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::ResetAppearance,
+                    "Reset Appearance",
+                    false,
+                    cx + (fourth + gap) * 3,
+                    fourth,
+                    y,
+                );
+                y += btn_h + scale_px(10, dpi);
                 add_btn(
                     SettingsCmd::ToggleBookmarkBtn,
                     "Btn: Bookmark",
@@ -770,7 +848,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_SIZE => {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            st.rebuild_layout((rc.right - rc.left).max(400), (rc.bottom - rc.top).max(300));
+            let w = (rc.right - rc.left).max(400);
+            let h = (rc.bottom - rc.top).max(300);
+            if let Some(ref mut d2d) = st.d2d {
+                d2d.resize(w as u32, h as u32);
+            }
+            st.rebuild_layout(w, h);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -833,21 +916,12 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
-            let mem = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem, bmp);
-
-            paint_settings_win(mem, w, h, st);
-
-            let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old_bmp);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
+            paint_settings_win_d2d(hwnd, w, h, st);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -874,15 +948,19 @@ unsafe extern "system" fn settings_wnd_proc(
     }
 }
 
-unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
-    let p = &st.palette;
+unsafe fn paint_settings_win_d2d(hwnd: HWND, w: i32, h: i32, st: &mut SettingsWinState) {
+    let p = st.palette;
     let dpi = st.dpi;
-    let prev = SelectObject(hdc, st.font);
-    SetBkMode(hdc, TRANSPARENT);
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
+    let Some(ref mut d2d) = st.d2d else {
+        return;
+    };
+    if !d2d.begin_draw(hwnd, w as u32, h as u32) {
+        return;
+    }
 
     let nav_w = scale_px(210, dpi);
-    fill_solid(
-        hdc,
+    d2d.fill_rect(
         RECT {
             left: 0,
             top: 0,
@@ -890,9 +968,9 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
             bottom: h,
         },
         p.tab_strip_bg,
+        1.0,
     );
-    fill_solid(
-        hdc,
+    d2d.fill_rect(
         RECT {
             left: nav_w,
             top: 0,
@@ -900,38 +978,64 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
             bottom: h,
         },
         p.toolbar_bg,
+        1.0,
+    );
+    d2d.draw_line(
+        nav_w as f32,
+        0.0,
+        nav_w as f32,
+        h as f32,
+        p.separator,
+        1.0,
+        1.0,
     );
 
-    // Search box outline
     let pad = scale_px(14, dpi);
-    draw_round_box(
-        hdc,
+    d2d.fill_rounded_rect(
         RECT {
             left: pad,
             top: pad,
             right: nav_w - pad,
             bottom: pad + scale_px(30, dpi),
         },
-        scale_px(6, dpi),
+        7.0 * dpi_s,
         p.omnibox_bg,
+        1.0,
+    );
+    d2d.stroke_rounded_rect(
+        RECT {
+            left: pad,
+            top: pad,
+            right: nav_w - pad,
+            bottom: pad + scale_px(30, dpi),
+        },
+        7.0 * dpi_s,
         p.omnibox_border,
+        1.0,
+        1.0,
     );
 
     for (cat, r) in &st.cat_rects {
         let sel = st.active_cat == *cat && st.search_query.trim().is_empty();
         if sel {
-            draw_round_box(hdc, *r, scale_px(6, dpi), p.accent, p.accent);
+            d2d.fill_rounded_rect(*r, 7.0 * dpi_s, p.accent, 1.0);
         }
         let fg = if sel { 0x00FFFFFF } else { p.text_primary };
-        draw_text_aligned(
-            hdc,
+        d2d.draw_text_scaled(
             cat.label(),
             RECT {
-                left: r.left + scale_px(10, dpi),
+                left: r.left + scale_px(12, dpi),
                 ..*r
             },
             fg,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            1.0,
+            if sel {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Left,
+            dpi_s,
         );
     }
 
@@ -940,8 +1044,7 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
     } else {
         format!("Search results for \"{}\"", st.search_query.trim())
     };
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         &heading,
         RECT {
             left: nav_w + scale_px(24, dpi),
@@ -950,7 +1053,10 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
             bottom: pad + scale_px(28, dpi),
         },
         p.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        1.0,
+        TextStyle::Title,
+        TextAlign::Left,
+        dpi_s,
     );
 
     for (_, label, selected, r) in &st.action_rects {
@@ -959,13 +1065,20 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
         } else {
             (p.omnibox_bg, p.omnibox_border, p.text_primary)
         };
-        draw_round_box(hdc, *r, scale_px(6, dpi), bg, border);
-        draw_text_aligned(
-            hdc,
+        d2d.fill_rounded_rect(*r, 7.0 * dpi_s, bg, 1.0);
+        d2d.stroke_rounded_rect(*r, 7.0 * dpi_s, border, 1.0, 1.0);
+        d2d.draw_text_scaled(
             label,
             *r,
             fg,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            1.0,
+            if *selected {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Center,
+            dpi_s,
         );
     }
 
@@ -978,8 +1091,7 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
         if iy + scale_px(20, dpi) > h - pad {
             break;
         }
-        draw_text_aligned(
-            hdc,
+        d2d.draw_text_scaled(
             line,
             RECT {
                 left: nav_w + scale_px(24, dpi),
@@ -988,11 +1100,13 @@ unsafe fn paint_settings_win(hdc: HDC, w: i32, h: i32, st: &SettingsWinState) {
                 bottom: iy + scale_px(20, dpi),
             },
             p.text_muted,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
         );
         iy += scale_px(22, dpi);
     }
 
-    let _ = rgb_to_colorref(0);
-    SelectObject(hdc, prev);
+    d2d.end_draw();
 }

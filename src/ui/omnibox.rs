@@ -3,12 +3,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, SetBkColor, SetTextColor, HDC, HFONT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, PostMessageW, SendMessageW,
     SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOP, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_SETFOCUS,
+    WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 
 const EM_SETSEL: u32 = 0x00B1;
@@ -17,6 +18,9 @@ use crate::core::theme::ThemePalette;
 
 pub const WM_APP_OMNIBOX_SUBMIT: u32 = 0x8002;
 pub const WM_APP_OMNIBOX_ESCAPE: u32 = 0x8003;
+pub const WM_APP_OMNIBOX_CHANGED: u32 = 0x8004;
+pub const WM_APP_OMNIBOX_FOCUS: u32 = 0x8005;
+pub const WM_APP_OMNIBOX_ARROW: u32 = 0x8006;
 
 pub struct Omnibox {
     hwnd: HWND,
@@ -142,6 +146,12 @@ unsafe extern "system" fn omnibox_subclass_proc(
 ) -> LRESULT {
     let parent = HWND(ref_data as *mut core::ffi::c_void);
     match msg {
+        WM_SETFOCUS => {
+            let _ = PostMessageW(parent, WM_APP_OMNIBOX_FOCUS, WPARAM(1), LPARAM(0));
+        }
+        WM_KILLFOCUS => {
+            let _ = PostMessageW(parent, WM_APP_OMNIBOX_FOCUS, WPARAM(0), LPARAM(0));
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_RETURN.0 {
@@ -151,6 +161,20 @@ unsafe extern "system" fn omnibox_subclass_proc(
             if vk == VK_ESCAPE.0 {
                 let _ = PostMessageW(parent, WM_APP_OMNIBOX_ESCAPE, WPARAM(0), LPARAM(0));
                 return LRESULT(0);
+            }
+            if vk == VK_UP.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_ARROW, WPARAM(0), LPARAM(-1));
+                return LRESULT(0);
+            }
+            if vk == VK_DOWN.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_ARROW, WPARAM(0), LPARAM(1));
+                return LRESULT(0);
+            }
+        }
+        WM_KEYUP => {
+            let vk = wparam.0 as u16;
+            if vk != VK_RETURN.0 && vk != VK_ESCAPE.0 && vk != VK_UP.0 && vk != VK_DOWN.0 {
+                let _ = PostMessageW(parent, WM_APP_OMNIBOX_CHANGED, WPARAM(0), LPARAM(0));
             }
         }
         WM_CHAR => {

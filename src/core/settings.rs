@@ -5,7 +5,9 @@ use crate::core::permissions::OriginPermissionRule;
 use crate::core::resource_manager::PerformanceProfile;
 use crate::core::shield::ShieldConfig;
 use crate::core::shortcuts::ShortcutMap;
-use crate::core::theme::{ThemeMode, UiDensity, ACCENT_PRESETS};
+use crate::core::theme::{
+    BackdropStyle, MotionIntensity, NewTabStyle, ThemeMode, UiDensity, ACCENT_PRESETS,
+};
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
@@ -80,22 +82,28 @@ pub struct NewTabShortcut {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewTabConfig {
+    pub show_brand: bool,
     pub show_clock: bool,
     pub show_shortcuts: bool,
     pub show_frequent: bool,
+    pub style: NewTabStyle,
     pub background_rgb: Option<u32>,
     pub wallpaper_path: Option<String>,
+    pub wallpaper_dim: f32,
     pub shortcuts: Vec<NewTabShortcut>,
 }
 
 impl Default for NewTabConfig {
     fn default() -> Self {
         Self {
+            show_brand: true,
             show_clock: true,
             show_shortcuts: true,
             show_frequent: true,
+            style: NewTabStyle::Default,
             background_rgb: None,
             wallpaper_path: None,
+            wallpaper_dim: 0.35,
             shortcuts: vec![
                 NewTabShortcut {
                     title: "GitHub".to_string(),
@@ -125,6 +133,8 @@ pub struct BrowserSettings {
     pub theme_mode: ThemeMode,
     pub accent_rgb: u32,
     pub density: UiDensity,
+    pub motion_intensity: MotionIntensity,
+    pub backdrop_style: BackdropStyle,
     pub tab_layout: TabLayoutMode,
     pub sidebar_mode: SidebarMode,
     pub sidebar_width: i32,
@@ -161,6 +171,8 @@ impl Default for BrowserSettings {
             theme_mode: ThemeMode::System,
             accent_rgb: ACCENT_PRESETS[0].rgb,
             density: UiDensity::Comfortable,
+            motion_intensity: MotionIntensity::Full,
+            backdrop_style: BackdropStyle::Solid,
             tab_layout: TabLayoutMode::Horizontal,
             sidebar_mode: SidebarMode::Expanded,
             sidebar_width: 236,

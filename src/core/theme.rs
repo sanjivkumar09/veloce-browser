@@ -106,6 +106,109 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     (b << 16) | (g << 8) | r
 }
 
+/// Converts Win32 COLORREF (0x00BBGGRR) to `(r, g, b)` floats in `0.0..=1.0`.
+pub fn colorref_to_rgb_f32(cr: u32) -> (f32, f32, f32) {
+    let r = (cr & 0xFF) as f32 / 255.0;
+    let g = ((cr >> 8) & 0xFF) as f32 / 255.0;
+    let b = ((cr >> 16) & 0xFF) as f32 / 255.0;
+    (r, g, b)
+}
+
+/// Linearly interpolates two Win32 COLORREFs (`t` clamped to `0.0..=1.0`).
+pub fn lerp_colorref(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = (a & 0xFF) as f32;
+    let ag = ((a >> 8) & 0xFF) as f32;
+    let ab = ((a >> 16) & 0xFF) as f32;
+    let br = (b & 0xFF) as f32;
+    let bg = ((b >> 8) & 0xFF) as f32;
+    let bb = ((b >> 16) & 0xFF) as f32;
+    let r = (ar + (br - ar) * t).round() as u32;
+    let g = (ag + (bg - ag) * t).round() as u32;
+    let bl = (ab + (bb - ab) * t).round() as u32;
+    (bl << 16) | (g << 8) | r
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionIntensity {
+    #[default]
+    Full,
+    Reduced,
+    Off,
+}
+
+impl MotionIntensity {
+    pub const ALL: [MotionIntensity; 3] = [Self::Full, Self::Reduced, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full Motion",
+            Self::Reduced => "Reduced Motion",
+            Self::Off => "Motion Off",
+        }
+    }
+
+    /// Respects OS reduced-motion setting (`SPI_GETCLIENTAREAANIMATION`) when enabled.
+    pub fn resolve_effective(self) -> Self {
+        if self == Self::Off || !detect_windows_animations_enabled() {
+            Self::Off
+        } else {
+            self
+        }
+    }
+
+    pub fn duration_scale(self) -> f32 {
+        match self.resolve_effective() {
+            Self::Full => 1.0,
+            Self::Reduced => 0.45,
+            Self::Off => 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    #[default]
+    Solid,
+    Mica,
+}
+
+impl BackdropStyle {
+    pub const ALL: [BackdropStyle; 2] = [Self::Solid, Self::Mica];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid Surface",
+            Self::Mica => "Mica Backdrop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NewTabStyle {
+    #[default]
+    Default,
+    Aurora,
+    Dusk,
+    Slate,
+}
+
+impl NewTabStyle {
+    pub const ALL: [NewTabStyle; 4] = [Self::Default, Self::Aurora, Self::Dusk, Self::Slate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Obsidian / Porcelain",
+            Self::Aurora => "Aurora",
+            Self::Dusk => "Dusk",
+            Self::Slate => "Slate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -120,6 +223,11 @@ pub struct ThemePalette {
     pub separator: u32,
     pub accent: u32,
     pub danger: u32,
+    pub surface_elevated: u32,
+    pub surface_subtle: u32,
+    pub focus_ring: u32,
+    pub ntp_bg_top: u32,
+    pub ntp_bg_bottom: u32,
 }
 
 impl ThemePalette {
@@ -135,37 +243,84 @@ impl ThemePalette {
     pub fn from_dark_flag(is_dark: bool, accent_rgb: u32) -> Self {
         let accent = rgb_to_colorref(accent_rgb);
         if is_dark {
+            // Obsidian default dark theme
             Self {
                 is_dark: true,
-                tab_strip_bg: rgb_to_colorref(0x13161B),
-                tab_active_bg: rgb_to_colorref(0x1F242D),
-                tab_hover_bg: rgb_to_colorref(0x1A1E26),
-                toolbar_bg: rgb_to_colorref(0x1F242D),
-                omnibox_bg: rgb_to_colorref(0x14171D),
-                omnibox_border: rgb_to_colorref(0x303744),
-                text_primary: rgb_to_colorref(0xF1F5F9),
-                text_muted: rgb_to_colorref(0x94A3B8),
-                separator: rgb_to_colorref(0x2A303C),
+                tab_strip_bg: rgb_to_colorref(0x0E1015),
+                tab_active_bg: rgb_to_colorref(0x181C24),
+                tab_hover_bg: rgb_to_colorref(0x151922),
+                toolbar_bg: rgb_to_colorref(0x181C24),
+                omnibox_bg: rgb_to_colorref(0x11141B),
+                omnibox_border: rgb_to_colorref(0x282E3B),
+                text_primary: rgb_to_colorref(0xF3F6FA),
+                text_muted: rgb_to_colorref(0x8D99AE),
+                separator: rgb_to_colorref(0x232834),
                 accent,
-                danger: rgb_to_colorref(0xEF4444),
+                danger: rgb_to_colorref(0xF43F5E),
+                surface_elevated: rgb_to_colorref(0x1E232D),
+                surface_subtle: rgb_to_colorref(0x13161E),
+                focus_ring: accent,
+                ntp_bg_top: rgb_to_colorref(0x0F1218),
+                ntp_bg_bottom: rgb_to_colorref(0x161B26),
             }
         } else {
+            // Porcelain default light theme
             Self {
                 is_dark: false,
-                tab_strip_bg: rgb_to_colorref(0xE8ECF2),
+                tab_strip_bg: rgb_to_colorref(0xEAECEF),
                 tab_active_bg: rgb_to_colorref(0xFFFFFF),
-                tab_hover_bg: rgb_to_colorref(0xF1F4F9),
+                tab_hover_bg: rgb_to_colorref(0xF2F4F8),
                 toolbar_bg: rgb_to_colorref(0xFFFFFF),
-                omnibox_bg: rgb_to_colorref(0xF3F5F8),
-                omnibox_border: rgb_to_colorref(0xD0D7E2),
+                omnibox_bg: rgb_to_colorref(0xF3F5F9),
+                omnibox_border: rgb_to_colorref(0xD3DAE6),
                 text_primary: rgb_to_colorref(0x0F172A),
-                text_muted: rgb_to_colorref(0x64748B),
-                separator: rgb_to_colorref(0xE2E8F0),
+                text_muted: rgb_to_colorref(0x5B687D),
+                separator: rgb_to_colorref(0xE1E6EF),
                 accent,
-                danger: rgb_to_colorref(0xDC2626),
+                danger: rgb_to_colorref(0xE11D48),
+                surface_elevated: rgb_to_colorref(0xF8FAFC),
+                surface_subtle: rgb_to_colorref(0xEFF2F7),
+                focus_ring: accent,
+                ntp_bg_top: rgb_to_colorref(0xF6F8FB),
+                ntp_bg_bottom: rgb_to_colorref(0xEAEFF6),
             }
         }
     }
+
+    pub fn ntp_gradient(self, style: NewTabStyle) -> (u32, u32) {
+        match (style, self.is_dark) {
+            (NewTabStyle::Default, _) => (self.ntp_bg_top, self.ntp_bg_bottom),
+            (NewTabStyle::Aurora, true) => (rgb_to_colorref(0x0B1622), rgb_to_colorref(0x12262A)),
+            (NewTabStyle::Aurora, false) => (rgb_to_colorref(0xECFDF5), rgb_to_colorref(0xE0F2FE)),
+            (NewTabStyle::Dusk, true) => (rgb_to_colorref(0x161122), rgb_to_colorref(0x27192D)),
+            (NewTabStyle::Dusk, false) => (rgb_to_colorref(0xFDF2F8), rgb_to_colorref(0xEDE9FE)),
+            (NewTabStyle::Slate, true) => (rgb_to_colorref(0x111827), rgb_to_colorref(0x1E293B)),
+            (NewTabStyle::Slate, false) => (rgb_to_colorref(0xF1F5F9), rgb_to_colorref(0xE2E8F0)),
+        }
+    }
+}
+
+pub fn detect_windows_animations_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+        let mut enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(&mut enabled as *mut i32 as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+            .is_ok()
+        };
+        if ok {
+            return enabled != 0;
+        }
+    }
+    true
 }
 
 /// Queries Windows Personalize registry key for AppsUseLightTheme.

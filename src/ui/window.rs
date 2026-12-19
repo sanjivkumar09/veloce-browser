@@ -5,28 +5,35 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    DeleteDC, DeleteObject, EndPaint, InvalidateRect, SelectObject, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, ClientToScreen, CreateFontW, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MonitorFromWindow, ScreenToClient, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetWindowLongPtrW, GetWindowPlacement, LoadCursorW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, CW_USEDEFAULT, GWLP_USERDATA,
-    GWL_STYLE, HWND_TOP, IDC_ARROW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_TOPALIGN, WINDOWPLACEMENT, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsZoomed, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW, IDYES,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    NCCALCSIZE_PARAMS, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WINDOWPLACEMENT, WM_CLOSE, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 use crate::core::bookmarks::{export_netscape_html, parse_netscape_html};
@@ -45,14 +52,15 @@ use crate::core::session::SessionSnapshot;
 use crate::core::settings::{
     BrowserSettings, DebouncedSettings, SidebarMode, StartupBehavior, TabLayoutMode,
 };
-use crate::core::shield::{extract_host_str, fetch_https_filter_list, ShieldEngine};
+use crate::core::shield::{extract_host_str, fetch_https_filter_list, ShieldEngine, ShieldMode};
 use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{TabId, TabLifecycleState, TabManager};
-use crate::core::theme::{ThemePalette, ACCENT_PRESETS};
+use crate::core::theme::{BackdropStyle, ThemePalette, ACCENT_PRESETS};
 use crate::core::workspace::WORKSPACE_ICONS;
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
-use crate::ui::chrome::{paint_chrome, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::chrome::{paint_chrome_d2d, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::d2d::D2dRenderer;
 use crate::ui::find_bar::{
     FindBar, FindHit, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
 };
@@ -60,8 +68,12 @@ use crate::ui::manager_window::{
     ManagerAction, ManagerSnapshot, ManagerTab, ManagerWindow, WM_APP_MGR_CLOSED, WM_APP_MGR_CMD,
     WM_APP_MGR_REFRESH,
 };
-use crate::ui::new_tab::{paint_new_tab, NewTabHit, NewTabLayout, WallpaperCache};
+use crate::ui::motion::MotionState;
+use crate::ui::new_tab::{paint_new_tab_d2d, NewTabHit, NewTabLayout, WallpaperCache};
 use crate::ui::omnibox::{Omnibox, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT};
+use crate::ui::omnibox_popup::{
+    OmniboxPopup, OmniboxSuggestion, SuggestionKind, WM_APP_OMNIBOX_PICK,
+};
 use crate::ui::settings_window::{
     SettingsCategory, SettingsCmd, SettingsWindow, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_CMD,
 };
@@ -74,6 +86,7 @@ use crate::ui::task_manager::{
 };
 
 const TIMER_LIFECYCLE: usize = 1;
+const TIMER_ANIMATION: usize = 2;
 const WM_APP_POST_INIT: u32 = 0x8040;
 const WM_APP_FILTER_RULES: u32 = 0x8041;
 pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
@@ -108,9 +121,14 @@ pub struct BrowserApp {
     shield: Arc<ShieldEngine>,
     permissions: Arc<RwLock<PermissionsManager>>,
     omnibox: Omnibox,
+    omnibox_popup: Option<OmniboxPopup>,
     find_bar: FindBar,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
+    d2d: Option<D2dRenderer>,
+    motion: MotionState,
+    anim_timer_active: bool,
+    is_maximized: bool,
     settings_win: Option<SettingsWindow>,
     shield_win: Option<ShieldPanelWindow>,
     task_manager: Option<TaskManagerWindow>,
@@ -164,6 +182,105 @@ impl BrowserApp {
             &dark as *const i32 as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
         );
+        let backdrop: i32 = match self.settings.current.backdrop_style {
+            BackdropStyle::Solid => 1,
+            BackdropStyle::Mica => 2,
+        };
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+    }
+
+    unsafe fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_active && self.motion.has_active(Instant::now()) {
+            let _ = SetTimer(self.hwnd, TIMER_ANIMATION, 16, None);
+            self.anim_timer_active = true;
+        }
+    }
+
+    unsafe fn stop_anim_timer(&mut self) {
+        if self.anim_timer_active {
+            let _ = KillTimer(self.hwnd, TIMER_ANIMATION);
+            self.anim_timer_active = false;
+        }
+    }
+
+    unsafe fn update_omnibox_suggestions(&self) {
+        let Some(ref popup) = self.omnibox_popup else {
+            return;
+        };
+        let q = self.omnibox.get_text();
+        let trimmed = q.trim();
+        if trimmed.is_empty() || self.fullscreen {
+            popup.hide();
+            return;
+        }
+        let mut items = Vec::new();
+        items.push(OmniboxSuggestion {
+            title: format!(
+                "Search {} for \"{}\"",
+                self.settings.current.search_engine.label(),
+                trimmed
+            ),
+            url: match resolve_omnibox_input(trimmed, self.settings.current.search_engine) {
+                NavigationTarget::Url(u) | NavigationTarget::Search { url: u, .. } => u,
+                NavigationTarget::Blocked { .. } => String::new(),
+            },
+            kind: SuggestionKind::Search,
+        });
+        items.retain(|s| !s.url.is_empty());
+
+        for b in self.storage.query_bookmarks(trimmed, None, 3, 0) {
+            if items.len() >= 8 {
+                break;
+            }
+            items.push(OmniboxSuggestion {
+                title: if b.title.is_empty() {
+                    b.url.clone()
+                } else {
+                    b.title
+                },
+                url: b.url,
+                kind: SuggestionKind::Bookmark,
+            });
+        }
+        if !self.profile.is_private {
+            for h in self.storage.query_history(trimmed, 4, 0) {
+                if items.len() >= 8 {
+                    break;
+                }
+                if !items.iter().any(|x| x.url == h.url) {
+                    items.push(OmniboxSuggestion {
+                        title: if h.title.is_empty() {
+                            h.url.clone()
+                        } else {
+                            h.title
+                        },
+                        url: h.url,
+                        kind: SuggestionKind::History,
+                    });
+                }
+            }
+        }
+
+        let mut pt = POINT {
+            x: self.chrome_layout.omnibox_outer_rect.left,
+            y: self.chrome_layout.omnibox_outer_rect.bottom + scale_px(4, self.dpi),
+        };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let w = self.chrome_layout.omnibox_outer_rect.right
+            - self.chrome_layout.omnibox_outer_rect.left;
+        popup.show_or_update(pt.x, pt.y, w, self.dpi, items, self.palette);
     }
 
     /// Privileged native new-tab page (`veloce://newtab`) is distinct from `about:blank`.
@@ -276,6 +393,13 @@ impl BrowserApp {
                 self.webview.ensure_tab_controller(tab_id, url);
             }
         }
+        if let Some(t) = self.tabs.active_tab() {
+            if t.url == VELOCE_NEWTAB_URL {
+                self.motion
+                    .trigger_ntp_entrance(self.settings.current.motion_intensity, Instant::now());
+                self.ensure_anim_timer();
+            }
+        }
         self.relayout();
         self.sync_omnibox_and_title();
     }
@@ -283,13 +407,21 @@ impl BrowserApp {
     unsafe fn open_new_tab(&mut self, url: String, focus_omnibox: bool) {
         let now = now_ms();
         let tab_id = self.tabs.open_tab(url.clone(), true, now);
+        self.motion.trigger_tab_open(
+            tab_id,
+            self.settings.current.motion_intensity,
+            Instant::now(),
+        );
         if url == VELOCE_NEWTAB_URL {
+            self.motion
+                .trigger_ntp_entrance(self.settings.current.motion_intensity, Instant::now());
             if let Some(t) = self.tabs.get_mut(tab_id) {
                 t.title = "New Tab".to_string();
             }
         } else if self.webview.has_environment() {
             self.webview.ensure_tab_controller(tab_id, url);
         }
+        self.ensure_anim_timer();
         self.relayout();
         self.sync_omnibox_and_title();
         if focus_omnibox && !self.fullscreen {
@@ -1276,6 +1408,10 @@ impl BrowserApp {
                 self.settings.current.new_tab.show_clock =
                     !self.settings.current.new_tab.show_clock;
             }
+            SettingsCmd::ToggleNewTabBrand => {
+                self.settings.current.new_tab.show_brand =
+                    !self.settings.current.new_tab.show_brand;
+            }
             SettingsCmd::ToggleNewTabShortcuts => {
                 self.settings.current.new_tab.show_shortcuts =
                     !self.settings.current.new_tab.show_shortcuts;
@@ -1283,6 +1419,29 @@ impl BrowserApp {
             SettingsCmd::ToggleNewTabFrequent => {
                 self.settings.current.new_tab.show_frequent =
                     !self.settings.current.new_tab.show_frequent;
+            }
+            SettingsCmd::SetMotionIntensity(mi) => {
+                self.settings.current.motion_intensity = mi;
+            }
+            SettingsCmd::SetBackdropStyle(bs) => {
+                self.settings.current.backdrop_style = bs;
+                self.apply_dwm_theme();
+            }
+            SettingsCmd::SetNewTabStyle(nts) => {
+                self.settings.current.new_tab.style = nts;
+            }
+            SettingsCmd::SetWallpaperDim(d) => {
+                self.settings.current.new_tab.wallpaper_dim = d as f32 / 100.0;
+            }
+            SettingsCmd::ResetAppearance => {
+                let def = BrowserSettings::default();
+                self.settings.current.theme_mode = def.theme_mode;
+                self.settings.current.accent_rgb = def.accent_rgb;
+                self.settings.current.density = def.density;
+                self.settings.current.motion_intensity = def.motion_intensity;
+                self.settings.current.backdrop_style = def.backdrop_style;
+                self.settings.current.new_tab = def.new_tab;
+                self.apply_dwm_theme();
             }
             SettingsCmd::CreateWorkspace => {
                 let idx = self.tabs.workspaces().len();
@@ -1837,6 +1996,15 @@ pub fn run_browser(
             hinstance,
             None,
         )?;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
@@ -1845,6 +2013,9 @@ pub fn run_browser(
 
         let mut omnibox = Omnibox::create(hwnd, font)?;
         omnibox.update_theme(&palette);
+        let omnibox_popup = OmniboxPopup::create(hwnd, palette, dpi).ok();
+        let d2d = D2dRenderer::new().ok();
+        let motion = MotionState::new(initial_settings.sidebar_width as f32);
 
         let mut find_bar = FindBar::create(hwnd, font)?;
         find_bar.update_theme(&palette);
@@ -1948,9 +2119,14 @@ pub fn run_browser(
             shield,
             permissions,
             omnibox,
+            omnibox_popup,
             find_bar,
             chrome_layout,
             new_tab_layout: None,
+            d2d,
+            motion,
+            anim_timer_active: false,
+            is_maximized: false,
             settings_win: None,
             shield_win: None,
             task_manager: None,
@@ -2028,7 +2204,82 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                if IsZoomed(hwnd).as_bool() {
+                    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_NCHITTEST => {
+            if app.fullscreen {
+                return LRESULT(HTCLIENT as isize);
+            }
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let border = scale_px(6, app.dpi);
+            if !IsZoomed(hwnd).as_bool() {
+                let left = sx < wr.left + border;
+                let right = sx >= wr.right - border;
+                let top = sy < wr.top + border;
+                let bottom = sy >= wr.bottom - border;
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            if app.chrome_layout.is_caption_drag(pt.x, pt.y) {
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
         WM_SIZE => {
+            app.is_maximized = IsZoomed(hwnd).as_bool();
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                app.stop_anim_timer();
+                return LRESULT(0);
+            }
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w = (rc.right - rc.left).max(1) as u32;
+            let h = (rc.bottom - rc.top).max(1) as u32;
+            if let Some(ref mut d2d) = app.d2d {
+                d2d.resize(w, h);
+            }
             app.relayout();
             LRESULT(0)
         }
@@ -2037,52 +2288,66 @@ unsafe extern "system" fn wnd_proc(
                 app.startup_metrics.first_responsive_ui_ms = Some(app.startup_metrics.elapsed_ms());
             }
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let w = (rc.right - rc.left).max(1);
-            let h = (rc.bottom - rc.top).max(1);
+            let w = (rc.right - rc.left).max(1) as u32;
+            let h = (rc.bottom - rc.top).max(1) as u32;
+            let now = Instant::now();
+            app.motion.record_frame_and_prune(now);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, bmp);
+            let shield_active = app.settings.current.shield.mode != ShieldMode::Off
+                && app
+                    .tabs
+                    .active_tab()
+                    .and_then(|t| extract_host_str(&t.url))
+                    .map(|host| !app.settings.current.shield.is_site_disabled(&host))
+                    .unwrap_or(true);
+            let st_time = windows::Win32::System::SystemInformation::GetLocalTime();
+            let clock_str = format!("{:02}:{:02}", st_time.wHour, st_time.wMinute);
 
-            paint_chrome(
-                mem_dc,
-                &app.chrome_layout,
-                &app.tabs,
-                &app.settings.current,
-                &app.bookmarks_cache,
-                &app.favicons,
-                app.hover,
-                app.focused_hit,
-                &app.palette,
-                app.font,
-            );
-
-            if let Some(ref ntp) = app.new_tab_layout {
-                let wp = app
-                    .wallpaper
-                    .get_or_load(app.settings.current.new_tab.wallpaper_path.as_deref());
-                paint_new_tab(
-                    mem_dc,
-                    ntp,
-                    &app.settings.current.new_tab,
-                    app.tabs.workspaces(),
-                    app.tabs.active_workspace_id(),
-                    wp,
-                    &app.palette,
-                    app.font,
-                    app.dpi,
-                );
+            if let Some(ref mut d2d) = app.d2d {
+                if d2d.begin_draw(hwnd, w, h) {
+                    paint_chrome_d2d(
+                        d2d,
+                        &app.chrome_layout,
+                        &app.tabs,
+                        &app.settings.current,
+                        &app.bookmarks_cache,
+                        &app.favicons,
+                        app.hover,
+                        app.focused_hit,
+                        &app.palette,
+                        app.profile.is_private,
+                        &app.profile.name,
+                        shield_active,
+                        app.is_maximized,
+                        &app.motion,
+                        now,
+                    );
+                    if let Some(ref ntp) = app.new_tab_layout {
+                        paint_new_tab_d2d(
+                            d2d,
+                            ntp,
+                            app.dpi,
+                            &app.settings.current.new_tab,
+                            app.tabs.workspaces(),
+                            app.tabs.active_workspace_id(),
+                            &app.palette,
+                            &clock_str,
+                            &mut app.wallpaper,
+                            app.profile.is_private,
+                            &app.motion,
+                            now,
+                        );
+                    }
+                    d2d.end_draw();
+                }
             }
-            app.find_bar.paint(mem_dc, &app.palette, app.font, app.dpi);
-
-            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem_dc);
             let _ = EndPaint(hwnd, &ps);
+            if !app.motion.has_active(now) {
+                app.stop_anim_timer();
+            }
             LRESULT(0)
         }
         WM_CTLCOLOREDIT => {
@@ -2172,6 +2437,12 @@ unsafe extern "system" fn wnd_proc(
                 let hit = app.chrome_layout.hit_test(x, y);
                 if hit != app.hover {
                     app.hover = hit;
+                    app.motion.trigger_hover(
+                        hit != ChromeHit::None,
+                        app.settings.current.motion_intensity,
+                        Instant::now(),
+                    );
+                    app.ensure_anim_timer();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -2222,6 +2493,36 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(idx) = app.tabs.active_index() {
                                 app.activate_tab(idx);
                             }
+                        }
+                        return LRESULT(0);
+                    }
+                    NewTabHit::Customize => {
+                        app.open_or_focus_settings();
+                        if let Some(ref sw) = app.settings_win {
+                            sw.set_category(SettingsCategory::Appearance);
+                        }
+                        return LRESULT(0);
+                    }
+                    NewTabHit::AddShortcut => {
+                        if let Some(t) = app.tabs.active_tab() {
+                            if !t.url.is_empty() && t.url != VELOCE_NEWTAB_URL {
+                                app.settings.current.new_tab.shortcuts.push(
+                                    crate::core::settings::NewTabShortcut {
+                                        title: if t.title.is_empty() {
+                                            "Bookmark".to_string()
+                                        } else {
+                                            t.title.clone()
+                                        },
+                                        url: t.url.clone(),
+                                    },
+                                );
+                                app.apply_settings_change();
+                                return LRESULT(0);
+                            }
+                        }
+                        app.open_or_focus_settings();
+                        if let Some(ref sw) = app.settings_win {
+                            sw.set_category(SettingsCategory::General);
                         }
                         return LRESULT(0);
                     }
@@ -2323,7 +2624,24 @@ unsafe extern "system" fn wnd_proc(
                 ChromeHit::TaskManager => app.open_or_focus_task_manager(),
                 ChromeHit::Profile => app.open_or_switch_manager(ManagerTab::ProfilesAndImport),
                 ChromeHit::Fullscreen => app.toggle_fullscreen(),
-                ChromeHit::Settings => app.show_browser_menu(),
+                ChromeHit::Settings => app.open_or_focus_settings(),
+                ChromeHit::Menu => app.show_browser_menu(),
+                ChromeHit::CaptionMinimize => {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                ChromeHit::CaptionMaximize => {
+                    let _ = ShowWindow(
+                        hwnd,
+                        if IsZoomed(hwnd).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        },
+                    );
+                }
+                ChromeHit::CaptionClose => {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
                 ChromeHit::BookmarkBarItem(idx) => {
                     if let Some(bm) = app.bookmarks_cache.get(idx) {
                         let url = bm.url.clone();
@@ -2452,6 +2770,8 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             if wparam.0 == TIMER_LIFECYCLE {
                 app.handle_lifecycle_tick();
+            } else if wparam.0 == TIMER_ANIMATION {
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -2461,11 +2781,60 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_APP_OMNIBOX_SUBMIT => {
+            if let Some(ref popup) = app.omnibox_popup {
+                if popup.is_visible() {
+                    if let Some(u) = popup.selected_url() {
+                        popup.hide();
+                        app.navigate_active_tab(u);
+                        return LRESULT(0);
+                    }
+                }
+                popup.hide();
+            }
             app.submit_omnibox();
             LRESULT(0)
         }
         WM_APP_OMNIBOX_ESCAPE => {
+            if let Some(ref popup) = app.omnibox_popup {
+                popup.hide();
+            }
             app.sync_omnibox_and_title();
+            LRESULT(0)
+        }
+        crate::ui::omnibox::WM_APP_OMNIBOX_CHANGED => {
+            app.update_omnibox_suggestions();
+            LRESULT(0)
+        }
+        crate::ui::omnibox::WM_APP_OMNIBOX_FOCUS => {
+            let focused = wparam.0 != 0;
+            app.motion.trigger_omnibox_focus(
+                focused,
+                app.settings.current.motion_intensity,
+                Instant::now(),
+            );
+            app.ensure_anim_timer();
+            if !focused {
+                if let Some(ref popup) = app.omnibox_popup {
+                    popup.hide();
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        crate::ui::omnibox::WM_APP_OMNIBOX_ARROW => {
+            if let Some(ref popup) = app.omnibox_popup {
+                if popup.is_visible() {
+                    popup.move_selection(lparam.0);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_OMNIBOX_PICK => {
+            let url = Box::from_raw(wparam.0 as *mut String);
+            if let Some(ref popup) = app.omnibox_popup {
+                popup.hide();
+            }
+            app.navigate_active_tab(*url);
             LRESULT(0)
         }
         WM_APP_FIND_NEXT => {
@@ -2583,6 +2952,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            app.stop_anim_timer();
+            if let Some(pop) = app.omnibox_popup.take() {
+                pop.destroy();
+            }
             if let Some(shw) = app.shield_win.take() {
                 shw.close();
             }

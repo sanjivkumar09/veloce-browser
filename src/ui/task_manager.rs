@@ -1,11 +1,7 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, SetBkMode, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HFONT, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,7 +16,8 @@ use crate::core::performance::ProcessTreeMetrics;
 use crate::core::resource_manager::SystemMemoryStatus;
 use crate::core::tab::TabId;
 use crate::core::theme::ThemePalette;
-use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
+use crate::ui::chrome::{pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle};
 
 pub const WM_APP_TM_COMMAND: u32 = 0x8010;
 pub const WM_APP_TM_REFRESH: u32 = 0x8011;
@@ -57,11 +54,13 @@ struct TaskManagerState {
     browser_hwnd: HWND,
     snapshot: TaskManagerSnapshot,
     palette: ThemePalette,
+    #[allow(dead_code)]
     font: HFONT,
     dpi: u32,
     selected_row: Option<usize>,
     row_rects: Vec<RECT>,
     btn_rects: [(TmAction, &'static str, RECT); 5],
+    d2d: Option<D2dRenderer>,
 }
 
 pub struct TaskManagerWindow {
@@ -125,6 +124,7 @@ impl TaskManagerWindow {
                 (TmAction::ToggleKeepAwake, "Keep Awake", RECT::default()),
                 (TmAction::CloseTab, "Close Tab", RECT::default()),
             ],
+            d2d: D2dRenderer::new().ok(),
         });
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
@@ -178,6 +178,13 @@ unsafe extern "system" fn tm_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w = (rc.right - rc.left).max(1) as u32;
+            let h = (rc.bottom - rc.top).max(1) as u32;
+            if let Some(ref mut d2d) = st.d2d {
+                d2d.resize(w, h);
+            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -214,22 +221,12 @@ unsafe extern "system" fn tm_wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
-
-            let mem_dc = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, bmp);
-
-            paint_task_manager(mem_dc, w, h, st);
-
-            let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem_dc);
+            paint_task_manager_d2d(hwnd, w, h, st);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -249,19 +246,56 @@ unsafe extern "system" fn tm_wnd_proc(
     }
 }
 
-unsafe fn paint_task_manager(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    w: i32,
-    h: i32,
-    st: &mut TaskManagerState,
-) {
+unsafe fn paint_task_manager_d2d(hwnd: HWND, w: i32, h: i32, st: &mut TaskManagerState) {
     let dpi = st.dpi;
-    let p = &st.palette;
-    let prev = SelectObject(hdc, st.font);
-    SetBkMode(hdc, TRANSPARENT);
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
+    let p = st.palette;
+    let pad = scale_px(14, dpi);
+    let row_h = scale_px(26, dpi);
+    let mut y = pad + scale_px(48, dpi) + row_h + scale_px(4, dpi);
+    let footer_h = scale_px(46, dpi);
+    let max_y = h - footer_h - pad;
 
-    fill_solid(
-        hdc,
+    st.row_rects.clear();
+    let mut row_items = Vec::new();
+    for (i, _row) in st.snapshot.rows.iter().enumerate() {
+        if y + row_h > max_y {
+            break;
+        }
+        let rr = RECT {
+            left: pad,
+            top: y,
+            right: w - pad,
+            bottom: y + row_h,
+        };
+        st.row_rects.push(rr);
+        row_items.push((i, rr));
+        y += row_h + scale_px(2, dpi);
+    }
+
+    let btn_y = h - pad - scale_px(30, dpi);
+    let btn_w = scale_px(108, dpi);
+    let btn_h = scale_px(28, dpi);
+    let gap = scale_px(8, dpi);
+    let mut bx = pad;
+    for slot in &mut st.btn_rects {
+        slot.2 = RECT {
+            left: bx,
+            top: btn_y,
+            right: bx + btn_w,
+            bottom: btn_y + btn_h,
+        };
+        bx += btn_w + gap;
+    }
+
+    let Some(ref mut d2d) = st.d2d else {
+        return;
+    };
+    if !d2d.begin_draw(hwnd, w as u32, h as u32) {
+        return;
+    }
+
+    d2d.fill_rect(
         RECT {
             left: 0,
             top: 0,
@@ -269,9 +303,9 @@ unsafe fn paint_task_manager(
             bottom: h,
         },
         p.toolbar_bg,
+        1.0,
     );
 
-    let pad = scale_px(14, dpi);
     let priv_mb = st.snapshot.metrics.total_private_bytes as f64 / (1024.0 * 1024.0);
     let ws_mb = st.snapshot.metrics.total_working_set_bytes as f64 / (1024.0 * 1024.0);
     let tree_note = if st.snapshot.metrics.includes_webview_processes {
@@ -288,8 +322,7 @@ unsafe fn paint_task_manager(
         st.snapshot.metrics.cpu_percent,
         st.snapshot.sys_mem.load_percent,
     );
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         &summary,
         RECT {
             left: pad,
@@ -298,12 +331,14 @@ unsafe fn paint_task_manager(
             bottom: pad + scale_px(22, dpi),
         },
         p.text_primary,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        1.0,
+        TextStyle::BodySemiBold,
+        TextAlign::Left,
+        dpi_s,
     );
 
     let note = "Attribution: WebView2 shares renderer/GPU/utility processes across tabs; per-tab RAM/CPU is not fabricated.";
-    draw_text_aligned(
-        hdc,
+    d2d.draw_text_scaled(
         note,
         RECT {
             left: pad,
@@ -312,20 +347,21 @@ unsafe fn paint_task_manager(
             bottom: pad + scale_px(40, dpi),
         },
         p.text_muted,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        1.0,
+        TextStyle::Caption,
+        TextAlign::Left,
+        dpi_s,
     );
 
-    let mut y = pad + scale_px(48, dpi);
-    let row_h = scale_px(26, dpi);
     let header_rect = RECT {
         left: pad,
-        top: y,
+        top: pad + scale_px(48, dpi),
         right: w - pad,
-        bottom: y + row_h,
+        bottom: pad + scale_px(48, dpi) + row_h,
     };
-    fill_solid(hdc, header_rect, p.tab_strip_bg);
-    draw_row_columns(
-        hdc,
+    d2d.fill_rounded_rect(header_rect, 6.0 * dpi_s, p.tab_strip_bg, 1.0);
+    draw_row_columns_d2d(
+        d2d,
         header_rect,
         "Tab Title",
         "Domain",
@@ -334,32 +370,20 @@ unsafe fn paint_task_manager(
         "Eligibility / Protection",
         p.text_muted,
         dpi,
+        dpi_s,
     );
-    y += row_h + scale_px(2, dpi);
 
-    let footer_h = scale_px(46, dpi);
-    let max_y = h - footer_h - pad;
-    st.row_rects.clear();
-
-    for (i, row) in st.snapshot.rows.iter().enumerate() {
-        if y + row_h > max_y {
-            break;
-        }
-        let rr = RECT {
-            left: pad,
-            top: y,
-            right: w - pad,
-            bottom: y + row_h,
-        };
+    for (i, rr) in row_items {
+        let row = &st.snapshot.rows[i];
         let selected = st.selected_row == Some(i);
         if selected {
-            draw_round_box(hdc, rr, scale_px(4, dpi), p.accent, p.accent);
+            d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.accent, 1.0);
         } else if i % 2 == 1 {
-            fill_solid(hdc, rr, p.omnibox_bg);
+            d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.surface_subtle, 1.0);
         }
         let fg = if selected { 0x00FFFFFF } else { p.text_primary };
-        draw_row_columns(
-            hdc,
+        draw_row_columns_d2d(
+            d2d,
             rr,
             &row.title,
             &row.domain,
@@ -368,46 +392,39 @@ unsafe fn paint_task_manager(
             &row.protection_str,
             fg,
             dpi,
+            dpi_s,
         );
-        st.row_rects.push(rr);
-        y += row_h + scale_px(2, dpi);
     }
 
-    // Bottom action bar
-    let btn_y = h - pad - scale_px(30, dpi);
-    let btn_w = scale_px(108, dpi);
-    let btn_h = scale_px(28, dpi);
-    let gap = scale_px(8, dpi);
-    let mut bx = pad;
-    for slot in &mut st.btn_rects {
-        let br = RECT {
-            left: bx,
-            top: btn_y,
-            right: bx + btn_w,
-            bottom: btn_y + btn_h,
-        };
-        slot.2 = br;
-        let bg = if slot.0 == TmAction::CloseTab {
-            p.danger
-        } else {
-            p.omnibox_bg
-        };
-        let fg = if slot.0 == TmAction::CloseTab {
-            0x00FFFFFF
-        } else {
-            p.text_primary
-        };
-        draw_round_box(hdc, br, scale_px(6, dpi), bg, p.omnibox_border);
-        draw_text_aligned(hdc, slot.1, br, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        bx += btn_w + gap;
+    for slot in &st.btn_rects {
+        let is_close = slot.0 == TmAction::CloseTab;
+        let bg = if is_close { p.danger } else { p.omnibox_bg };
+        let fg = if is_close { 0x00FFFFFF } else { p.text_primary };
+        d2d.fill_rounded_rect(slot.2, 7.0 * dpi_s, bg, 1.0);
+        d2d.stroke_rounded_rect(
+            slot.2,
+            7.0 * dpi_s,
+            if is_close { p.danger } else { p.omnibox_border },
+            1.0,
+            1.0,
+        );
+        d2d.draw_text_scaled(
+            slot.1,
+            slot.2,
+            fg,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
+        );
     }
 
-    SelectObject(hdc, prev);
+    d2d.end_draw();
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe fn draw_row_columns(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
+unsafe fn draw_row_columns_d2d(
+    d2d: &D2dRenderer,
     rr: RECT,
     c1: &str,
     c2: &str,
@@ -416,73 +433,35 @@ unsafe fn draw_row_columns(
     c5: &str,
     fg: u32,
     dpi: u32,
+    dpi_s: f32,
 ) {
     let w = rr.right - rr.left;
-    let p1 = rr.left + scale_px(6, dpi);
+    let p1 = rr.left + scale_px(8, dpi);
     let p2 = rr.left + (w * 30 / 100);
     let p3 = rr.left + (w * 52 / 100);
     let p4 = rr.left + (w * 65 / 100);
     let p5 = rr.left + (w * 76 / 100);
-    let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
 
-    draw_text_aligned(
-        hdc,
-        c1,
-        RECT {
-            left: p1,
-            top: rr.top,
-            right: p2 - 4,
-            bottom: rr.bottom,
-        },
-        fg,
-        flags,
-    );
-    draw_text_aligned(
-        hdc,
-        c2,
-        RECT {
-            left: p2,
-            top: rr.top,
-            right: p3 - 4,
-            bottom: rr.bottom,
-        },
-        fg,
-        flags,
-    );
-    draw_text_aligned(
-        hdc,
-        c3,
-        RECT {
-            left: p3,
-            top: rr.top,
-            right: p4 - 4,
-            bottom: rr.bottom,
-        },
-        fg,
-        flags,
-    );
-    draw_text_aligned(
-        hdc,
-        c4,
-        RECT {
-            left: p4,
-            top: rr.top,
-            right: p5 - 4,
-            bottom: rr.bottom,
-        },
-        fg,
-        flags,
-    );
-    draw_text_aligned(
-        hdc,
-        c5,
-        RECT {
-            left: p5,
-            top: rr.top,
-            right: rr.right - 4,
-            bottom: rr.bottom,
-        },
-        fg,
-        flags,
-    );
+    for (txt, l, r) in [
+        (c1, p1, p2 - 4),
+        (c2, p2, p3 - 4),
+        (c3, p3, p4 - 4),
+        (c4, p4, p5 - 4),
+        (c5, p5, rr.right - 6),
+    ] {
+        d2d.draw_text_scaled(
+            txt,
+            RECT {
+                left: l,
+                top: rr.top,
+                right: r,
+                bottom: rr.bottom,
+            },
+            fg,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
 }

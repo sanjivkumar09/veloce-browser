@@ -30,6 +30,7 @@ pub enum FindHit {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct FindBarLayout {
     pub bar_rect: RECT,
     pub edit_rect: RECT,
@@ -211,6 +212,7 @@ impl FindBar {
         FindHit::None
     }
 
+    #[allow(dead_code)]
     pub unsafe fn paint(&self, hdc: HDC, palette: &ThemePalette, font: HFONT, dpi: u32) {
         if !self.visible {
             return;

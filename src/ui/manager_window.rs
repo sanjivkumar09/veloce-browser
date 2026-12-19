@@ -2,10 +2,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT,
-    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor, SetTextColor,
+    HBRUSH, HDC, HFONT, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,7 +23,8 @@ use crate::core::history::HistoryEntry;
 use crate::core::importer::ExternalBrowser;
 use crate::core::profile::ProfileInfo;
 use crate::core::theme::ThemePalette;
-use crate::ui::chrome::{draw_round_box, draw_text_aligned, fill_solid, pt_in_rect, scale_px};
+use crate::ui::chrome::{pt_in_rect, scale_px};
+use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle};
 
 pub const WM_APP_MGR_CMD: u32 = 0x8030;
 pub const WM_APP_MGR_REFRESH: u32 = 0x8031;
@@ -102,12 +101,14 @@ struct ManagerWinState {
     search_query: String,
     snapshot: ManagerSnapshot,
     palette: ThemePalette,
+    #[allow(dead_code)]
     font: HFONT,
     dpi: u32,
     selected_idx: Option<usize>,
     tab_rects: Vec<(ManagerTab, RECT)>,
     row_rects: Vec<(usize, RECT)>,
     btn_rects: Vec<(ManagerAction, String, RECT)>,
+    d2d: Option<D2dRenderer>,
 }
 
 pub struct ManagerWindow {
@@ -120,7 +121,7 @@ impl ManagerWindow {
         initial_tab: ManagerTab,
         snapshot: ManagerSnapshot,
         palette: ThemePalette,
-        font: HFONT,
+        #[allow(dead_code)] font: HFONT,
     ) -> windows::core::Result<Self> {
         let hinstance = GetModuleHandleW(None)?;
         let class_name = w!("VeloceManagerWindow");
@@ -192,6 +193,7 @@ impl ManagerWindow {
             tab_rects: Vec::new(),
             row_rects: Vec::new(),
             btn_rects: Vec::new(),
+            d2d: D2dRenderer::new().ok(),
         });
         st.rebuild_layout(900, 580);
 
@@ -382,7 +384,12 @@ unsafe extern "system" fn mgr_wnd_proc(
         WM_SIZE => {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            st.rebuild_layout((rc.right - rc.left).max(400), (rc.bottom - rc.top).max(300));
+            let w = (rc.right - rc.left).max(400);
+            let h = (rc.bottom - rc.top).max(300);
+            if let Some(ref mut d2d) = st.d2d {
+                d2d.resize(w as u32, h as u32);
+            }
+            st.rebuild_layout(w, h);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -466,21 +473,12 @@ unsafe extern "system" fn mgr_wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let _ = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
-            let mem = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old = SelectObject(mem, bmp);
-
-            paint_manager_win(mem, w, h, st);
-
-            let _ = BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
+            paint_manager_win_d2d(hwnd, w, h, st);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -503,82 +501,19 @@ unsafe extern "system" fn mgr_wnd_proc(
     }
 }
 
-unsafe fn paint_manager_win(hdc: HDC, w: i32, h: i32, st: &mut ManagerWinState) {
-    let p = &st.palette;
+unsafe fn paint_manager_win_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ManagerWinState) {
+    let p = st.palette;
     let dpi = st.dpi;
-    let prev = SelectObject(hdc, st.font);
-    SetBkMode(hdc, TRANSPARENT);
-    fill_solid(
-        hdc,
-        RECT {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        },
-        p.toolbar_bg,
-    );
-
+    let dpi_s = (dpi as f32 / 96.0).max(1.0);
     let pad = scale_px(14, dpi);
-    for (tab, r) in &st.tab_rects {
-        let sel = st.active_tab == *tab;
-        let (bg, fg) = if sel {
-            (p.accent, 0x00FFFFFF)
-        } else {
-            (p.omnibox_bg, p.text_primary)
-        };
-        draw_round_box(hdc, *r, scale_px(6, dpi), bg, p.omnibox_border);
-        draw_text_aligned(
-            hdc,
-            tab.label(),
-            *r,
-            fg,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-    }
-
     let search_y = pad + scale_px(40, dpi);
-    draw_round_box(
-        hdc,
-        RECT {
-            left: pad,
-            top: search_y,
-            right: pad + scale_px(332, dpi).min(w - pad * 2),
-            bottom: search_y + scale_px(28, dpi),
-        },
-        scale_px(6, dpi),
-        p.omnibox_bg,
-        p.omnibox_border,
-    );
-
-    let status_hdr = if !st.snapshot.status_message.is_empty() {
-        st.snapshot.status_message.clone()
-    } else if st.snapshot.is_private {
-        "Private Window (history not persisted)".to_string()
-    } else {
-        String::new()
-    };
-    if !status_hdr.is_empty() {
-        draw_text_aligned(
-            hdc,
-            &status_hdr,
-            RECT {
-                left: pad + scale_px(344, dpi),
-                top: search_y,
-                right: w - pad,
-                bottom: search_y + scale_px(28, dpi),
-            },
-            p.text_muted,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-        );
-    }
-
     let mut y = search_y + scale_px(38, dpi);
-    let row_h = scale_px(26, dpi);
+    let row_h = scale_px(28, dpi);
     let max_y = h - pad - scale_px(42, dpi);
     st.row_rects.clear();
 
     let count = st.row_count();
+    let mut rows_to_draw = Vec::new();
     for i in 0..count {
         if y + row_h > max_y {
             break;
@@ -589,11 +524,121 @@ unsafe fn paint_manager_win(hdc: HDC, w: i32, h: i32, st: &mut ManagerWinState) 
             right: w - pad,
             bottom: y + row_h,
         };
+        st.row_rects.push((i, rr));
+        rows_to_draw.push((i, rr));
+        y += row_h + scale_px(3, dpi);
+    }
+
+    let Some(ref mut d2d) = st.d2d else {
+        return;
+    };
+    if !d2d.begin_draw(hwnd, w as u32, h as u32) {
+        return;
+    }
+
+    d2d.fill_rect(
+        RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        p.toolbar_bg,
+        1.0,
+    );
+
+    for (tab, r) in &st.tab_rects {
+        let sel = st.active_tab == *tab;
+        let (bg, fg) = if sel {
+            (p.accent, 0x00FFFFFF)
+        } else {
+            (p.omnibox_bg, p.text_primary)
+        };
+        d2d.fill_rounded_rect(*r, 7.0 * dpi_s, bg, 1.0);
+        d2d.stroke_rounded_rect(
+            *r,
+            7.0 * dpi_s,
+            if sel { p.accent } else { p.omnibox_border },
+            1.0,
+            1.0,
+        );
+        d2d.draw_text_scaled(
+            tab.label(),
+            *r,
+            fg,
+            1.0,
+            if sel {
+                TextStyle::BodySemiBold
+            } else {
+                TextStyle::Body
+            },
+            TextAlign::Center,
+            dpi_s,
+        );
+    }
+
+    let search_r = RECT {
+        left: pad,
+        top: search_y,
+        right: pad + scale_px(332, dpi).min(w - pad * 2),
+        bottom: search_y + scale_px(28, dpi),
+    };
+    d2d.fill_rounded_rect(search_r, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+    d2d.stroke_rounded_rect(search_r, 7.0 * dpi_s, p.omnibox_border, 1.0, 1.0);
+
+    let status_hdr = if !st.snapshot.status_message.is_empty() {
+        st.snapshot.status_message.clone()
+    } else if st.snapshot.is_private {
+        "Private Window (history not persisted)".to_string()
+    } else {
+        String::new()
+    };
+    if !status_hdr.is_empty() {
+        d2d.draw_text_scaled(
+            &status_hdr,
+            RECT {
+                left: pad + scale_px(344, dpi),
+                top: search_y,
+                right: w - pad,
+                bottom: search_y + scale_px(28, dpi),
+            },
+            p.text_muted,
+            1.0,
+            TextStyle::Caption,
+            TextAlign::Left,
+            dpi_s,
+        );
+    }
+
+    if rows_to_draw.is_empty() {
+        let empty_msg = match st.active_tab {
+            ManagerTab::Bookmarks => "No bookmarks saved yet.",
+            ManagerTab::History => "No browsing history recorded.",
+            ManagerTab::Downloads => "No downloads in this session.",
+            ManagerTab::ProfilesAndImport => "No profiles found.",
+        };
+        d2d.draw_text_scaled(
+            empty_msg,
+            RECT {
+                left: pad,
+                top: search_y + scale_px(64, dpi),
+                right: w - pad,
+                bottom: search_y + scale_px(96, dpi),
+            },
+            p.text_muted,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
+        );
+    }
+
+    for (i, rr) in rows_to_draw {
         let selected = st.selected_idx == Some(i);
         if selected {
-            draw_round_box(hdc, rr, scale_px(4, dpi), p.accent, p.accent);
+            d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.accent, 1.0);
         } else if i % 2 == 1 {
-            fill_solid(hdc, rr, p.omnibox_bg);
+            d2d.fill_rounded_rect(rr, 6.0 * dpi_s, p.surface_subtle, 1.0);
         }
         let fg = if selected { 0x00FFFFFF } else { p.text_primary };
         let line = match st.active_tab {
@@ -609,7 +654,7 @@ unsafe fn paint_manager_win(hdc: HDC, w: i32, h: i32, st: &mut ManagerWinState) 
                 let dl = &st.snapshot.downloads[i];
                 let pct = dl
                     .progress_percent()
-                    .map(|p| format!("{p}%"))
+                    .map(|pv| format!("{pv}%"))
                     .unwrap_or_else(|| "-".into());
                 let eta = dl
                     .eta_seconds()
@@ -641,31 +686,34 @@ unsafe fn paint_manager_win(hdc: HDC, w: i32, h: i32, st: &mut ManagerWinState) 
                 format!("{} {}{}", prof.icon, prof.name, active)
             }
         };
-        draw_text_aligned(
-            hdc,
+        d2d.draw_text_scaled(
             &line,
             RECT {
-                left: rr.left + scale_px(8, dpi),
-                right: rr.right - scale_px(8, dpi),
+                left: rr.left + scale_px(10, dpi),
+                right: rr.right - scale_px(10, dpi),
                 ..rr
             },
             fg,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Left,
+            dpi_s,
         );
-        st.row_rects.push((i, rr));
-        y += row_h + scale_px(2, dpi);
     }
 
     for (_, lbl, r) in &st.btn_rects {
-        draw_round_box(hdc, *r, scale_px(6, dpi), p.omnibox_bg, p.omnibox_border);
-        draw_text_aligned(
-            hdc,
+        d2d.fill_rounded_rect(*r, 7.0 * dpi_s, p.omnibox_bg, 1.0);
+        d2d.stroke_rounded_rect(*r, 7.0 * dpi_s, p.omnibox_border, 1.0, 1.0);
+        d2d.draw_text_scaled(
             lbl,
             *r,
             p.text_primary,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
         );
     }
 
-    SelectObject(hdc, prev);
+    d2d.end_draw();
 }
