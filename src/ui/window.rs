@@ -83,7 +83,10 @@ use crate::ui::manager_window::{
     WM_APP_MGR_REFRESH,
 };
 use crate::ui::motion::MotionState;
-use crate::ui::new_tab::{paint_new_tab_d2d, NewTabHit, NewTabLayout, WallpaperCache};
+use crate::ui::new_tab::{
+    paint_new_tab_d2d, NewTabHit, NewTabLayout, NtpCustomCmd, NtpSearchInput, WallpaperCache,
+    WM_APP_NTP_ESCAPE, WM_APP_NTP_FOCUS, WM_APP_NTP_SUBMIT,
+};
 use crate::ui::omnibox::{
     Omnibox, WM_APP_FORWARD_SHORTCUT, WM_APP_OMNIBOX_ESCAPE, WM_APP_OMNIBOX_SUBMIT,
 };
@@ -138,6 +141,7 @@ pub struct BrowserApp {
     permissions: Arc<RwLock<PermissionsManager>>,
     omnibox: Omnibox,
     omnibox_popup: Option<OmniboxPopup>,
+    ntp_search: NtpSearchInput,
     find_bar: FindBar,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
@@ -168,6 +172,10 @@ pub struct BrowserApp {
     dragging_tab: Option<usize>,
     ntp_hover_shortcut: Option<usize>,
     ntp_hover_frequent: Option<usize>,
+    ntp_search_focused: bool,
+    ntp_recent_open: bool,
+    ntp_customize_open: bool,
+    ntp_scroll: i32,
     ntp_drag_shortcut: Option<usize>,
     ntp_drag_moved: bool,
     ntp_last_removed: Option<(usize, crate::core::settings::NewTabShortcut)>,
@@ -452,15 +460,28 @@ impl BrowserApp {
 
         let show_native_ntp = self.is_showing_native_new_tab();
         if show_native_ntp {
-            self.new_tab_layout = Some(NewTabLayout::compute(
+            let l = NewTabLayout::compute(
                 web_bounds,
                 self.dpi,
                 &self.settings.current.new_tab,
                 self.tabs.workspaces(),
                 &self.frequent_cache,
                 self.profile.is_private,
-            ));
+                self.ntp_recent_open,
+                self.ntp_customize_open,
+                self.ntp_scroll,
+            );
+            let show_edit = !self.fullscreen
+                && !self.ntp_recent_open
+                && !self.ntp_customize_open
+                && l.search_edit_rect.right > l.search_edit_rect.left;
+            self.ntp_search.set_bounds(l.search_edit_rect, show_edit);
+            self.new_tab_layout = Some(l);
         } else {
+            self.ntp_recent_open = false;
+            self.ntp_customize_open = false;
+            self.ntp_scroll = 0;
+            self.ntp_search.set_bounds(RECT::default(), false);
             self.new_tab_layout = None;
         }
 
@@ -483,12 +504,9 @@ impl BrowserApp {
 
     unsafe fn sync_omnibox_and_title(&self) {
         if let Some(tab) = self.tabs.active_tab() {
-            if !self.omnibox.is_focused() {
-                let display_url = if tab.url == VELOCE_NEWTAB_URL {
-                    ""
-                } else {
-                    &tab.url
-                };
+            let is_ntp = tab.url == VELOCE_NEWTAB_URL;
+            if is_ntp || !self.omnibox.is_focused() {
+                let display_url = if is_ntp { "" } else { &tab.url };
                 self.omnibox.set_text(display_url);
             }
             let win_title = BRANDING.window_title(&tab.title, self.profile.is_private);
@@ -616,9 +634,13 @@ impl BrowserApp {
             }
             self.refresh_internal_data();
         } else if self.webview.has_environment() {
-            self.webview.ensure_tab_controller(tab_id, url);
+            self.webview.ensure_tab_controller(tab_id, url.clone());
         }
         self.ensure_anim_timer();
+        if url == VELOCE_NEWTAB_URL {
+            self.omnibox.set_text("");
+            self.ntp_search.clear();
+        }
         self.relayout();
         self.sync_omnibox_and_title();
         if focus_omnibox && !self.fullscreen {
@@ -3377,6 +3399,7 @@ pub fn run_browser(
 
         let mut find_bar = FindBar::create(hwnd, font)?;
         find_bar.update_theme(&palette);
+        let ntp_search = NtpSearchInput::create(hwnd, font)?;
 
         let mut tabs = TabManager::new();
         let now = now_ms();
@@ -3513,6 +3536,7 @@ pub fn run_browser(
             permissions,
             omnibox,
             omnibox_popup,
+            ntp_search,
             find_bar,
             chrome_layout,
             new_tab_layout: None,
@@ -3543,6 +3567,10 @@ pub fn run_browser(
             dragging_tab: None,
             ntp_hover_shortcut: None,
             ntp_hover_frequent: None,
+            ntp_search_focused: false,
+            ntp_recent_open: false,
+            ntp_customize_open: false,
+            ntp_scroll: 0,
             ntp_drag_shortcut: None,
             ntp_drag_moved: false,
             ntp_last_removed: None,
@@ -3746,14 +3774,15 @@ unsafe extern "system" fn wnd_proc(
                             app.tabs.workspaces(),
                             app.tabs.active_workspace_id(),
                             &app.palette,
-                            &clock_str,
                             &mut app.wallpaper,
+                            &app.favicons,
                             app.profile.is_private,
-                            app.settings.current.search_engine.label(),
                             &app.motion,
                             now,
                             app.ntp_hover_shortcut,
-                            app.ntp_hover_frequent,
+                            app.ntp_search_focused,
+                            app.ntp_recent_open,
+                            app.ntp_customize_open,
                             undo_msg.as_deref(),
                         );
                     } else if let Some(kind) = active_internal {
@@ -3799,6 +3828,21 @@ unsafe extern "system" fn wnd_proc(
                     windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void),
                     &app.palette,
                 );
+            }
+            if edit_hwnd == app.ntp_search.hwnd() {
+                return app
+                    .ntp_search
+                    .handle_ctlcolor(windows::Win32::Graphics::Gdi::HDC(
+                        wparam.0 as *mut core::ffi::c_void,
+                    ));
+            }
+            if let Some(ref ntp) = app.new_tab_layout {
+                if ntp.max_scroll > 0 {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    app.ntp_scroll = (app.ntp_scroll - delta / 3).clamp(0, ntp.max_scroll);
+                    app.relayout();
+                    return LRESULT(0);
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -3916,16 +3960,14 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
             } else {
-                let (new_sc_hov, new_fq_hov) = app
+                let new_sc_hov = app
                     .new_tab_layout
                     .as_ref()
-                    .map(|ntp| (ntp.shortcut_index_at(x, y), ntp.frequent_index_at(x, y)))
-                    .unwrap_or((None, None));
-                if new_sc_hov != app.ntp_hover_shortcut || new_fq_hov != app.ntp_hover_frequent {
+                    .and_then(|ntp| ntp.shortcut_index_at(x, y));
+                if new_sc_hov != app.ntp_hover_shortcut {
                     app.ntp_hover_shortcut = new_sc_hov;
-                    app.ntp_hover_frequent = new_fq_hov;
                     app.motion.trigger_ntp_hover(
-                        new_sc_hov.is_some() || new_fq_hov.is_some(),
+                        new_sc_hov.is_some(),
                         app.settings.current.motion_intensity,
                         Instant::now(),
                     );
@@ -4052,7 +4094,23 @@ unsafe extern "system" fn wnd_proc(
             if let Some(ref ntp) = app.new_tab_layout {
                 match ntp.hit_test(x, y) {
                     NewTabHit::FocusSearch => {
-                        app.omnibox.focus_and_select_all();
+                        app.ntp_recent_open = false;
+                        app.ntp_customize_open = false;
+                        app.ntp_search.focus();
+                        return LRESULT(0);
+                    }
+                    NewTabHit::SubmitSearch => {
+                        let q = app.ntp_search.get_text();
+                        if !q.trim().is_empty() {
+                            let target =
+                                resolve_omnibox_input(q.trim(), app.settings.current.search_engine);
+                            if let NavigationTarget::Url(u)
+                            | NavigationTarget::Search { url: u, .. } = target
+                            {
+                                app.ntp_search.clear();
+                                app.navigate_active_tab(u);
+                            }
+                        }
                         return LRESULT(0);
                     }
                     NewTabHit::ShortcutMenu(idx) => {
@@ -4065,17 +4123,24 @@ unsafe extern "system" fn wnd_proc(
                             return LRESULT(0);
                         }
                     }
-                    NewTabHit::HideFrequent(url) => {
+                    NewTabHit::HideRecent(url) => {
                         app.hide_frequent_site(&url);
                         return LRESULT(0);
                     }
+                    NewTabHit::OpenFullHistory => {
+                        app.ntp_recent_open = false;
+                        app.open_or_switch_manager(ManagerTab::History);
+                        return LRESULT(0);
+                    }
                     NewTabHit::OpenUrl(url) => {
-                        if let Some(sc_idx) = ntp.shortcut_index_at(x, y) {
+                        if ntp.shortcut_index_at(x, y).is_some() {
+                            let sc_idx = ntp.shortcut_index_at(x, y).unwrap();
                             app.ntp_drag_shortcut = Some(sc_idx);
                             app.ntp_drag_moved = false;
                             SetCapture(hwnd);
                             return LRESULT(0);
                         }
+                        app.ntp_recent_open = false;
                         app.navigate_active_tab(url);
                         return LRESULT(0);
                     }
@@ -4087,18 +4152,100 @@ unsafe extern "system" fn wnd_proc(
                         }
                         return LRESULT(0);
                     }
-                    NewTabHit::Customize => {
-                        app.open_or_focus_settings();
-                        if let Some(ref sw) = app.settings_win {
-                            sw.set_category(SettingsCategory::Appearance);
+                    NewTabHit::ToggleRecent => {
+                        app.ntp_recent_open = !app.ntp_recent_open;
+                        app.ntp_customize_open = false;
+                        app.relayout();
+                        return LRESULT(0);
+                    }
+                    NewTabHit::ToggleCustomize => {
+                        app.ntp_customize_open = !app.ntp_customize_open;
+                        app.ntp_recent_open = false;
+                        app.relayout();
+                        return LRESULT(0);
+                    }
+                    NewTabHit::Custom(cmd) => {
+                        match cmd {
+                            NtpCustomCmd::BgChampagne => {
+                                app.settings.current.new_tab.wallpaper_path =
+                                    Some("builtin:champagne".to_string());
+                                app.settings.current.new_tab.wallpaper_dim = 0.0;
+                            }
+                            NtpCustomCmd::BgDimmed => {
+                                app.settings.current.new_tab.wallpaper_path =
+                                    Some("builtin:champagne".to_string());
+                                app.settings.current.new_tab.wallpaper_dim = 0.45;
+                            }
+                            NtpCustomCmd::BgSolid => {
+                                app.settings.current.new_tab.wallpaper_path = None;
+                                app.settings.current.new_tab.wallpaper_dim = 0.0;
+                            }
+                            NtpCustomCmd::BgCustom => {
+                                app.handle_internal_action(InternalHitAction::ChooseWallpaper);
+                                return LRESULT(0);
+                            }
+                            NtpCustomCmd::BgReset => {
+                                app.settings.current.new_tab.wallpaper_path =
+                                    Some("builtin:champagne".to_string());
+                                app.settings.current.new_tab.wallpaper_dim = 0.0;
+                                app.settings.current.new_tab.show_clock = true;
+                                app.settings.current.new_tab.show_date = true;
+                                app.settings.current.new_tab.show_shortcuts = true;
+                                app.settings.current.new_tab.show_recent = true;
+                            }
+                            NtpCustomCmd::ToggleClock => {
+                                app.settings.current.new_tab.show_clock =
+                                    !app.settings.current.new_tab.show_clock;
+                            }
+                            NtpCustomCmd::ToggleDate => {
+                                app.settings.current.new_tab.show_date =
+                                    !app.settings.current.new_tab.show_date;
+                            }
+                            NtpCustomCmd::ToggleClock24h => {
+                                app.settings.current.new_tab.clock_24h =
+                                    !app.settings.current.new_tab.clock_24h;
+                            }
+                            NtpCustomCmd::ToggleShortcuts => {
+                                app.settings.current.new_tab.show_shortcuts =
+                                    !app.settings.current.new_tab.show_shortcuts;
+                            }
+                            NtpCustomCmd::ToggleRecent => {
+                                app.settings.current.new_tab.show_recent =
+                                    !app.settings.current.new_tab.show_recent;
+                            }
+                            NtpCustomCmd::CycleMotion => {
+                                app.settings.current.motion_intensity =
+                                    match app.settings.current.motion_intensity {
+                                        crate::core::theme::MotionIntensity::Full => {
+                                            crate::core::theme::MotionIntensity::Reduced
+                                        }
+                                        crate::core::theme::MotionIntensity::Reduced => {
+                                            crate::core::theme::MotionIntensity::Off
+                                        }
+                                        crate::core::theme::MotionIntensity::Off => {
+                                            crate::core::theme::MotionIntensity::Full
+                                        }
+                                    };
+                            }
+                            NtpCustomCmd::ClosePanel => {
+                                app.ntp_customize_open = false;
+                            }
                         }
+                        app.apply_settings_change();
                         return LRESULT(0);
                     }
                     NewTabHit::AddShortcut => {
                         app.add_ntp_shortcut();
                         return LRESULT(0);
                     }
-                    NewTabHit::None => {}
+                    NewTabHit::None => {
+                        if app.ntp_recent_open || app.ntp_customize_open {
+                            app.ntp_recent_open = false;
+                            app.ntp_customize_open = false;
+                            app.relayout();
+                            return LRESULT(0);
+                        }
+                    }
                 }
             }
 
@@ -4388,6 +4535,14 @@ unsafe extern "system" fn wnd_proc(
             if app.handle_shortcut(wparam.0 as u16) {
                 return LRESULT(0);
             }
+            if let Some(ref ntp) = app.new_tab_layout {
+                if ntp.max_scroll > 0 {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    app.ntp_scroll = (app.ntp_scroll - delta / 3).clamp(0, ntp.max_scroll);
+                    app.relayout();
+                    return LRESULT(0);
+                }
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
@@ -4430,6 +4585,14 @@ unsafe extern "system" fn wnd_proc(
                         app.refresh_internal_data();
                     }
                     let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
+            if let Some(ref ntp) = app.new_tab_layout {
+                if ntp.max_scroll > 0 {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    app.ntp_scroll = (app.ntp_scroll - delta / 3).clamp(0, ntp.max_scroll);
+                    app.relayout();
                     return LRESULT(0);
                 }
             }
@@ -4480,6 +4643,14 @@ unsafe extern "system" fn wnd_proc(
                 let _ = InvalidateRect(hwnd, None, false);
                 return LRESULT(0);
             }
+            if let Some(ref ntp) = app.new_tab_layout {
+                if ntp.max_scroll > 0 {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    app.ntp_scroll = (app.ntp_scroll - delta / 3).clamp(0, ntp.max_scroll);
+                    app.relayout();
+                    return LRESULT(0);
+                }
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
@@ -4490,6 +4661,7 @@ unsafe extern "system" fn wnd_proc(
             app.font =
                 BrowserApp::create_font(app.dpi, app.settings.current.density.font_size_dp());
             app.omnibox.set_font(app.font);
+            app.ntp_search.set_font(app.font);
             app.find_bar.set_font(app.font);
             let _ = DeleteObject(old_font);
             if let Some(ref mut d2d) = app.d2d {
@@ -4579,6 +4751,28 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_BROWSER_EVENT => {
             app.process_browser_events();
             app.refresh_shield_panel_if_open();
+            LRESULT(0)
+        }
+        WM_APP_NTP_SUBMIT => {
+            let q = app.ntp_search.get_text();
+            if !q.trim().is_empty() {
+                let target = resolve_omnibox_input(q.trim(), app.settings.current.search_engine);
+                if let NavigationTarget::Url(u) | NavigationTarget::Search { url: u, .. } = target {
+                    app.ntp_search.clear();
+                    app.navigate_active_tab(u);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_NTP_ESCAPE => {
+            app.ntp_search_focused = false;
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_APP_NTP_FOCUS => {
+            app.ntp_search_focused = wparam.0 != 0;
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_APP_OMNIBOX_SUBMIT => {

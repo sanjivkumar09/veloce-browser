@@ -134,7 +134,8 @@ impl BookmarksBarMode {
     }
 }
 
-pub const BUILTIN_WALLPAPERS: [(&str, &str); 5] = [
+pub const BUILTIN_WALLPAPERS: [(&str, &str); 6] = [
+    ("builtin:champagne", "Champagne"),
     ("builtin:stone", "Stone"),
     ("builtin:ocean", "Ocean"),
     ("builtin:forest", "Forest"),
@@ -147,8 +148,12 @@ pub const BUILTIN_WALLPAPERS: [(&str, &str); 5] = [
 pub struct NewTabConfig {
     pub show_brand: bool,
     pub show_clock: bool,
+    pub show_date: bool,
+    pub clock_24h: bool,
     pub show_shortcuts: bool,
     pub show_frequent: bool,
+    pub show_recent: bool,
+    pub shortcut_size_dp: u16,
     pub style: NewTabStyle,
     pub background_rgb: Option<u32>,
     pub wallpaper_path: Option<String>,
@@ -163,12 +168,16 @@ impl Default for NewTabConfig {
         Self {
             show_brand: true,
             show_clock: true,
+            show_date: true,
+            clock_24h: true,
             show_shortcuts: true,
             show_frequent: true,
+            show_recent: true,
+            shortcut_size_dp: 54,
             style: NewTabStyle::Default,
             background_rgb: None,
-            wallpaper_path: None,
-            wallpaper_dim: 0.35,
+            wallpaper_path: Some("builtin:champagne".to_string()),
+            wallpaper_dim: 0.0,
             wallpaper_blur: 0.0,
             shortcuts: Vec::new(),
             hidden_frequent: Vec::new(),

@@ -63,6 +63,20 @@ impl FaviconCache {
         self.entries.get(uri)
     }
 
+    pub fn get_for_domain(&self, site_url: &str) -> Option<&CachedFavicon> {
+        let host = crate::core::shield::extract_host_str(site_url)?;
+        let bare = host.strip_prefix("www.").unwrap_or(&host);
+        self.entries.iter().find_map(|(uri, fav)| {
+            let fhost = crate::core::shield::extract_host_str(uri)?;
+            let fbare = fhost.strip_prefix("www.").unwrap_or(&fhost);
+            if fbare == bare {
+                Some(fav)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn insert_png_bytes(&mut self, uri: String, png_bytes: &[u8]) -> bool {
         if png_bytes.is_empty() || png_bytes.len() > MAX_FAVICON_BYTES {
             return false;

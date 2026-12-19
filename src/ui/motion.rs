@@ -213,8 +213,8 @@ impl MotionState {
                 from: 0.0,
                 to: 1.0,
                 start: now,
-                duration_ms: 420.0 * scale,
-                easing: Easing::EaseOutCubic,
+                duration_ms: 511.0 * scale,
+                easing: Easing::Linear,
             };
         }
     }
@@ -223,7 +223,7 @@ impl MotionState {
         let scale = intensity.duration_scale();
         self.ntp_hover_t.retarget(
             if active { 1.0 } else { 0.0 },
-            130.0,
+            180.0,
             Easing::EaseOutCubic,
             now,
             scale,

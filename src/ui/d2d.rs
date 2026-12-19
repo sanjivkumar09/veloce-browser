@@ -73,6 +73,11 @@ pub enum VectorIcon {
     Minimize,
     Maximize,
     Restore,
+    History,
+    Sliders,
+    ArrowRight,
+    ChevronUp,
+    ChevronDown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,6 +435,98 @@ impl D2dRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn fill_linear_gradient_rect_alpha(
+        &self,
+        r: RECT,
+        top_cr: u32,
+        top_a: f32,
+        bot_cr: u32,
+        bot_a: f32,
+        radius: f32,
+    ) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color(top_cr, top_a),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color(bot_cr, bot_a),
+            },
+        ];
+        let Ok(col) =
+            target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        else {
+            return;
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F {
+                x: r.left as f32,
+                y: r.top as f32,
+            },
+            endPoint: D2D_POINT_2F {
+                x: if radius > 0.0 {
+                    r.right as f32
+                } else {
+                    r.left as f32
+                },
+                y: r.bottom as f32,
+            },
+        };
+        if let Ok(lgb) = target.CreateLinearGradientBrush(&props, None, &col) {
+            if radius > 0.0 {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect_to_d2d(r),
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                target.FillRoundedRectangle(&rr, &lgb);
+            } else {
+                target.FillRectangle(&rect_to_d2d(r), &lgb);
+            }
+        }
+    }
+
+    pub unsafe fn stroke_dashed_circle(
+        &self,
+        r: RECT,
+        colorref: u32,
+        alpha: f32,
+        stroke_w: f32,
+        _dpi_scale: f32,
+    ) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.set_brush(colorref, alpha))
+        else {
+            return;
+        };
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let rad = ((r.right - r.left).min(r.bottom - r.top) as f32) * 0.5 - stroke_w * 0.5;
+        let dashes = 18;
+        let step = std::f32::consts::TAU / dashes as f32;
+        for i in 0..dashes {
+            let a0 = i as f32 * step;
+            let a1 = a0 + step * 0.48;
+            target.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + a0.cos() * rad,
+                    y: cy + a0.sin() * rad,
+                },
+                D2D_POINT_2F {
+                    x: cx + a1.cos() * rad,
+                    y: cy + a1.sin() * rad,
+                },
+                brush,
+                stroke_w,
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_line(
         &self,
         x1: f32,
@@ -560,6 +657,62 @@ impl D2dRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_text_sized(
+        &self,
+        text: &str,
+        r: RECT,
+        colorref: u32,
+        alpha: f32,
+        size_px: f32,
+        light_weight: bool,
+        align: TextAlign,
+    ) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.set_brush(colorref, alpha))
+        else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let weight = if light_weight {
+            windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT(300)
+        } else {
+            DWRITE_FONT_WEIGHT_NORMAL
+        };
+        if let Ok(fmt) = self.dwrite_factory.CreateTextFormat(
+            w!("Segoe UI Variable Display"),
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size_px.max(9.0),
+            w!("en-us"),
+        ) {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if let Ok(sign) = self.dwrite_factory.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trim, &sign);
+            }
+            target.DrawText(
+                &wide,
+                &fmt,
+                &rect_to_d2d(r),
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                Default::default(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_text_wrapped(
         &self,
         text: &str,
@@ -659,6 +812,123 @@ impl D2dRenderer {
                 Some(&rect_to_d2d(dest)),
                 alpha,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_bgra_bitmap_cropped(
+        &mut self,
+        cache_key: u64,
+        w: u32,
+        h: u32,
+        bgra: &[u8],
+        src: D2D_RECT_F,
+        dest: D2D_RECT_F,
+        alpha: f32,
+    ) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        if !self.bitmaps.contains_key(&cache_key) {
+            if self.bitmaps.len() >= 128 {
+                self.bitmaps.clear();
+            }
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            if let Ok(bmp) = target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(bgra.as_ptr() as *const core::ffi::c_void),
+                w * 4,
+                &props,
+            ) {
+                self.bitmaps.insert(cache_key, bmp);
+            }
+        }
+        if let Some(bmp) = self.bitmaps.get(&cache_key) {
+            target.DrawBitmap(
+                bmp,
+                Some(&dest),
+                alpha,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+            );
+        }
+    }
+
+    pub unsafe fn draw_brand_wordmark_cropped(&mut self, dest: D2D_RECT_F, alpha: f32) {
+        let Some((w, h, bgra)) = brand_image_pixels(BrandImage::WordmarkDark) else {
+            return;
+        };
+        // Exact visible artwork bounds inside 2718x780 (3x of 906x260 SVG) scaled to decoded (w, h)
+        let sx = *w as f32 / 2718.0;
+        let sy = *h as f32 / 780.0;
+        let src = D2D_RECT_F {
+            left: 103.5 * sx,
+            top: 137.1 * sy,
+            right: (103.5 + 2508.0) * sx,
+            bottom: (137.1 + 489.0) * sy,
+        };
+        self.draw_bgra_bitmap_cropped(0x5645_4C03, *w, *h, bgra, src, dest, alpha);
+    }
+
+    pub unsafe fn draw_google_g_icon(&self, r: RECT, alpha: f32, dpi_scale: f32) {
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let rad = ((r.right - r.left).min(r.bottom - r.top) as f32 * 0.36).max(6.0);
+        let sw = (2.8 * dpi_scale).max(2.0);
+        // 4 Google brand arcs approximated cleanly with Direct2D lines/arcs
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let seg = |a0_deg: f32, a1_deg: f32, cr: u32| {
+            let Some(brush) = self.set_brush(cr, alpha) else {
+                return;
+            };
+            let steps = 8;
+            for i in 0..steps {
+                let t0 = (a0_deg + (a1_deg - a0_deg) * (i as f32 / steps as f32)).to_radians();
+                let t1 =
+                    (a0_deg + (a1_deg - a0_deg) * ((i + 1) as f32 / steps as f32)).to_radians();
+                target.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + t0.cos() * rad,
+                        y: cy + t0.sin() * rad,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + t1.cos() * rad,
+                        y: cy + t1.sin() * rad,
+                    },
+                    brush,
+                    sw,
+                    None,
+                );
+            }
+        };
+        // Red top-left, Yellow bottom-left, Green bottom-right, Blue right + crossbar
+        seg(-145.0, -35.0, 0x003543EA); // #EA4335 in BGR
+        seg(145.0, 215.0, 0x0005BCFB); // #FBBC05 in BGR
+        seg(35.0, 145.0, 0x0053A834); // #34A853 in BGR
+        seg(-5.0, 40.0, 0x00F48542); // #4285F4 in BGR
+        if let Some(blue) = self.set_brush(0x00F48542, alpha) {
+            target.DrawLine(
+                D2D_POINT_2F { x: cx, y: cy },
+                D2D_POINT_2F {
+                    x: cx + rad * 1.02,
+                    y: cy,
+                },
+                blue,
+                sw,
                 None,
             );
         }
@@ -983,6 +1253,50 @@ impl D2dRenderer {
                 target.DrawRoundedRectangle(&front, brush, sw * 0.9, None);
                 target.DrawLine(p(-2.5, -4.5), p(4.5, -4.5), brush, sw * 0.9, None);
                 target.DrawLine(p(4.5, -4.5), p(4.5, 2.5), brush, sw * 0.9, None);
+            }
+            VectorIcon::History => {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 5.5 * s,
+                        top: cy - 5.5 * s,
+                        right: cx + 5.5 * s,
+                        bottom: cy + 5.5 * s,
+                    },
+                    radiusX: 5.5 * s,
+                    radiusY: 5.5 * s,
+                };
+                target.DrawRoundedRectangle(&rr, brush, sw * 0.9, None);
+                target.DrawLine(p(0.0, -3.0), p(0.0, 0.5), brush, sw * 0.9, None);
+                target.DrawLine(p(0.0, 0.5), p(2.8, 2.0), brush, sw * 0.9, None);
+            }
+            VectorIcon::Sliders => {
+                for (yy, kx) in [(-3.5, -2.0), (0.0, 2.5), (3.5, -1.0)] {
+                    target.DrawLine(p(-5.5, yy), p(5.5, yy), brush, sw * 0.85, None);
+                    let kr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + (kx - 1.5) * s,
+                            top: cy + (yy - 1.5) * s,
+                            right: cx + (kx + 1.5) * s,
+                            bottom: cy + (yy + 1.5) * s,
+                        },
+                        radiusX: 1.5 * s,
+                        radiusY: 1.5 * s,
+                    };
+                    target.FillRoundedRectangle(&kr, brush);
+                }
+            }
+            VectorIcon::ArrowRight => {
+                target.DrawLine(p(-5.0, 0.0), p(5.0, 0.0), brush, sw, None);
+                target.DrawLine(p(1.0, -4.0), p(5.0, 0.0), brush, sw, None);
+                target.DrawLine(p(1.0, 4.0), p(5.0, 0.0), brush, sw, None);
+            }
+            VectorIcon::ChevronUp => {
+                target.DrawLine(p(-3.5, 1.5), p(0.0, -2.0), brush, sw * 0.9, None);
+                target.DrawLine(p(0.0, -2.0), p(3.5, 1.5), brush, sw * 0.9, None);
+            }
+            VectorIcon::ChevronDown => {
+                target.DrawLine(p(-3.5, -1.5), p(0.0, 2.0), brush, sw * 0.9, None);
+                target.DrawLine(p(0.0, 2.0), p(3.5, -1.5), brush, sw * 0.9, None);
             }
         }
     }
