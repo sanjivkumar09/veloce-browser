@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -48,6 +49,9 @@ use crate::core::workspace::WORKSPACE_ICONS;
 use crate::engine::webview2::{BrowserEvent, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
 use crate::ui::chrome::{paint_chrome, scale_px, ChromeHit, ChromeLayout};
+use crate::ui::find_bar::{
+    FindBar, FindHit, WM_APP_FIND_CLOSE, WM_APP_FIND_NEXT, WM_APP_FIND_PREV,
+};
 use crate::ui::manager_window::{
     ManagerAction, ManagerSnapshot, ManagerTab, ManagerWindow, WM_APP_MGR_CLOSED, WM_APP_MGR_CMD,
     WM_APP_MGR_REFRESH,
@@ -66,6 +70,16 @@ const TIMER_LIFECYCLE: usize = 1;
 const WM_APP_POST_INIT: u32 = 0x8040;
 pub const VELOCE_NEWTAB_URL: &str = "veloce://newtab";
 
+#[derive(Debug, Clone, Default)]
+pub struct BenchConfig {
+    pub output_path: Option<PathBuf>,
+    pub target_tabs: Option<usize>,
+    pub switch_tabs: bool,
+    pub suspend_wait_ms: Option<u64>,
+    pub close_cycles: usize,
+    pub exit_after_load: bool,
+}
+
 pub struct BrowserApp {
     hwnd: HWND,
     profile: ProfilePaths,
@@ -83,6 +97,7 @@ pub struct BrowserApp {
     muted_tabs: std::collections::HashSet<TabId>,
     webview: WebView2Host,
     omnibox: Omnibox,
+    find_bar: FindBar,
     chrome_layout: ChromeLayout,
     new_tab_layout: Option<NewTabLayout>,
     settings_win: Option<SettingsWindow>,
@@ -93,6 +108,10 @@ pub struct BrowserApp {
     manager_status: String,
     cpu_sampler: CpuSampler,
     hover: ChromeHit,
+    focused_hit: Option<ChromeHit>,
+    bench: BenchConfig,
+    completed_nav_tabs: HashSet<TabId>,
+    bench_finished: bool,
     tab_scroll_offset: usize,
     dragging_tab: Option<usize>,
     resizing_sidebar: bool,
@@ -161,6 +180,8 @@ impl BrowserApp {
         );
         self.omnibox
             .set_bounds(self.chrome_layout.omnibox_edit_rect, !self.fullscreen);
+        self.find_bar
+            .relayout(w, self.chrome_layout.top_chrome_height, self.dpi);
 
         let web_bounds = RECT {
             left: self.chrome_layout.sidebar_width,
@@ -621,9 +642,14 @@ impl BrowserApp {
                 }
             }
             111 => {
-                if let Some(t) = self.tabs.active_tab() {
-                    self.webview.find_in_page(t.id, "");
-                }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut rc);
+                self.find_bar.show(
+                    (rc.right - rc.left).max(200),
+                    self.chrome_layout.top_chrome_height,
+                    self.dpi,
+                );
+                let _ = InvalidateRect(self.hwnd, None, false);
             }
             112 => {
                 if let Some(t) = self.tabs.active_tab() {
@@ -740,8 +766,39 @@ impl BrowserApp {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
 
+        if vk == 0x75 && !ctrl && !shift && !alt {
+            // F6: Cycle keyboard focus between Omnibox and Chrome controls
+            const CYCLE: [ChromeHit; 6] = [
+                ChromeHit::Back,
+                ChromeHit::Forward,
+                ChromeHit::ReloadOrStop,
+                ChromeHit::Bookmark,
+                ChromeHit::TaskManager,
+                ChromeHit::Settings,
+            ];
+            self.focused_hit = match self.focused_hit {
+                None => Some(CYCLE[0]),
+                Some(cur) => {
+                    let pos = CYCLE.iter().position(|&h| h == cur).unwrap_or(0);
+                    if pos + 1 >= CYCLE.len() {
+                        self.omnibox.focus_and_select_all();
+                        None
+                    } else {
+                        Some(CYCLE[pos + 1])
+                    }
+                }
+            };
+            let _ = InvalidateRect(self.hwnd, None, false);
+            return true;
+        }
         if vk == 0x1B && !ctrl && !shift && !alt {
-            if self.fullscreen {
+            if self.find_bar.visible {
+                self.find_bar.hide();
+                if let Some(t) = self.tabs.active_tab() {
+                    self.webview.focus_webview(t.id);
+                }
+                let _ = InvalidateRect(self.hwnd, None, false);
+            } else if self.fullscreen {
                 self.toggle_fullscreen();
             } else if let Some(tab) = self.tabs.active_tab() {
                 self.webview.stop(tab.id);
@@ -834,9 +891,14 @@ impl BrowserApp {
                 }
             }
             BrowserCommand::FindInPage => {
-                if let Some(t) = self.tabs.active_tab() {
-                    self.webview.find_in_page(t.id, "");
-                }
+                let mut rc = RECT::default();
+                let _ = GetClientRect(self.hwnd, &mut rc);
+                self.find_bar.show(
+                    (rc.right - rc.left).max(200),
+                    self.chrome_layout.top_chrome_height,
+                    self.dpi,
+                );
+                let _ = InvalidateRect(self.hwnd, None, false);
             }
             BrowserCommand::PrintPage => {
                 if let Some(t) = self.tabs.active_tab() {
@@ -876,12 +938,15 @@ impl BrowserApp {
                     self.startup_metrics.webview_env_ready_ms =
                         Some(self.startup_metrics.elapsed_ms());
                     self.webview.set_environment(env);
-                    if let Some(tab) = self.tabs.active_tab() {
-                        let id = tab.id;
-                        let url = tab.url.clone();
-                        if url != VELOCE_NEWTAB_URL {
-                            self.webview.ensure_tab_controller(id, url);
-                        }
+                    let to_init: Vec<(TabId, String)> = self
+                        .tabs
+                        .tabs()
+                        .iter()
+                        .filter(|t| t.url != VELOCE_NEWTAB_URL)
+                        .map(|t| (t.id, t.url.clone()))
+                        .collect();
+                    for (id, url) in to_init {
+                        self.webview.ensure_tab_controller(id, url);
                     }
                 }
                 BrowserEvent::EnvironmentReady(Err(err)) => {
@@ -914,9 +979,14 @@ impl BrowserApp {
                         needs_paint = true;
                     }
                 }
-                BrowserEvent::NavigationStarting { tab_id, uri } => {
+                BrowserEvent::NavigationStarting {
+                    tab_id,
+                    nav_id,
+                    uri,
+                } => {
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         tab.url = uri;
+                        tab.current_nav_id = nav_id;
                         tab.is_loading = true;
                         tab.is_crashed = false;
                     }
@@ -944,25 +1014,43 @@ impl BrowserApp {
                     }
                     needs_paint = true;
                 }
-                BrowserEvent::NavigationCompleted { tab_id, is_success } => {
-                    if self.startup_metrics.first_navigation_complete_ms.is_none() {
-                        self.startup_metrics.first_navigation_complete_ms =
-                            Some(self.startup_metrics.elapsed_ms());
-                    }
-                    if is_success && self.startup_metrics.first_usable_page_ms.is_none() {
-                        self.startup_metrics.first_usable_page_ms =
-                            Some(self.startup_metrics.elapsed_ms());
-                    }
-                    if let Some(tab) = self.tabs.get_mut(tab_id) {
-                        tab.is_loading = false;
-                        if is_success {
-                            self.storage.record_visit_async(
-                                tab.url.clone(),
-                                tab.title.clone(),
-                                now_epoch_s(),
-                            );
+                BrowserEvent::NavigationCompleted {
+                    tab_id,
+                    nav_id,
+                    is_success,
+                } => {
+                    let is_stale = self
+                        .tabs
+                        .get(tab_id)
+                        .map(|t| nav_id != 0 && t.current_nav_id != 0 && nav_id < t.current_nav_id)
+                        .unwrap_or(false);
+                    if !is_stale {
+                        if self.startup_metrics.first_navigation_complete_ms.is_none() {
+                            self.startup_metrics.first_navigation_complete_ms =
+                                Some(self.startup_metrics.elapsed_ms());
                         }
+                        if is_success && self.startup_metrics.first_usable_page_ms.is_none() {
+                            self.startup_metrics.first_usable_page_ms =
+                                Some(self.startup_metrics.elapsed_ms());
+                        }
+                        if is_success {
+                            self.completed_nav_tabs.insert(tab_id);
+                        }
+                        if let Some(tab) = self.tabs.get_mut(tab_id) {
+                            tab.is_loading = false;
+                            if is_success {
+                                self.storage.record_visit_async(
+                                    tab.url.clone(),
+                                    tab.title.clone(),
+                                    now_epoch_s(),
+                                );
+                            }
+                        }
+                        needs_paint = true;
                     }
+                }
+                BrowserEvent::FindResult { found } => {
+                    self.find_bar.last_found = Some(found);
                     needs_paint = true;
                 }
                 BrowserEvent::DocumentTitleChanged { tab_id, title } => {
@@ -1104,10 +1192,12 @@ impl BrowserApp {
         let old_font = self.font;
         self.font = BrowserApp::create_font(self.dpi, self.settings.current.density.font_size_dp());
         self.omnibox.set_font(self.font);
+        self.find_bar.set_font(self.font);
         let _ = DeleteObject(old_font);
 
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
+        self.find_bar.update_theme(&self.palette);
         self.webview.apply_privacy_settings(
             self.settings.current.password_autosave_enabled,
             self.settings.current.general_autofill_enabled,
@@ -1439,6 +1529,119 @@ impl BrowserApp {
                 }
             }
         }
+        if !self.bench_finished && self.bench.output_path.is_some() {
+            let expected_loaded = self
+                .tabs
+                .tabs()
+                .iter()
+                .filter(|t| t.url != VELOCE_NEWTAB_URL)
+                .count();
+            let all_loaded = self.completed_nav_tabs.len() >= expected_loaded;
+            let timed_out = self.startup_metrics.elapsed_ms() > 30_000.0;
+            if all_loaded || timed_out {
+                self.run_bench_orchestration();
+            }
+        }
+    }
+
+    unsafe fn run_bench_orchestration(&mut self) {
+        self.bench_finished = true;
+        let Some(out_path) = self.bench.output_path.clone() else {
+            return;
+        };
+
+        // 1. Tab switching benchmark
+        let mut switch_latencies_ms = Vec::new();
+        if self.bench.switch_tabs && self.tabs.tabs().len() > 1 {
+            for i in 0..self.tabs.tabs().len() {
+                let t0 = Instant::now();
+                self.activate_tab(i);
+                switch_latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+
+        // 2. Sample loaded process tree before suspension/closure
+        let wv_pids = self.webview.webview2_process_pids();
+        let loaded_metrics = self.cpu_sampler.sample(&wv_pids);
+
+        // 3. Optional background suspension test
+        let mut suspended_count = 0usize;
+        if let Some(_wait_ms) = self.bench.suspend_wait_ms {
+            let bg_ids: Vec<TabId> = self
+                .tabs
+                .tabs()
+                .iter()
+                .filter(|t| t.state == TabLifecycleState::Background)
+                .map(|t| t.id)
+                .collect();
+            for id in bg_ids {
+                if self.webview.try_suspend(id) {
+                    if let Some(t) = self.tabs.get_mut(id) {
+                        t.state = TabLifecycleState::Suspended;
+                    }
+                    suspended_count += 1;
+                }
+            }
+        }
+
+        // 4. Optional sequential tab open/close cycle test
+        let mut close_cycle_ms = 0.0f64;
+        if self.bench.close_cycles > 0 {
+            let t0 = Instant::now();
+            for _ in 0..self.bench.close_cycles {
+                self.open_new_tab(VELOCE_NEWTAB_URL.to_string(), false);
+                if let Some(idx) = self.tabs.active_index() {
+                    self.close_tab_at(idx);
+                }
+            }
+            close_cycle_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let after_metrics = self
+            .cpu_sampler
+            .sample(&self.webview.webview2_process_pids());
+        let median_switch = if switch_latencies_ms.is_empty() {
+            0.0
+        } else {
+            switch_latencies_ms.sort_by(|a, b| a.total_cmp(b));
+            switch_latencies_ms[switch_latencies_ms.len() / 2]
+        };
+
+        let report = serde_json::json!({
+            "total_tabs": self.tabs.tabs().len(),
+            "tabs_completed_nav": self.completed_nav_tabs.len(),
+            "first_visible_window_ms": self.startup_metrics.first_visible_window_ms,
+            "first_responsive_ui_ms": self.startup_metrics.first_responsive_ui_ms,
+            "webview_env_ready_ms": self.startup_metrics.webview_env_ready_ms,
+            "first_navigation_complete_ms": self.startup_metrics.first_navigation_complete_ms,
+            "first_usable_page_ms": self.startup_metrics.first_usable_page_ms,
+            "loaded_process_count": loaded_metrics.process_count,
+            "loaded_working_set_mb": (loaded_metrics.total_working_set_bytes as f64) / (1024.0 * 1024.0),
+            "loaded_private_mb": (loaded_metrics.total_private_bytes as f64) / (1024.0 * 1024.0),
+            "loaded_cpu_percent": loaded_metrics.cpu_percent,
+            "tab_switch_median_ms": median_switch,
+            "suspended_tabs": suspended_count,
+            "close_cycles": self.bench.close_cycles,
+            "close_cycle_total_ms": close_cycle_ms,
+            "after_working_set_mb": (after_metrics.total_working_set_bytes as f64) / (1024.0 * 1024.0),
+            "after_private_mb": (after_metrics.total_private_bytes as f64) / (1024.0 * 1024.0),
+        });
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &out_path,
+            serde_json::to_string_pretty(&report).unwrap_or_default(),
+        );
+
+        if self.bench.exit_after_load {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                self.hwnd,
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
     }
 }
 
@@ -1449,6 +1652,7 @@ pub fn run_browser(
     initial_session: SessionSnapshot,
     startup_metrics: StartupMetrics,
     initial_urls: Vec<String>,
+    bench: BenchConfig,
 ) -> windows::core::Result<()> {
     unsafe {
         let hinstance = GetModuleHandleW(None)?;
@@ -1484,6 +1688,9 @@ pub fn run_browser(
 
         let mut omnibox = Omnibox::create(hwnd, font)?;
         omnibox.update_theme(&palette);
+
+        let mut find_bar = FindBar::create(hwnd, font)?;
+        find_bar.update_theme(&palette);
 
         let mut tabs = TabManager::new();
         let now = now_ms();
@@ -1568,6 +1775,7 @@ pub fn run_browser(
             muted_tabs: std::collections::HashSet::new(),
             webview,
             omnibox,
+            find_bar,
             chrome_layout,
             new_tab_layout: None,
             settings_win: None,
@@ -1578,6 +1786,10 @@ pub fn run_browser(
             manager_status: String::new(),
             cpu_sampler: CpuSampler::new(),
             hover: ChromeHit::None,
+            focused_hit: None,
+            bench,
+            completed_nav_tabs: HashSet::new(),
+            bench_finished: false,
             tab_scroll_offset: 0,
             dragging_tab: None,
             resizing_sidebar: false,
@@ -1669,6 +1881,7 @@ unsafe extern "system" fn wnd_proc(
                 &app.bookmarks_cache,
                 &app.favicons,
                 app.hover,
+                app.focused_hit,
                 &app.palette,
                 app.font,
             );
@@ -1689,6 +1902,7 @@ unsafe extern "system" fn wnd_proc(
                     app.dpi,
                 );
             }
+            app.find_bar.paint(mem_dc, &app.palette, app.font, app.dpi);
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_bmp);
@@ -1705,11 +1919,59 @@ unsafe extern "system" fn wnd_proc(
                     &app.palette,
                 );
             }
+            if edit_hwnd == app.find_bar.hwnd() {
+                return app.find_bar.handle_ctlcolor(
+                    windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void),
+                    &app.palette,
+                );
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
+            if ctrl == app.find_bar.hwnd()
+                && code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE
+            {
+                let q = app.find_bar.get_query();
+                if q.is_empty() {
+                    app.find_bar.last_found = None;
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if let Some(t) = app.tabs.active_tab() {
+                    app.webview.find_in_page(t.id, &q, false);
+                }
+            }
+            LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            match app.find_bar.hit_test(x, y) {
+                FindHit::Prev => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, true);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Next => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, false);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Close => {
+                    app.find_bar.hide();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.focus_webview(t.id);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                FindHit::None => {}
+            }
 
             if app.resizing_sidebar {
                 app.settings.current.sidebar_width = (x * 96 / app.dpi as i32).clamp(160, 400);
@@ -1744,6 +2006,32 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            match app.find_bar.hit_test(x, y) {
+                FindHit::Prev => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, true);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Next => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, false);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Close => {
+                    app.find_bar.hide();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.focus_webview(t.id);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                FindHit::None => {}
+            }
 
             if let Some(ref ntp) = app.new_tab_layout {
                 match ntp.hit_test(x, y) {
@@ -1874,6 +2162,32 @@ unsafe extern "system" fn wnd_proc(
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            match app.find_bar.hit_test(x, y) {
+                FindHit::Prev => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, true);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Next => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, false);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Close => {
+                    app.find_bar.hide();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.focus_webview(t.id);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                FindHit::None => {}
+            }
             if let ChromeHit::Tab(i) | ChromeHit::TabClose(i) = app.chrome_layout.hit_test(x, y) {
                 app.show_tab_context_menu(i, x, y);
             }
@@ -1890,6 +2204,32 @@ unsafe extern "system" fn wnd_proc(
         WM_MBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+            match app.find_bar.hit_test(x, y) {
+                FindHit::Prev => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, true);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Next => {
+                    let q = app.find_bar.get_query();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.find_in_page(t.id, &q, false);
+                    }
+                    return LRESULT(0);
+                }
+                FindHit::Close => {
+                    app.find_bar.hide();
+                    if let Some(t) = app.tabs.active_tab() {
+                        app.webview.focus_webview(t.id);
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                FindHit::None => {}
+            }
             if let ChromeHit::Tab(i) | ChromeHit::TabClose(i) = app.chrome_layout.hit_test(x, y) {
                 app.close_tab_at(i);
             }
@@ -1908,6 +2248,7 @@ unsafe extern "system" fn wnd_proc(
             app.font =
                 BrowserApp::create_font(app.dpi, app.settings.current.density.font_size_dp());
             app.omnibox.set_font(app.font);
+            app.find_bar.set_font(app.font);
             let _ = DeleteObject(old_font);
 
             let suggested = &*(lparam.0 as *const RECT);
@@ -1949,6 +2290,28 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_OMNIBOX_ESCAPE => {
             app.sync_omnibox_and_title();
+            LRESULT(0)
+        }
+        WM_APP_FIND_NEXT => {
+            let q = app.find_bar.get_query();
+            if let Some(t) = app.tabs.active_tab() {
+                app.webview.find_in_page(t.id, &q, false);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FIND_PREV => {
+            let q = app.find_bar.get_query();
+            if let Some(t) = app.tabs.active_tab() {
+                app.webview.find_in_page(t.id, &q, true);
+            }
+            LRESULT(0)
+        }
+        WM_APP_FIND_CLOSE => {
+            app.find_bar.hide();
+            if let Some(t) = app.tabs.active_tab() {
+                app.webview.focus_webview(t.id);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_APP_SETTINGS_CMD => {

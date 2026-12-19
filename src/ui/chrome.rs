@@ -533,6 +533,28 @@ impl ChromeLayout {
         }
         ChromeHit::None
     }
+
+    pub fn rect_for_hit(&self, hit: ChromeHit) -> Option<RECT> {
+        let r = match hit {
+            ChromeHit::Back => self.back_rect,
+            ChromeHit::Forward => self.forward_rect,
+            ChromeHit::ReloadOrStop => self.reload_rect,
+            ChromeHit::Bookmark => self.bookmark_rect,
+            ChromeHit::Downloads => self.downloads_rect,
+            ChromeHit::DevTools => self.devtools_rect,
+            ChromeHit::TaskManager => self.task_manager_rect,
+            ChromeHit::Profile => self.profile_rect,
+            ChromeHit::Fullscreen => self.fullscreen_rect,
+            ChromeHit::Settings => self.settings_rect,
+            ChromeHit::NewTab => self.new_tab_rect,
+            _ => return None,
+        };
+        if r.right > r.left {
+            Some(r)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
@@ -548,6 +570,7 @@ pub unsafe fn paint_chrome(
     bookmarks: &[BookmarkEntry],
     favicons: &FaviconCache,
     hover: ChromeHit,
+    focused_hit: Option<ChromeHit>,
     palette: &ThemePalette,
     font: HFONT,
 ) {
@@ -1050,6 +1073,30 @@ pub unsafe fn paint_chrome(
             },
             palette.accent,
         );
+    }
+
+    if let Some(fhit) = focused_hit {
+        if let Some(fr) = layout.rect_for_hit(fhit) {
+            let fpen = CreatePen(
+                PS_SOLID,
+                scale_px(2, layout.dpi).max(2),
+                COLORREF(palette.accent),
+            );
+            let old_p = SelectObject(hdc, fpen);
+            let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            let _ = RoundRect(
+                hdc,
+                fr.left,
+                fr.top,
+                fr.right,
+                fr.bottom,
+                scale_px(6, layout.dpi),
+                scale_px(6, layout.dpi),
+            );
+            SelectObject(hdc, old_b);
+            SelectObject(hdc, old_p);
+            let _ = DeleteObject(fpen);
+        }
     }
 
     SelectObject(hdc, prev_font);

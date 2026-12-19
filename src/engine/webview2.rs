@@ -12,9 +12,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PERMISSION_KIND,
-    COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
-    COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
     COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
     COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
@@ -23,8 +24,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BytesReceivedChangedEventHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
@@ -61,19 +62,7 @@ impl EventQueue {
     pub fn push(&mut self, event: BrowserEvent) {
         if event.is_critical() {
             if self.critical.len() >= MAX_CRITICAL_EVENTS {
-                // Never drop EnvironmentReady, ControllerReady, ProcessFailed, or Download events.
-                // Evict only the oldest redundant NavigationStarting/NavigationCompleted/SuspendResult if over high-water mark.
-                if let Some(pos) = self.critical.iter().position(|e| {
-                    matches!(
-                        e,
-                        BrowserEvent::NavigationStarting { .. }
-                            | BrowserEvent::NavigationCompleted { .. }
-                            | BrowserEvent::SuspendResult { .. }
-                    )
-                }) {
-                    self.critical.remove(pos);
-                    self.critical_overflow_count += 1;
-                }
+                self.critical_overflow_count += 1;
             }
             self.critical.push_back(event);
             return;
@@ -113,6 +102,7 @@ pub enum BrowserEvent {
     },
     NavigationStarting {
         tab_id: TabId,
+        nav_id: u64,
         uri: String,
     },
     SourceChanged {
@@ -126,7 +116,11 @@ pub enum BrowserEvent {
     },
     NavigationCompleted {
         tab_id: TabId,
+        nav_id: u64,
         is_success: bool,
+    },
+    FindResult {
+        found: bool,
     },
     DocumentTitleChanged {
         tab_id: TabId,
@@ -506,6 +500,10 @@ impl WebView2Host {
                     let mut uri_ptr = PWSTR::null();
                     if unsafe { args.Uri(&mut uri_ptr) }.is_ok() {
                         let uri = take_pwstr(uri_ptr);
+                        let mut nav_id = 0u64;
+                        unsafe {
+                            let _ = args.NavigationId(&mut nav_id);
+                        }
                         if !is_safe_navigation_uri(&uri) {
                             unsafe {
                                 let _ = args.SetCancel(true);
@@ -515,7 +513,11 @@ impl WebView2Host {
                         push_event(
                             &events,
                             hwnd,
-                            BrowserEvent::NavigationStarting { tab_id, uri },
+                            BrowserEvent::NavigationStarting {
+                                tab_id,
+                                nav_id,
+                                uri,
+                            },
                         );
                     }
                 }
@@ -579,16 +581,25 @@ impl WebView2Host {
             let events = Arc::clone(&self.events);
             let mut token = EventRegistrationToken::default();
             let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
-                let is_success = args
-                    .and_then(|a| {
+                let (is_success, nav_id) = args
+                    .map(|a| {
                         let mut ok = BOOL(0);
-                        unsafe { a.IsSuccess(&mut ok) }.ok().map(|_| ok.as_bool())
+                        let mut nid = 0u64;
+                        unsafe {
+                            let _ = a.IsSuccess(&mut ok);
+                            let _ = a.NavigationId(&mut nid);
+                        }
+                        (ok.as_bool(), nid)
                     })
-                    .unwrap_or(false);
+                    .unwrap_or((false, 0));
                 push_event(
                     &events,
                     hwnd,
-                    BrowserEvent::NavigationCompleted { tab_id, is_success },
+                    BrowserEvent::NavigationCompleted {
+                        tab_id,
+                        nav_id,
+                        is_success,
+                    },
                 );
                 Ok(())
             }));
@@ -1029,14 +1040,38 @@ impl WebView2Host {
         }
     }
 
-    pub fn find_in_page(&self, tab_id: TabId, query: &str) {
+    pub fn find_in_page(&self, tab_id: TabId, query: &str, backwards: bool) {
+        if query.is_empty() {
+            return;
+        }
         if let Some(tc) = self.controllers.get(&tab_id) {
             if let Ok(json_q) = serde_json::to_string(query) {
-                let script = format!("window.find({json_q});");
+                let back_str = if backwards { "true" } else { "false" };
+                let script =
+                    format!("window.find({json_q}, false, {back_str}, true, false, true, false);");
                 let hscript = HSTRING::from(script);
+                let events = Arc::clone(&self.events);
+                let hwnd = self.hwnd;
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(move |hr, res| {
+                    if hr.is_ok() {
+                        let found = res.trim() == "true";
+                        push_event(&events, hwnd, BrowserEvent::FindResult { found });
+                    }
+                    Ok(())
+                }));
                 unsafe {
-                    let _ = tc.webview.ExecuteScript(&hscript, None);
+                    let _ = tc.webview.ExecuteScript(&hscript, &handler);
                 }
+            }
+        }
+    }
+
+    pub fn focus_webview(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         }
     }
@@ -1256,6 +1291,7 @@ mod tests {
 
         q.push(BrowserEvent::NavigationCompleted {
             tab_id: TabId(1),
+            nav_id: 1,
             is_success: true,
         });
         let drained = q.drain_all();
@@ -1263,20 +1299,32 @@ mod tests {
     }
 
     #[test]
-    fn critical_queue_never_drops_process_failed_under_overflow_stress() {
+    fn critical_queue_never_drops_events_under_overflow_stress() {
         let mut q = EventQueue::default();
         q.push(BrowserEvent::ProcessFailed { tab_id: TabId(99) });
-        for i in 0..5000 {
+        for i in 0..5000u64 {
             q.push(BrowserEvent::NavigationStarting {
                 tab_id: TabId(1),
+                nav_id: i,
                 uri: format!("https://example.com/{i}"),
             });
         }
+        q.push(BrowserEvent::SuspendResult {
+            tab_id: TabId(2),
+            succeeded: false,
+        });
         let drained = q.drain_all();
-        assert!(drained.len() <= MAX_CRITICAL_EVENTS + 1);
+        assert_eq!(drained.len(), 5002);
         assert!(q.critical_overflow_count > 0);
         assert!(drained
             .iter()
             .any(|e| matches!(e, BrowserEvent::ProcessFailed { tab_id } if *tab_id == TabId(99))));
+        assert!(drained.iter().any(|e| matches!(
+            e,
+            BrowserEvent::SuspendResult {
+                tab_id,
+                succeeded: false
+            } if *tab_id == TabId(2)
+        )));
     }
 }

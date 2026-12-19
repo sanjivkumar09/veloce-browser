@@ -43,6 +43,7 @@ pub struct TabRecord {
     pub has_unsaved_input: bool,
     pub has_active_call_or_capture: bool,
     pub user_protected: bool,
+    pub current_nav_id: u64,
     pub last_active_ms: u64,
 }
 
@@ -69,6 +70,7 @@ impl TabRecord {
             has_unsaved_input: false,
             has_active_call_or_capture: false,
             user_protected: false,
+            current_nav_id: 0,
             last_active_ms: now_ms,
         }
     }

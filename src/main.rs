@@ -5,10 +5,13 @@ mod engine;
 mod storage;
 mod ui;
 
+use std::path::PathBuf;
+
 use crate::core::diagnostics::CrashRecoveryGuard;
 use crate::core::performance::StartupMetrics;
 use crate::core::profile::ProfilePaths;
 use crate::storage::sqlite::StorageHandle;
+use crate::ui::window::BenchConfig;
 
 fn main() {
     let startup_metrics = StartupMetrics::new();
@@ -23,27 +26,63 @@ fn main() {
         );
     }
 
+    ProfilePaths::sweep_abandoned_private_dirs();
+
     let mut args = std::env::args().skip(1);
     let mut is_private = false;
     let mut profile_name = "default".to_string();
     let mut initial_urls: Vec<String> = Vec::new();
+    let mut bench = BenchConfig::default();
+
     while let Some(arg) = args.next() {
-        if arg == "--private" {
-            is_private = true;
-        } else if arg == "--profile" {
-            if let Some(name) = args.next() {
-                profile_name = name;
+        match arg.as_str() {
+            "--private" => is_private = true,
+            "--profile" => {
+                if let Some(name) = args.next() {
+                    profile_name = name;
+                }
             }
-        } else if arg == "--url" {
-            if let Some(u) = args.next() {
-                initial_urls.push(u);
+            "--url" => {
+                if let Some(u) = args.next() {
+                    initial_urls.push(u);
+                }
             }
-        } else if !arg.starts_with('-') {
-            initial_urls.push(arg);
+            "--test-bench-output" => {
+                if let Some(p) = args.next() {
+                    bench.output_path = Some(PathBuf::from(p));
+                }
+            }
+            "--bench-tabs" => {
+                if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    bench.target_tabs = Some(n);
+                }
+            }
+            "--bench-switch" => bench.switch_tabs = true,
+            "--bench-suspend-after-ms" => {
+                if let Some(ms) = args.next().and_then(|s| s.parse::<u64>().ok()) {
+                    bench.suspend_wait_ms = Some(ms);
+                }
+            }
+            "--bench-close-cycle" => {
+                if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
+                    bench.close_cycles = n;
+                }
+            }
+            "--bench-exit" => bench.exit_after_load = true,
+            _ if !arg.starts_with('-') => initial_urls.push(arg),
+            _ => {}
         }
     }
 
-    ProfilePaths::sweep_abandoned_private_dirs();
+    if let Some(target) = bench.target_tabs {
+        if !initial_urls.is_empty() && initial_urls.len() < target {
+            let base = initial_urls.clone();
+            while initial_urls.len() < target {
+                let u = &base[initial_urls.len() % base.len()];
+                initial_urls.push(u.clone());
+            }
+        }
+    }
 
     let profile = if is_private {
         ProfilePaths::ephemeral_private()
@@ -77,6 +116,7 @@ fn main() {
         session,
         startup_metrics,
         initial_urls,
+        bench,
     ) {
         eprintln!("Browser window error: {e:?}");
     }

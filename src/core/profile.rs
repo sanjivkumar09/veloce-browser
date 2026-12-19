@@ -171,6 +171,15 @@ impl ProfilePaths {
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root_dir)?;
         std::fs::create_dir_all(&self.webview_user_data_dir)?;
+        if self.is_private {
+            let marker = self.root_dir.join(".veloce_private_marker.json");
+            let payload = format!(
+                "{{\"pid\":{},\"creation_100ns\":{}}}",
+                std::process::id(),
+                current_process_creation_100ns()
+            );
+            let _ = std::fs::write(marker, payload);
+        }
         Ok(())
     }
 
@@ -180,48 +189,92 @@ impl ProfilePaths {
         }
     }
 
-    /// Sweeps abandoned `veloce_private_<pid>_*` temp directories whose owning PID has exited.
+    /// Sweeps abandoned `veloce_private_<pid>_*` temp directories only when ownership marker matches
+    /// and the owning process is dead or its PID was reused.
     pub fn sweep_abandoned_private_dirs() {
         let tmp = std::env::temp_dir();
         let Ok(entries) = std::fs::read_dir(&tmp) else {
             return;
         };
         for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if let Some(rest) = s.strip_prefix("veloce_private_") {
-                if let Some((pid_str, _)) = rest.split_once('_') {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
-                        if pid != std::process::id() && !is_process_alive(pid) {
-                            let _ = std::fs::remove_dir_all(entry.path());
-                        }
-                    }
-                }
+            if !s.starts_with("veloce_private_") {
+                continue;
+            }
+            let marker_path = path.join(".veloce_private_marker.json");
+            let Ok(raw) = std::fs::read_to_string(&marker_path) else {
+                // Never delete directories lacking our ownership marker.
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(pid) = val.get("pid").and_then(|v| v.as_u64()).map(|v| v as u32) else {
+                continue;
+            };
+            let marker_ctime = val
+                .get("creation_100ns")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if pid == std::process::id() {
+                continue;
+            }
+            let same_live_process = process_creation_100ns(pid)
+                .map(|ct| marker_ctime == 0 || ct == marker_ctime)
+                .unwrap_or(false);
+            if !same_live_process {
+                let _ = std::fs::remove_dir_all(&path);
             }
         }
     }
 }
 
 #[cfg(windows)]
-fn is_process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+fn current_process_creation_100ns() -> u64 {
+    process_creation_100ns(std::process::id()).unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn current_process_creation_100ns() -> u64 {
+    0
+}
+
+#[cfg(windows)]
+fn process_creation_100ns(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut code = 0u32;
         let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        if !alive {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        let mut c = FILETIME::default();
+        let mut e = FILETIME::default();
+        let mut k = FILETIME::default();
+        let mut u = FILETIME::default();
+        let res = if GetProcessTimes(handle, &mut c, &mut e, &mut k, &mut u).is_ok() {
+            Some(((c.dwHighDateTime as u64) << 32) | (c.dwLowDateTime as u64))
+        } else {
+            Some(0)
+        };
         let _ = CloseHandle(handle);
-        alive
+        res
     }
 }
 
 #[cfg(not(windows))]
-fn is_process_alive(_pid: u32) -> bool {
-    false
+fn process_creation_100ns(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -243,7 +296,17 @@ mod tests {
         assert!(priv_p.is_private);
         priv_p.ensure_dirs().unwrap();
         assert!(priv_p.root_dir.exists());
+        assert!(priv_p.root_dir.join(".veloce_private_marker.json").exists());
         priv_p.cleanup_private_dir();
         assert!(!priv_p.root_dir.exists());
+    }
+
+    #[test]
+    fn sweep_ignores_unmarked_directories() {
+        let unmarked = std::env::temp_dir().join("veloce_private_999999_unmarked");
+        let _ = std::fs::create_dir_all(&unmarked);
+        ProfilePaths::sweep_abandoned_private_dirs();
+        assert!(unmarked.exists());
+        let _ = std::fs::remove_dir_all(&unmarked);
     }
 }

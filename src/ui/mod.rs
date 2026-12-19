@@ -1,4 +1,5 @@
 pub mod chrome;
+pub mod find_bar;
 pub mod manager_window;
 pub mod new_tab;
 pub mod omnibox;
