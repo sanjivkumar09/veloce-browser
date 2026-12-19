@@ -1,0 +1,11 @@
+pub mod diagnostics;
+pub mod downloads;
+pub mod history;
+pub mod navigation;
+pub mod performance;
+pub mod permissions;
+pub mod profile;
+pub mod session;
+pub mod settings;
+pub mod tab;
+pub mod theme;

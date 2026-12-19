@@ -1,0 +1,698 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2_15, ICoreWebView2_3, ICoreWebView2_8,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
+    COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+    COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+    COREWEBVIEW2_PERMISSION_STATE_DENY,
+};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, FaviconChangedEventHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+};
+use windows::core::{Interface, HSTRING, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::WinRT::EventRegistrationToken;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::core::downloads::sanitize_filename;
+use crate::core::navigation::is_safe_navigation_uri;
+use crate::core::permissions::{PermissionDecision, PermissionKind, PermissionsManager};
+use crate::core::tab::TabId;
+
+pub const WM_APP_BROWSER_EVENT: u32 = 0x8001;
+
+#[derive(Debug)]
+pub enum BrowserEvent {
+    EnvironmentReady(Result<ICoreWebView2Environment, String>),
+    ControllerReady {
+        tab_id: TabId,
+        controller: ICoreWebView2Controller,
+    },
+    NavigationStarting {
+        tab_id: TabId,
+        uri: String,
+    },
+    SourceChanged {
+        tab_id: TabId,
+        uri: String,
+    },
+    HistoryChanged {
+        tab_id: TabId,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    NavigationCompleted {
+        tab_id: TabId,
+        is_success: bool,
+    },
+    DocumentTitleChanged {
+        tab_id: TabId,
+        title: String,
+    },
+    FaviconChanged {
+        _tab_id: TabId,
+        _favicon_uri: String,
+    },
+    NewWindowRequested {
+        uri: String,
+    },
+    ProcessFailed {
+        tab_id: TabId,
+    },
+    AcceleratorKey {
+        key: u32,
+    },
+    AudibleChanged {
+        tab_id: TabId,
+        is_audible: bool,
+    },
+    DownloadStarted {
+        tab_id: TabId,
+        _filename: String,
+    },
+}
+
+pub struct TabController {
+    pub controller: ICoreWebView2Controller,
+    pub webview: ICoreWebView2,
+}
+
+pub struct WebView2Host {
+    hwnd: HWND,
+    env: Option<ICoreWebView2Environment>,
+    controllers: HashMap<TabId, TabController>,
+    pending_tabs: HashMap<TabId, String>,
+    events: Arc<Mutex<VecDeque<BrowserEvent>>>,
+}
+
+impl WebView2Host {
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            env: None,
+            controllers: HashMap::new(),
+            pending_tabs: HashMap::new(),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn has_environment(&self) -> bool {
+        self.env.is_some()
+    }
+
+    pub fn has_controller(&self, tab_id: TabId) -> bool {
+        self.controllers.contains_key(&tab_id)
+    }
+
+    pub fn drain_events(&self) -> Vec<BrowserEvent> {
+        let mut guard = self.events.lock().unwrap();
+        guard.drain(..).collect()
+    }
+
+    pub fn init_environment(&self, user_data_dir: &Path) -> Result<(), String> {
+        let dir_hstring = HSTRING::from(user_data_dir.as_os_str());
+        let events = Arc::clone(&self.events);
+        let hwnd = self.hwnd;
+
+        let handler =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |result, env| {
+                let payload =
+                    match result.and_then(|_| env.ok_or_else(windows::core::Error::from_win32)) {
+                        Ok(env) => BrowserEvent::EnvironmentReady(Ok(env)),
+                        Err(e) => BrowserEvent::EnvironmentReady(Err(format!("{e:?}"))),
+                    };
+                push_event(&events, hwnd, payload);
+                Ok(())
+            }));
+
+        unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(None, &dir_hstring, None, &handler)
+                .map_err(|e| format!("CreateCoreWebView2EnvironmentWithOptions failed: {e:?}"))
+        }
+    }
+
+    pub fn set_environment(&mut self, env: ICoreWebView2Environment) {
+        self.env = Some(env);
+    }
+
+    pub fn ensure_tab_controller(&mut self, tab_id: TabId, initial_url: String) {
+        if self.controllers.contains_key(&tab_id) || self.pending_tabs.contains_key(&tab_id) {
+            return;
+        }
+        self.pending_tabs.insert(tab_id, initial_url);
+
+        let Some(env) = &self.env else {
+            return;
+        };
+
+        let events = Arc::clone(&self.events);
+        let hwnd = self.hwnd;
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |result, controller| {
+                if result.is_ok() {
+                    if let Some(ctrl) = controller {
+                        push_event(
+                            &events,
+                            hwnd,
+                            BrowserEvent::ControllerReady {
+                                tab_id,
+                                controller: ctrl,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            },
+        ));
+
+        unsafe {
+            let _ = env.CreateCoreWebView2Controller(self.hwnd, &handler);
+        }
+    }
+
+    pub fn attach_controller(
+        &mut self,
+        tab_id: TabId,
+        controller: ICoreWebView2Controller,
+        bounds: RECT,
+        visible: bool,
+    ) -> Option<String> {
+        let initial_url = self.pending_tabs.remove(&tab_id);
+        let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+            return initial_url;
+        };
+
+        unsafe {
+            let _ = controller.SetBounds(bounds);
+            let _ = controller.SetIsVisible(visible);
+
+            if let Ok(settings) = webview.Settings() {
+                let _ = settings.SetAreDefaultContextMenusEnabled(true);
+                let _ = settings.SetAreDevToolsEnabled(true);
+                let _ = settings.SetIsStatusBarEnabled(true);
+                let _ = settings.SetAreHostObjectsAllowed(false);
+                let _ = settings.SetIsWebMessageEnabled(false);
+            }
+        }
+
+        self.subscribe_events(tab_id, &controller, &webview);
+
+        if let Some(ref url) = initial_url {
+            if is_safe_navigation_uri(url) {
+                let hurl = HSTRING::from(url.as_str());
+                unsafe {
+                    let _ = webview.Navigate(&hurl);
+                }
+            }
+        }
+
+        self.controllers.insert(
+            tab_id,
+            TabController {
+                controller,
+                webview,
+            },
+        );
+        initial_url
+    }
+
+    fn subscribe_events(
+        &self,
+        tab_id: TabId,
+        controller: &ICoreWebView2Controller,
+        webview: &ICoreWebView2,
+    ) {
+        let hwnd = self.hwnd;
+
+        // NavigationStarting: validate URI before loading
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut uri_ptr = PWSTR::null();
+                    if unsafe { args.Uri(&mut uri_ptr) }.is_ok() {
+                        let uri = take_pwstr(uri_ptr);
+                        if !is_safe_navigation_uri(&uri) {
+                            unsafe {
+                                let _ = args.SetCancel(true);
+                            }
+                            return Ok(());
+                        }
+                        push_event(
+                            &events,
+                            hwnd,
+                            BrowserEvent::NavigationStarting { tab_id, uri },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_NavigationStarting(&handler, &mut token);
+            }
+        }
+
+        // SourceChanged
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender {
+                    let mut uri_ptr = PWSTR::null();
+                    if unsafe { wv.Source(&mut uri_ptr) }.is_ok() {
+                        let uri = take_pwstr(uri_ptr);
+                        push_event(&events, hwnd, BrowserEvent::SourceChanged { tab_id, uri });
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_SourceChanged(&handler, &mut token);
+            }
+        }
+
+        // HistoryChanged
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender {
+                    let mut back = BOOL(0);
+                    let mut fwd = BOOL(0);
+                    unsafe {
+                        let _ = wv.CanGoBack(&mut back);
+                        let _ = wv.CanGoForward(&mut fwd);
+                    }
+                    push_event(
+                        &events,
+                        hwnd,
+                        BrowserEvent::HistoryChanged {
+                            tab_id,
+                            can_go_back: back.as_bool(),
+                            can_go_forward: fwd.as_bool(),
+                        },
+                    );
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_HistoryChanged(&handler, &mut token);
+            }
+        }
+
+        // NavigationCompleted
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                let is_success = args
+                    .and_then(|a| {
+                        let mut ok = BOOL(0);
+                        unsafe { a.IsSuccess(&mut ok) }.ok().map(|_| ok.as_bool())
+                    })
+                    .unwrap_or(false);
+                push_event(
+                    &events,
+                    hwnd,
+                    BrowserEvent::NavigationCompleted { tab_id, is_success },
+                );
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_NavigationCompleted(&handler, &mut token);
+            }
+        }
+
+        // DocumentTitleChanged
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = DocumentTitleChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender {
+                    let mut title_ptr = PWSTR::null();
+                    if unsafe { wv.DocumentTitle(&mut title_ptr) }.is_ok() {
+                        let title = take_pwstr(title_ptr);
+                        push_event(
+                            &events,
+                            hwnd,
+                            BrowserEvent::DocumentTitleChanged { tab_id, title },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_DocumentTitleChanged(&handler, &mut token);
+            }
+        }
+
+        // NewWindowRequested -> open in a new browser tab instead of an unmanaged popup
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut uri_ptr = PWSTR::null();
+                    if unsafe { args.Uri(&mut uri_ptr) }.is_ok() {
+                        let uri = take_pwstr(uri_ptr);
+                        unsafe {
+                            let _ = args.SetHandled(true);
+                        }
+                        if is_safe_navigation_uri(&uri) {
+                            push_event(&events, hwnd, BrowserEvent::NewWindowRequested { uri });
+                        }
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_NewWindowRequested(&handler, &mut token);
+            }
+        }
+
+        // ProcessFailed -> isolate renderer crash to the affected tab
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+                push_event(&events, hwnd, BrowserEvent::ProcessFailed { tab_id });
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_ProcessFailed(&handler, &mut token);
+            }
+        }
+
+        // PermissionRequested -> enforce PermissionsManager policy
+        {
+            let mut token = EventRegistrationToken::default();
+            let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut raw_kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                    let mut user_initiated = BOOL(0);
+                    unsafe {
+                        let _ = args.PermissionKind(&mut raw_kind);
+                        let _ = args.IsUserInitiated(&mut user_initiated);
+                    }
+                    let kind = map_permission_kind(raw_kind);
+                    let decision = PermissionsManager::evaluate(kind, user_initiated.as_bool());
+                    let state = match decision {
+                        PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                        PermissionDecision::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
+                        PermissionDecision::DefaultPrompt => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                    };
+                    unsafe {
+                        let _ = args.SetState(state);
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = webview.add_PermissionRequested(&handler, &mut token);
+            }
+        }
+
+        // AcceleratorKeyPressed -> forward browser shortcuts when WebView2 has focus
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut kind = Default::default();
+                    let mut key = 0u32;
+                    let mut lparam = 0i32;
+                    unsafe {
+                        let _ = args.KeyEventKind(&mut kind);
+                        let _ = args.VirtualKey(&mut key);
+                        let _ = args.KeyEventLParam(&mut lparam);
+                    }
+                    if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN)
+                        && is_browser_shortcut(key)
+                    {
+                        unsafe {
+                            let _ = args.SetHandled(true);
+                        }
+                        push_event(&events, hwnd, BrowserEvent::AcceleratorKey { key });
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = controller.add_AcceleratorKeyPressed(&handler, &mut token);
+            }
+        }
+
+        // Audible state (ICoreWebView2_8)
+        if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler =
+                IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(wv) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok()) {
+                        let mut audible = BOOL(0);
+                        if unsafe { wv.IsDocumentPlayingAudio(&mut audible) }.is_ok() {
+                            push_event(
+                                &events,
+                                hwnd,
+                                BrowserEvent::AudibleChanged {
+                                    tab_id,
+                                    is_audible: audible.as_bool(),
+                                },
+                            );
+                        }
+                    }
+                    Ok(())
+                }));
+            unsafe {
+                let _ = wv8.add_IsDocumentPlayingAudioChanged(&handler, &mut token);
+            }
+        }
+
+        // FaviconChanged (ICoreWebView2_15)
+        if let Ok(wv15) = webview.cast::<ICoreWebView2_15>() {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(wv) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok()) {
+                    let mut uri_ptr = PWSTR::null();
+                    if unsafe { wv.FaviconUri(&mut uri_ptr) }.is_ok() {
+                        let favicon_uri = take_pwstr(uri_ptr);
+                        push_event(
+                            &events,
+                            hwnd,
+                            BrowserEvent::FaviconChanged {
+                                _tab_id: tab_id,
+                                _favicon_uri: favicon_uri,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv15.add_FaviconChanged(&handler, &mut token);
+            }
+        }
+
+        // DownloadStarting (ICoreWebView2_4+)
+        if let Ok(wv4) =
+            webview.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4>()
+        {
+            let events = Arc::clone(&self.events);
+            let mut token = EventRegistrationToken::default();
+            let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut path_ptr = PWSTR::null();
+                    if unsafe { args.ResultFilePath(&mut path_ptr) }.is_ok() {
+                        let raw_path = take_pwstr(path_ptr);
+                        let safe_name = sanitize_filename(&raw_path);
+                        push_event(
+                            &events,
+                            hwnd,
+                            BrowserEvent::DownloadStarted {
+                                tab_id,
+                                _filename: safe_name,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = wv4.add_DownloadStarting(&handler, &mut token);
+            }
+        }
+    }
+
+    pub fn navigate(&self, tab_id: TabId, url: &str) {
+        if !is_safe_navigation_uri(url) {
+            return;
+        }
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            let hurl = HSTRING::from(url);
+            unsafe {
+                let _ = tc.webview.Navigate(&hurl);
+            }
+        }
+    }
+
+    pub fn go_back(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.GoBack();
+            }
+        }
+    }
+
+    pub fn go_forward(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.GoForward();
+            }
+        }
+    }
+
+    pub fn reload(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.Reload();
+            }
+        }
+    }
+
+    pub fn stop(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.Stop();
+            }
+        }
+    }
+
+    pub fn open_devtools(&self, tab_id: TabId) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            unsafe {
+                let _ = tc.webview.OpenDevToolsWindow();
+            }
+        }
+    }
+
+    pub fn try_suspend(&self, tab_id: TabId) -> bool {
+        let Some(tc) = self.controllers.get(&tab_id) else {
+            return false;
+        };
+        if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
+            let handler = webview2_com::TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            unsafe {
+                return wv3.TrySuspend(&handler).is_ok();
+            }
+        }
+        false
+    }
+
+    pub fn resume(&self, tab_id: TabId) {
+        let Some(tc) = self.controllers.get(&tab_id) else {
+            return;
+        };
+        if let Ok(wv3) = tc.webview.cast::<ICoreWebView2_3>() {
+            unsafe {
+                let _ = wv3.Resume();
+            }
+        }
+    }
+
+    pub fn set_active_tab(&self, active_id: Option<TabId>, bounds: RECT, hide_all: bool) {
+        for (&id, tc) in &self.controllers {
+            let show = !hide_all && active_id == Some(id);
+            unsafe {
+                if show {
+                    let _ = tc.controller.SetBounds(bounds);
+                }
+                let _ = tc.controller.SetIsVisible(show);
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, tab_id: TabId) {
+        self.pending_tabs.remove(&tab_id);
+        if let Some(tc) = self.controllers.remove(&tab_id) {
+            unsafe {
+                let _ = tc.controller.Close();
+            }
+        }
+    }
+
+    pub fn close_all(&mut self) {
+        self.pending_tabs.clear();
+        for (_, tc) in self.controllers.drain() {
+            unsafe {
+                let _ = tc.controller.Close();
+            }
+        }
+    }
+}
+
+fn push_event(events: &Arc<Mutex<VecDeque<BrowserEvent>>>, hwnd: HWND, event: BrowserEvent) {
+    if let Ok(mut guard) = events.lock() {
+        guard.push_back(event);
+    }
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_BROWSER_EVENT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn map_permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> PermissionKind {
+    match kind {
+        k if k == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => PermissionKind::Microphone,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_CAMERA => PermissionKind::Camera,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => PermissionKind::Geolocation,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => PermissionKind::Notifications,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => PermissionKind::OtherSensors,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => PermissionKind::ClipboardRead,
+        k if k == COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => {
+            PermissionKind::MultipleAutomaticDownloads
+        }
+        _ => PermissionKind::Unknown,
+    }
+}
+
+fn is_browser_shortcut(vk: u32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, VK_CONTROL, VK_D, VK_ESCAPE, VK_F11, VK_F12, VK_F5, VK_I, VK_L, VK_LEFT,
+        VK_MENU, VK_R, VK_RIGHT, VK_T, VK_TAB, VK_W,
+    };
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
+
+    if vk == VK_F11.0 as u32
+        || vk == VK_F12.0 as u32
+        || vk == VK_F5.0 as u32
+        || vk == VK_ESCAPE.0 as u32
+    {
+        return true;
+    }
+    if ctrl
+        && matches!(vk as u16, x if x == VK_T.0 || x == VK_W.0 || x == VK_L.0 || x == VK_R.0 || x == VK_TAB.0 || x == VK_I.0)
+    {
+        return true;
+    }
+    if alt && matches!(vk as u16, x if x == VK_D.0 || x == VK_LEFT.0 || x == VK_RIGHT.0) {
+        return true;
+    }
+    false
+}
