@@ -1,14 +1,17 @@
 pub mod bookmarks;
 pub mod branding;
 pub mod browsing_data;
+pub mod commands;
 pub mod diagnostics;
 pub mod downloads;
 pub mod favicon_cache;
 pub mod history;
 pub mod importer;
+pub mod migration;
 pub mod navigation;
 pub mod performance;
 pub mod permissions;
+pub mod productivity;
 pub mod profile;
 pub mod resource_manager;
 pub mod session;

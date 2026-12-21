@@ -22,6 +22,8 @@ pub enum SuggestionKind {
     Navigation,
     Bookmark,
     History,
+    InternalPage,
+    OpenTab(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -154,13 +156,13 @@ impl OmniboxPopup {
         let _ = InvalidateRect(self.hwnd, None, false);
     }
 
-    pub unsafe fn selected_url(&self) -> Option<String> {
+    pub unsafe fn selected_item(&self) -> Option<OmniboxSuggestion> {
         let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut PopupState;
         if ptr.is_null() {
             return None;
         }
         let st = &*ptr;
-        st.items.get(st.selected).map(|i| i.url.clone())
+        st.items.get(st.selected).cloned()
     }
 
     pub unsafe fn destroy(&self) {
@@ -218,11 +220,15 @@ unsafe extern "system" fn popup_wnd_proc(
                 let idx = ((y - pad) / row_h) as usize;
                 if let Some(item) = st.items.get(idx) {
                     let boxed = Box::into_raw(Box::new(item.url.clone()));
+                    let lp = match item.kind {
+                        SuggestionKind::OpenTab(t_idx) => (t_idx + 1) as isize,
+                        _ => 0,
+                    };
                     let _ = PostMessageW(
                         st.browser_hwnd,
                         WM_APP_OMNIBOX_PICK,
                         WPARAM(boxed as usize),
-                        LPARAM(0),
+                        LPARAM(lp),
                     );
                 }
             }
@@ -288,6 +294,8 @@ unsafe fn paint_popup(hwnd: HWND, w: u32, h: u32, st: &mut PopupState) {
         let icon = match item.kind {
             SuggestionKind::Search => VectorIcon::Search,
             SuggestionKind::Bookmark => VectorIcon::StarFilled,
+            SuggestionKind::OpenTab(_) => VectorIcon::ArrowRight,
+            SuggestionKind::InternalPage => VectorIcon::Settings,
             SuggestionKind::History | SuggestionKind::Navigation => VectorIcon::Globe,
         };
         let icon_r = RECT {
@@ -296,7 +304,13 @@ unsafe fn paint_popup(hwnd: HWND, w: u32, h: u32, st: &mut PopupState) {
             right: row.left + scale_px(30, st.dpi),
             bottom: row.bottom,
         };
-        let icon_col = if is_sel || item.kind == SuggestionKind::Bookmark {
+        let icon_col = if is_sel
+            || matches!(
+                item.kind,
+                SuggestionKind::Bookmark
+                    | SuggestionKind::OpenTab(_)
+                    | SuggestionKind::InternalPage
+            ) {
             p.accent
         } else {
             p.text_muted

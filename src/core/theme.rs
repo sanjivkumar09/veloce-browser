@@ -1,5 +1,50 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VeloceThemePreset {
+    ChampagneNoir,
+    Porcelain,
+    MidnightSapphire,
+    Titanium,
+    Emerald,
+    Rosewood,
+}
+
+impl VeloceThemePreset {
+    pub const ALL: [Self; 6] = [
+        Self::ChampagneNoir,
+        Self::Porcelain,
+        Self::MidnightSapphire,
+        Self::Titanium,
+        Self::Emerald,
+        Self::Rosewood,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ChampagneNoir => "Champagne Noir",
+            Self::Porcelain => "Porcelain",
+            Self::MidnightSapphire => "Midnight Sapphire",
+            Self::Titanium => "Titanium",
+            Self::Emerald => "Emerald",
+            Self::Rosewood => "Rosewood",
+        }
+    }
+
+    pub fn default_accent_rgb(self) -> u32 {
+        match self {
+            Self::ChampagneNoir => 0xB9A78F,
+            Self::Porcelain => 0x7A7E87,
+            Self::MidnightSapphire => 0x8BAAD9,
+            Self::Titanium => 0x9CA3AF,
+            Self::Emerald => 0xC8A96A,
+            Self::Rosewood => 0xD69EA5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum UiDensity {
@@ -11,6 +56,7 @@ pub enum UiDensity {
 impl UiDensity {
     pub const ALL: [UiDensity; 2] = [Self::Compact, Self::Comfortable];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Compact => "Compact",
@@ -61,6 +107,7 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
@@ -81,6 +128,7 @@ pub enum LightThemeVariant {
 impl LightThemeVariant {
     pub const ALL: [LightThemeVariant; 2] = [Self::Ivory, Self::Porcelain];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Ivory => "Ivory",
@@ -162,6 +210,7 @@ pub enum MotionIntensity {
 impl MotionIntensity {
     pub const ALL: [MotionIntensity; 3] = [Self::Full, Self::Reduced, Self::Off];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Full => "Full Motion",
@@ -199,6 +248,7 @@ pub enum BackdropStyle {
 impl BackdropStyle {
     pub const ALL: [BackdropStyle; 2] = [Self::Solid, Self::Mica];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Solid => "Solid Surface",
@@ -228,6 +278,7 @@ impl NewTabStyle {
         Self::MountainMist,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => "Canvas",
@@ -310,6 +361,54 @@ impl ThemePalette {
     #[allow(dead_code)]
     pub fn resolve(mode: ThemeMode, accent_rgb: u32) -> Self {
         Self::resolve_with_private(mode, accent_rgb, false)
+    }
+
+    pub fn from_preset(preset: VeloceThemePreset) -> Self {
+        let accent = preset.default_accent_rgb();
+        match preset {
+            VeloceThemePreset::ChampagneNoir => Self::from_dark_flag(true, accent),
+            VeloceThemePreset::Porcelain => Self::porcelain(accent),
+            VeloceThemePreset::MidnightSapphire => {
+                Self::tinted_dark(0x0D1526, 0x152038, 0x263554, accent)
+            }
+            VeloceThemePreset::Titanium => Self::tinted_dark(0x1E2126, 0x282C33, 0x3A404A, accent),
+            VeloceThemePreset::Emerald => Self::tinted_dark(0x0E1D18, 0x162B24, 0x254238, accent),
+            VeloceThemePreset::Rosewood => Self::tinted_dark(0x1F1117, 0x2B1921, 0x442934, accent),
+        }
+    }
+
+    fn tinted_dark(base_rgb: u32, elev_rgb: u32, border_rgb: u32, accent_rgb: u32) -> Self {
+        let mut p = Self::from_dark_flag(true, accent_rgb);
+        let base = rgb_to_colorref(base_rgb);
+        let elev = rgb_to_colorref(elev_rgb);
+        let bdr = rgb_to_colorref(border_rgb);
+        let hover = lerp_colorref(elev, rgb_to_colorref(0xFFFFFF), 0.08);
+        let pressed = lerp_colorref(elev, rgb_to_colorref(0xFFFFFF), 0.14);
+        p.window_bg = base;
+        p.titlebar_bg = base;
+        p.tab_strip_bg = base;
+        p.tab_inactive_bg = base;
+        p.tab_active_bg = elev;
+        p.toolbar_bg = elev;
+        p.tab_hover_bg = hover;
+        p.hover_bg = hover;
+        p.pressed_bg = pressed;
+        p.omnibox_bg = hover;
+        p.input_bg = hover;
+        p.menu_bg = elev;
+        p.card_bg = elev;
+        p.dialog_bg = elev;
+        p.surface_elevated = elev;
+        p.surface_subtle = base;
+        p.page_bg = base;
+        p.omnibox_border = bdr;
+        p.input_border = bdr;
+        p.menu_border = bdr;
+        p.border = bdr;
+        p.border_subtle = bdr;
+        p.ntp_bg_top = base;
+        p.ntp_bg_bottom = elev;
+        p
     }
 
     pub fn resolve_with_variant(

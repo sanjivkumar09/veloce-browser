@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.0] - 2026-12-20 (Download Experience Upgrade)
+### Added
+- **Automatic Floating Download Popup** (`src/ui/download_popup.rs`): Native `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED` Win32/Direct2D popup positioned below the Downloads toolbar icon with fade + slide-down animation, 5-second auto-dismiss (paused on hover/focus), Escape/click-outside dismissal, latest 5 downloads, file-type badges, live progress/speed/ETA/percentage, Pause/Resume/Cancel/Retry/Open/Show-in-folder controls, and `"Show all downloads"`.
+- **Animated Downloads Toolbar Icon** (`src/ui/chrome.rs`, `src/ui/d2d.rs`): Champagne circular progress ring, indeterminate arc animation, active count badge, start pulse, completion checkmark animation, paused/error indicators, and dynamic multi-line hover tooltip.
+- **Real-Time Download Engine** (`src/core/downloads.rs`, `src/engine/webview2.rs`, `src/storage/sqlite.rs`): Centralized `DownloadManager` with 3-second rolling-average speed calculation, ~200ms UI refresh cadence, `EstimatedEndTimeChanged`, `CanResume`, human-readable `InterruptReason` mapping, COM event token cleanup, SQLite v4 schema migration, and consistent decimal byte/speed/ETA formatting (`B`, `KB`, `MB`, `GB`, `TB`).
+- **Redesigned Downloads Library (`veloce://downloads`)** (`src/ui/internal_pages.rs`): Grouped sections (`Active downloads`, `Today`, `Yesterday`, `Previous downloads`), search, `"Open downloads folder"`, `"Clear download history"`, borderless rows with file-type badges, inline contextual actions (`Pause`/`Resume`/`Cancel`, `Open file`/`Show in folder`/`Copy link`/`Remove`, `Retry`), and progress bars restricted to active transfers.
+- **Background Lifecycle & Safe Exit**: Originating tab closure preserves active WebView2 download operations; closing the last window with active downloads prompts for confirmation (`Continue downloading` vs `Cancel downloads and exit`).
+
 ## [0.5.0] - 2026-12-19 (Phase 5)
 ### Added
 - **Veloce Shield Content Blocker** (`src/core/shield.rs`): `adblock-rust` (`adblock v0.13.9`) integrated with WebView2 `WebResourceRequested` (`AddWebResourceRequestedFilter` + `CreateWebResourceResponse` 403) supporting `Off`, `Balanced`, and `Strict` modes, per-site exclusions, real per-tab ad/tracker block counts, and background HTTPS filter-list updates (`curl.exe --proto =https --tlsv1.2 --max-filesize 10485760`).

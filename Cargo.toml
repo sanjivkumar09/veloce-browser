@@ -1,6 +1,6 @@
 [package]
 name = "veloce-browser"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Veloce Browser Contributors"]
 description = "Performance-first, resource-efficient native Windows desktop browser built with Rust, Win32, WebView2, and SQLite."
@@ -30,6 +30,7 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",

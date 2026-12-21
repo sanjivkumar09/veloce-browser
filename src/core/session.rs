@@ -27,6 +27,8 @@ pub struct SessionSnapshot {
     pub workspaces: Vec<Workspace>,
     pub groups: Vec<TabGroup>,
     pub tabs: Vec<SessionTab>,
+    #[serde(default)]
+    pub window_bounds: Option<[i32; 4]>,
 }
 
 impl SessionSnapshot {
@@ -48,6 +50,7 @@ impl SessionSnapshot {
             workspaces: mgr.workspaces().to_vec(),
             groups: mgr.groups().to_vec(),
             tabs,
+            window_bounds: None,
         }
     }
 }

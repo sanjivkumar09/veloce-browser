@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::bookmarks::BookmarkItem;
-use crate::core::downloads::DownloadRecord;
+use crate::core::downloads::{format_bytes, format_eta, DownloadRecord};
 use crate::core::history::HistoryEntry;
 use crate::core::importer::ExternalBrowser;
 use crate::core::profile::ProfileInfo;
@@ -75,9 +75,13 @@ pub enum ManagerAction {
     PauseDownload(u64),
     ResumeDownload(u64),
     CancelDownload(u64),
+    RetryDownload(u64),
     OpenDownloadFile(u64),
     ShowDownloadInFolder(u64),
+    CopyDownloadLink(u64),
     RemoveDownload(u64),
+    OpenDownloadsFolder,
+    ClearCompletedDownloads,
     CreateProfile,
     LaunchProfile(String),
     DeleteProfile(String),
@@ -672,23 +676,24 @@ unsafe fn paint_manager_win_d2d(hwnd: HWND, w: i32, h: i32, st: &mut ManagerWinS
                     .progress_percent()
                     .map(|pv| format!("{pv}%"))
                     .unwrap_or_else(|| "-".into());
-                let eta = dl
-                    .eta_seconds()
-                    .map(|s| format!(" | {s}s left"))
-                    .unwrap_or_default();
+                let eta = if dl.status == crate::core::downloads::DownloadStatus::InProgress {
+                    format!(" | {}", format_eta(dl.eta_seconds, false, dl.speed_bps > 0))
+                } else {
+                    String::new()
+                };
                 let warn = if dl.is_executable_warning {
                     " [Executable]"
                 } else {
                     ""
                 };
                 format!(
-                    "{}{}  |  {} ({}){}  |  {} KB  |  {}",
+                    "{}{}  |  {} ({}){}  |  {}  |  {}",
                     dl.filename,
                     warn,
                     dl.status.label(),
                     pct,
                     eta,
-                    dl.bytes_received / 1024,
+                    format_bytes(dl.bytes_received),
                     dl.source_url
                 )
             }

@@ -79,6 +79,10 @@ pub enum VectorIcon {
     ChevronUp,
     ChevronDown,
     Home,
+    Checkmark,
+    Pause,
+    Play,
+    Folder,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,6 +531,61 @@ impl D2dRenderer {
                 None,
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stroke_arc_ring(
+        &self,
+        cx: f32,
+        cy: f32,
+        rad: f32,
+        start_rad: f32,
+        sweep_rad: f32,
+        colorref: u32,
+        alpha: f32,
+        stroke_w: f32,
+    ) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.set_brush(colorref, alpha))
+        else {
+            return;
+        };
+        if sweep_rad.abs() <= 0.001 || rad <= 0.5 {
+            return;
+        }
+        let segments = ((sweep_rad.abs() / std::f32::consts::TAU) * 48.0)
+            .ceil()
+            .max(4.0) as usize;
+        let step = sweep_rad / segments as f32;
+        for i in 0..segments {
+            let a0 = start_rad + i as f32 * step;
+            let a1 = start_rad + (i + 1) as f32 * step;
+            target.DrawLine(
+                D2D_POINT_2F {
+                    x: cx + a0.cos() * rad,
+                    y: cy + a0.sin() * rad,
+                },
+                D2D_POINT_2F {
+                    x: cx + a1.cos() * rad,
+                    y: cy + a1.sin() * rad,
+                },
+                brush,
+                stroke_w,
+                None,
+            );
+        }
+    }
+
+    pub unsafe fn fill_circle(&self, cx: f32, cy: f32, rad: f32, colorref: u32, alpha: f32) {
+        let (Some(target), Some(brush)) = (self.target.as_ref(), self.set_brush(colorref, alpha))
+        else {
+            return;
+        };
+        let ell = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        target.FillEllipse(&ell, brush);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1312,6 +1371,27 @@ impl D2dRenderer {
             VectorIcon::ChevronDown => {
                 target.DrawLine(p(-3.5, -1.5), p(0.0, 2.0), brush, sw * 0.9, None);
                 target.DrawLine(p(0.0, 2.0), p(3.5, -1.5), brush, sw * 0.9, None);
+            }
+            VectorIcon::Checkmark => {
+                target.DrawLine(p(-4.5, 0.2), p(-1.2, 3.6), brush, sw * 1.1, None);
+                target.DrawLine(p(-1.2, 3.6), p(4.8, -3.4), brush, sw * 1.1, None);
+            }
+            VectorIcon::Pause => {
+                target.DrawLine(p(-2.3, -4.0), p(-2.3, 4.0), brush, sw * 1.25, None);
+                target.DrawLine(p(2.3, -4.0), p(2.3, 4.0), brush, sw * 1.25, None);
+            }
+            VectorIcon::Play => {
+                target.DrawLine(p(-2.5, -4.2), p(4.0, 0.0), brush, sw, None);
+                target.DrawLine(p(4.0, 0.0), p(-2.5, 4.2), brush, sw, None);
+                target.DrawLine(p(-2.5, 4.2), p(-2.5, -4.2), brush, sw, None);
+            }
+            VectorIcon::Folder => {
+                target.DrawLine(p(-5.5, -4.0), p(-1.2, -4.0), brush, sw * 0.9, None);
+                target.DrawLine(p(-1.2, -4.0), p(0.2, -2.5), brush, sw * 0.9, None);
+                target.DrawLine(p(0.2, -2.5), p(5.5, -2.5), brush, sw * 0.9, None);
+                target.DrawLine(p(5.5, -2.5), p(5.5, 4.2), brush, sw * 0.9, None);
+                target.DrawLine(p(5.5, 4.2), p(-5.5, 4.2), brush, sw * 0.9, None);
+                target.DrawLine(p(-5.5, 4.2), p(-5.5, -4.0), brush, sw * 0.9, None);
             }
         }
     }

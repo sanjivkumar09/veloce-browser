@@ -20,8 +20,10 @@
 - [x] 6-stage startup milestone instrumentation
 - [ ] Multi-tab interactive UI automation & screenshot harness for 5/10/20-tab real-site comparisons
 
-## Phase 3 (Planned — Advanced Power & Extensions)
-- Multi-profile switcher UI
-- Site-specific permission & content-blocking controls
-- Session & workspace export/import
-- Memory/CPU per-tab task manager overlay
+## Phase 3 (Current — Advanced Power & User Features)
+- [x] Multi-profile switcher UI
+- [x] Site-specific permission & content-blocking controls (Omnibox Site-Info popover + Veloce Shield)
+- [x] Session & workspace JSON export/import + crash recovery prompt
+- [x] Reader Mode (`F9`), quick mute-all audible tabs, and built-in Userscripts
+- [x] In-app update check & Autofill/Password settings controls
+- [ ] Memory/CPU per-tab task manager overlay

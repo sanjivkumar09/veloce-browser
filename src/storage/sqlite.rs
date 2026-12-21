@@ -32,6 +32,9 @@ enum StorageCmd {
         received_bytes: i64,
         status: String,
         started_at: i64,
+        completed_at: Option<i64>,
+        interrupt_reason: Option<String>,
+        profile_id: String,
     },
     ClearHistory(i64, mpsc::SyncSender<bool>),
     Shutdown,
@@ -117,14 +120,19 @@ impl StorageHandle {
                             received_bytes,
                             status,
                             started_at,
+                            completed_at,
+                            interrupt_reason,
+                            profile_id,
                         } => {
                             let _ = conn.execute(
-                                "INSERT INTO downloads (id, url, filename, target_path, total_bytes, received_bytes, status, started_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                "INSERT INTO downloads (id, url, filename, target_path, total_bytes, received_bytes, status, started_at, completed_at, interrupt_reason, profile_id)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                                  ON CONFLICT(id) DO UPDATE SET
                                     total_bytes = excluded.total_bytes,
                                     received_bytes = excluded.received_bytes,
-                                    status = excluded.status",
+                                    status = excluded.status,
+                                    completed_at = COALESCE(excluded.completed_at, downloads.completed_at),
+                                    interrupt_reason = excluded.interrupt_reason",
                                 params![
                                     id,
                                     url,
@@ -133,7 +141,10 @@ impl StorageHandle {
                                     total_bytes,
                                     received_bytes,
                                     status,
-                                    started_at
+                                    started_at,
+                                    completed_at,
+                                    interrupt_reason,
+                                    profile_id,
                                 ],
                             );
                         }
@@ -215,7 +226,14 @@ impl StorageHandle {
             total_bytes: rec.total_bytes.map(|b| b as i64),
             received_bytes: rec.bytes_received as i64,
             status: status_str,
-            started_at,
+            started_at: if rec.started_epoch_s > 0 {
+                rec.started_epoch_s
+            } else {
+                started_at
+            },
+            completed_at: rec.completed_epoch_s,
+            interrupt_reason: rec.interrupt_reason.clone(),
+            profile_id: rec.profile_id.clone(),
         });
     }
 
@@ -256,7 +274,7 @@ impl StorageHandle {
         let conn = Connection::open(&self.db_path)?;
         let like = format!("%{}%", query.trim());
         let mut stmt = conn.prepare(
-            "SELECT id, url, filename, target_path, total_bytes, received_bytes, status, started_at
+            "SELECT id, url, filename, target_path, total_bytes, received_bytes, status, started_at, completed_at, interrupt_reason, profile_id
              FROM downloads
              WHERE filename LIKE ?1 OR url LIKE ?1
              ORDER BY started_at DESC, id DESC LIMIT ?2 OFFSET ?3",
@@ -274,17 +292,36 @@ impl StorageHandle {
             let total_opt: Option<i64> = r.get(4)?;
             let received: i64 = r.get(5)?;
             let started_at: i64 = r.get(7)?;
+            let completed_at: Option<i64> = r.get(8)?;
+            let interrupt_reason: Option<String> = r.get(9)?;
+            let profile_id: Option<String> = r.get(10)?;
+            let filename: String = r.get(2)?;
+            let is_exec = crate::core::downloads::is_potentially_dangerous_filename(&filename);
             Ok(DownloadRecord {
                 id: id.max(0) as u64,
                 source_url: r.get(1)?,
-                filename: r.get(2)?,
+                filename,
                 target_path: std::path::PathBuf::from(r.get::<_, String>(3)?),
                 total_bytes: total_opt.map(|v| v.max(0) as u64),
                 bytes_received: received.max(0) as u64,
                 speed_bps: 0,
+                avg_speed_bps: 0,
+                eta_seconds: None,
                 status,
-                started_ms: started_at.max(0) as u64,
-                is_executable_warning: false,
+                interrupt_reason: if status == DownloadStatus::Interrupted
+                    && interrupt_reason.is_none()
+                {
+                    Some("Interrupted".to_string())
+                } else {
+                    interrupt_reason
+                },
+                can_resume: false,
+                started_epoch_s: started_at,
+                completed_epoch_s: completed_at,
+                started_ms: (started_at.max(0) as u64).saturating_mul(1000),
+                is_executable_warning: is_exec,
+                profile_id: profile_id.unwrap_or_else(|| "default".to_string()),
+                originating_tab_id: None,
             })
         })?;
         rows.collect()
@@ -299,6 +336,20 @@ impl StorageHandle {
         };
         conn.execute("DELETE FROM downloads WHERE id = ?1", params![id as i64])
             .is_ok()
+    }
+
+    pub fn clear_completed_downloads(&self) -> bool {
+        if self.is_private {
+            return true;
+        }
+        let Ok(conn) = Connection::open(&self.db_path) else {
+            return false;
+        };
+        conn.execute(
+            "DELETE FROM downloads WHERE status NOT IN ('in_progress', 'paused', 'downloading')",
+            [],
+        )
+        .is_ok()
     }
 
     pub fn list_bookmarks(&self, limit: usize) -> Vec<BookmarkEntry> {
@@ -462,6 +513,33 @@ impl StorageHandle {
             .is_ok()
     }
 
+    /// Opens a destination profile SQLite connection with schema initialized for
+    /// transactional batch migration.
+    pub fn open_for_migration(db_path: &Path) -> rusqlite::Result<Connection> {
+        let conn = open_configured_connection(db_path)?;
+        init_schema(&conn)?;
+        Ok(conn)
+    }
+
+    pub fn load_settings_from_conn(conn: &Connection) -> BrowserSettings {
+        load_settings_resilient(conn).unwrap_or_default()
+    }
+
+    pub fn load_session_from_conn(conn: &Connection) -> SessionSnapshot {
+        load_json::<SessionSnapshot>(conn, "session")
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn save_json_in_conn<T: serde::Serialize>(
+        conn: &Connection,
+        key: &str,
+        value: &T,
+    ) -> rusqlite::Result<()> {
+        save_json(conn, key, value)
+    }
+
     pub fn query_history_checked(
         &self,
         query: &str,
@@ -596,7 +674,11 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     // Safe migration for v1 DBs that lacked `folder_id` on `bookmarks`.
     let _ = conn.execute("ALTER TABLE bookmarks ADD COLUMN folder_id INTEGER", []);
-    let _ = conn.execute_batch("PRAGMA user_version = 3;");
+    // Safe migrations for v4 downloads metadata.
+    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN completed_at INTEGER", []);
+    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN interrupt_reason TEXT", []);
+    let _ = conn.execute("ALTER TABLE downloads ADD COLUMN profile_id TEXT", []);
+    let _ = conn.execute_batch("PRAGMA user_version = 4;");
     Ok(())
 }
 
@@ -717,9 +799,17 @@ mod tests {
                 bytes_received: 5,
                 total_bytes: Some(5),
                 speed_bps: 0,
+                avg_speed_bps: 0,
+                eta_seconds: Some(0),
                 status: DownloadStatus::Completed,
+                interrupt_reason: None,
+                can_resume: false,
+                started_epoch_s: 1000,
+                completed_epoch_s: Some(1001),
                 started_ms: 100,
                 is_executable_warning: false,
+                profile_id: "default".to_string(),
+                originating_tab_id: None,
             };
             store.upsert_download_async(&rec1, 1000);
             store.shutdown();
@@ -737,9 +827,17 @@ mod tests {
                 bytes_received: 6,
                 total_bytes: Some(6),
                 speed_bps: 0,
+                avg_speed_bps: 0,
+                eta_seconds: Some(0),
                 status: DownloadStatus::Completed,
+                interrupt_reason: None,
+                can_resume: false,
+                started_epoch_s: 2000,
+                completed_epoch_s: Some(2001),
                 started_ms: 200,
                 is_executable_warning: false,
+                profile_id: "default".to_string(),
+                originating_tab_id: None,
             };
             store.upsert_download_async(&rec2, 2000);
             store.shutdown();

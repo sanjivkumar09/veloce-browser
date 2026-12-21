@@ -208,6 +208,41 @@ impl BrowserMenuState {
             icon: None,
             has_submenu: false,
         });
+        e.push(MenuEntry::Item {
+            id: 117,
+            label: "Reader Mode".into(),
+            shortcut: "F9",
+            icon: None,
+            has_submenu: false,
+        });
+        e.push(MenuEntry::Item {
+            id: 118,
+            label: "Mute All Audible Tabs".into(),
+            shortcut: "",
+            icon: None,
+            has_submenu: false,
+        });
+        e.push(MenuEntry::Item {
+            id: 119,
+            label: "Add Userscript...".into(),
+            shortcut: "",
+            icon: None,
+            has_submenu: false,
+        });
+        e.push(MenuEntry::Item {
+            id: 120,
+            label: "Export Session...".into(),
+            shortcut: "",
+            icon: None,
+            has_submenu: false,
+        });
+        e.push(MenuEntry::Item {
+            id: 121,
+            label: "Import Session...".into(),
+            shortcut: "",
+            icon: None,
+            has_submenu: false,
+        });
         e.push(MenuEntry::Separator);
         e.push(MenuEntry::Item {
             id: 113,

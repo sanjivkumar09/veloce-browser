@@ -2,6 +2,46 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::workspace::{TabGroup, TabGroupId, Workspace, WorkspaceId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SplitOrientation {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SplitViewState {
+    pub primary_id: TabId,
+    pub secondary_id: TabId,
+    pub orientation: SplitOrientation,
+    pub ratio: f32,
+    pub active_is_secondary: bool,
+}
+
+pub type RectTuple = (i32, i32, i32, i32);
+
+pub fn split_rect_pair(
+    area: RectTuple,
+    orientation: SplitOrientation,
+    ratio: f32,
+    gap: i32,
+) -> (RectTuple, RectTuple) {
+    let (l, t, r, b) = area;
+    let ratio = ratio.clamp(0.2, 0.8);
+    match orientation {
+        SplitOrientation::Vertical => {
+            let w = (r - l - gap).max(2);
+            let left_w = ((w as f32) * ratio).round() as i32;
+            ((l, t, l + left_w, b), (l + left_w + gap, t, r, b))
+        }
+        SplitOrientation::Horizontal => {
+            let h = (b - t - gap).max(2);
+            let top_h = ((h as f32) * ratio).round() as i32;
+            ((l, t, r, t + top_h), (l, t + top_h + gap, r, b))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 

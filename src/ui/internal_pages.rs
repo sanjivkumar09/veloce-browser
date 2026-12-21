@@ -18,7 +18,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::bookmarks::{BookmarkFolder, BookmarkItem};
 use crate::core::branding::BRANDING;
 use crate::core::browsing_data::ClearTimeRange;
-use crate::core::downloads::{DownloadRecord, DownloadStatus};
+use crate::core::downloads::{
+    format_bytes, format_eta, format_speed, DownloadRecord, DownloadStatus, FileCategory,
+};
 use crate::core::history::HistoryEntry;
 use crate::core::importer::ExternalBrowser;
 use crate::core::navigation::SearchEngine;
@@ -35,13 +37,16 @@ use crate::core::workspace::Workspace;
 use crate::ui::chrome::{pt_in_rect, scale_px};
 use crate::ui::d2d::{D2dRenderer, TextAlign, TextStyle, VectorIcon};
 use crate::ui::manager_window::{ManagerAction, ManagerTab};
+use crate::ui::migration_ui::{paint_welcome_and_wizard, MigrationAction, MigrationWizardState};
 use crate::ui::settings_window::{SettingsCategory, SettingsCmd};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalPageKind {
+    Welcome,
     Settings,
     Library(ManagerTab),
     Profiles,
+    Performance,
 }
 
 impl InternalPageKind {
@@ -51,23 +56,27 @@ impl InternalPageKind {
         let rest = lower.strip_prefix(&scheme)?;
         let host = rest.trim_end_matches('/');
         match host {
+            "welcome" | "onboarding" => Some(Self::Welcome),
             "settings" => Some(Self::Settings),
             "library" | "bookmarks" => Some(Self::Library(ManagerTab::Bookmarks)),
             "history" => Some(Self::Library(ManagerTab::History)),
             "downloads" => Some(Self::Library(ManagerTab::Downloads)),
             "profiles" => Some(Self::Profiles),
+            "performance" => Some(Self::Performance),
             _ => None,
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::Welcome => "Welcome to Veloce",
             Self::Settings => "Settings",
             Self::Library(ManagerTab::Bookmarks) => "Bookmarks — Library",
             Self::Library(ManagerTab::History) => "History — Library",
             Self::Library(ManagerTab::Downloads) => "Downloads — Library",
             Self::Library(ManagerTab::ProfilesAndImport) => "Library",
             Self::Profiles => "Profiles",
+            Self::Performance => "Performance — Veloce",
         }
     }
 }
@@ -96,6 +105,8 @@ pub enum InternalHitAction {
     RenameBookmark(i64),
     Library(ManagerAction),
     Profile(ProfileAction),
+    Migration(MigrationAction),
+    PerfSuspendEligible,
     FocusSearch,
     ToggleShowWorkspaceSwitcher,
     SetLightVariant(LightThemeVariant),
@@ -131,6 +142,8 @@ pub struct InternalPageState {
     pub active_profile_id: String,
     pub status_message: String,
     pub error_message: Option<String>,
+    pub migration: MigrationWizardState,
+    pub perf_snapshot: Option<crate::ui::task_manager::TaskManagerSnapshot>,
     pub hit_rects: Vec<(RECT, InternalHitAction)>,
     pub search_box_rect: RECT,
 }
@@ -201,6 +214,21 @@ pub unsafe fn paint_internal_page_d2d(
     };
 
     match kind {
+        InternalPageKind::Welcome => {
+            let mut mig_hits = Vec::new();
+            paint_welcome_and_wizard(
+                d2d,
+                &st.migration,
+                &st.profiles,
+                area,
+                dpi,
+                palette,
+                &mut mig_hits,
+            );
+            for (r, act) in mig_hits {
+                st.hit_rects.push((r, InternalHitAction::Migration(act)));
+            }
+        }
         InternalPageKind::Settings => {
             paint_settings_page(
                 d2d, sidebar_r, main_r, dpi, dpi_s, palette, settings, workspaces, st,
@@ -212,7 +240,159 @@ pub unsafe fn paint_internal_page_d2d(
         InternalPageKind::Profiles => {
             paint_profiles_page(d2d, sidebar_r, main_r, dpi, dpi_s, palette, st);
         }
+        InternalPageKind::Performance => {
+            paint_performance_page(d2d, main_r, dpi, dpi_s, palette, settings, st);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_performance_page(
+    d2d: &mut D2dRenderer,
+    main_r: RECT,
+    dpi: u32,
+    dpi_s: f32,
+    palette: &ThemePalette,
+    settings: &BrowserSettings,
+    st: &mut InternalPageState,
+) {
+    let pad = scale_px(24, dpi);
+    let left = main_r.left + pad;
+    let right = (main_r.right - pad).max(left + 200);
+    let mut y = main_r.top + pad;
+
+    d2d.draw_text_scaled(
+        "Veloce Performance Engine",
+        RECT {
+            left,
+            top: y,
+            right,
+            bottom: y + scale_px(32, dpi),
+        },
+        palette.text_primary,
+        1.0,
+        TextStyle::Heading,
+        TextAlign::Left,
+        dpi_s,
+    );
+    y += scale_px(42, dpi);
+
+    if let Some(ref snap) = st.perf_snapshot {
+        let sleeping = snap
+            .rows
+            .iter()
+            .filter(|r| r.state == "Suspended" || r.state == "Discarded")
+            .count();
+        let active = snap.rows.len().saturating_sub(sleeping);
+        let cards = [
+            (
+                "Process-Tree Private Memory",
+                format!(
+                    "{:.1} MB",
+                    snap.metrics.total_private_bytes as f64 / (1024.0 * 1024.0)
+                ),
+            ),
+            (
+                "Total Working Set",
+                format!(
+                    "{:.1} MB",
+                    snap.metrics.total_working_set_bytes as f64 / (1024.0 * 1024.0)
+                ),
+            ),
+            (
+                "CPU & Processes",
+                format!(
+                    "{:.1}%  •  {} procs",
+                    snap.metrics.cpu_percent, snap.metrics.process_count
+                ),
+            ),
+            (
+                "System RAM & Tabs",
+                format!(
+                    "{}% load ({} MB free)  •  {} active / {} sleeping",
+                    snap.sys_mem.load_percent, snap.sys_mem.available_phys_mb, active, sleeping
+                ),
+            ),
+        ];
+        for (k, v) in cards {
+            let row = RECT {
+                left,
+                top: y,
+                right,
+                bottom: y + scale_px(34, dpi),
+            };
+            d2d.fill_rounded_rect(row, 8.0 * dpi_s, palette.surface_elevated, 0.9);
+            d2d.draw_text_scaled(
+                k,
+                RECT {
+                    left: row.left + scale_px(12, dpi),
+                    top: row.top,
+                    right: row.left + scale_px(260, dpi),
+                    bottom: row.bottom,
+                },
+                palette.text_muted,
+                1.0,
+                TextStyle::Body,
+                TextAlign::Left,
+                dpi_s,
+            );
+            d2d.draw_text_scaled(
+                &v,
+                RECT {
+                    left: row.left + scale_px(260, dpi),
+                    top: row.top,
+                    right: row.right - scale_px(12, dpi),
+                    bottom: row.bottom,
+                },
+                palette.text_primary,
+                1.0,
+                TextStyle::BodySemiBold,
+                TextAlign::Right,
+                dpi_s,
+            );
+            y += scale_px(40, dpi);
+        }
+    }
+
+    y += scale_px(10, dpi);
+    let mut bx = left;
+    for prof in crate::core::resource_manager::PerformanceProfile::ALL {
+        let bw = scale_px(155, dpi);
+        let active = settings.performance_profile == prof;
+        draw_pill_btn(
+            d2d,
+            RECT {
+                left: bx,
+                top: y,
+                right: bx + bw,
+                bottom: y + scale_px(32, dpi),
+            },
+            prof.label(),
+            active,
+            false,
+            dpi_s,
+            palette,
+            &mut st.hit_rects,
+            InternalHitAction::Settings(SettingsCmd::SetPerfProfile(prof)),
+        );
+        bx += bw + scale_px(10, dpi);
+    }
+    draw_pill_btn(
+        d2d,
+        RECT {
+            left: bx,
+            top: y,
+            right: bx + scale_px(190, dpi),
+            bottom: y + scale_px(32, dpi),
+        },
+        "Suspend Eligible Tabs",
+        false,
+        false,
+        dpi_s,
+        palette,
+        &mut st.hit_rects,
+        InternalHitAction::PerfSuspendEligible,
+    );
 }
 
 pub fn hit_test_internal_page(st: &InternalPageState, x: i32, y: i32) -> Option<InternalHitAction> {
@@ -1109,6 +1289,16 @@ unsafe fn paint_settings_page(
                     InternalHitAction::Settings(SettingsCmd::SetSearchEngine(eng)),
                 );
             }
+            section_hdr(d2d, &mut y, "Suggestions");
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Online Search Suggestions",
+                "Fetch live search suggestions when typing queries (disabled in Private mode)",
+                settings.online_search_suggestions,
+                InternalHitAction::Settings(SettingsCmd::ToggleOnlineSuggestions),
+            );
         }
         SettingsCategory::General => {
             section_hdr(d2d, &mut y, "On Startup");
@@ -1410,6 +1600,26 @@ unsafe fn paint_settings_page(
                 InternalHitAction::SelectSettingsCat(SettingsCategory::About),
             );
         }
+        SettingsCategory::Profiles => {
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Import Browser Data",
+                "Migrate bookmarks, history, shortcuts, and separate profiles from Chrome, Edge, Brave, or Chromium",
+                true,
+                InternalHitAction::Settings(SettingsCmd::OpenImportWizard),
+            );
+            toggle_row(
+                d2d,
+                &mut y,
+                hit_rects,
+                "Manage Veloce Profiles",
+                "Create, rename, customize, or launch isolated browser profiles",
+                false,
+                InternalHitAction::Settings(SettingsCmd::OpenProfilesPage),
+            );
+        }
     }
 
     let content_end_unscrolled = y + st.settings_scroll.max(0);
@@ -1674,7 +1884,7 @@ unsafe fn paint_library_page(
         .library_selected
         .and_then(|id| st.history.iter().find(|v| v.id == id))
         .cloned();
-    let sel_dl = st
+    let _sel_dl = st
         .library_selected
         .and_then(|id| st.downloads.iter().find(|v| v.id as i64 == id))
         .cloned();
@@ -1800,55 +2010,18 @@ unsafe fn paint_library_page(
             }
         }
         ManagerTab::Downloads => {
-            if let Some(dl) = sel_dl {
-                match dl.status {
-                    DownloadStatus::InProgress => add_top_btn(
-                        "Pause",
-                        72,
-                        false,
-                        InternalHitAction::Library(ManagerAction::PauseDownload(dl.id)),
-                    ),
-                    DownloadStatus::Paused => add_top_btn(
-                        "Resume",
-                        78,
-                        false,
-                        InternalHitAction::Library(ManagerAction::ResumeDownload(dl.id)),
-                    ),
-                    DownloadStatus::Completed => {
-                        add_top_btn(
-                            "Open file",
-                            88,
-                            false,
-                            InternalHitAction::Library(ManagerAction::OpenDownloadFile(dl.id)),
-                        );
-                        add_top_btn(
-                            "Show in folder",
-                            116,
-                            false,
-                            InternalHitAction::Library(ManagerAction::ShowDownloadInFolder(dl.id)),
-                        );
-                    }
-                    _ => {}
-                }
-                if matches!(
-                    dl.status,
-                    DownloadStatus::InProgress | DownloadStatus::Paused
-                ) {
-                    add_top_btn(
-                        "Cancel",
-                        76,
-                        true,
-                        InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
-                    );
-                } else {
-                    add_top_btn(
-                        "Remove",
-                        78,
-                        true,
-                        InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
-                    );
-                }
-            }
+            add_top_btn(
+                "Open downloads folder",
+                156,
+                false,
+                InternalHitAction::Library(ManagerAction::OpenDownloadsFolder),
+            );
+            add_top_btn(
+                "Clear download history",
+                156,
+                false,
+                InternalHitAction::Library(ManagerAction::ClearCompletedDownloads),
+            );
         }
         ManagerTab::ProfilesAndImport => {}
     }
@@ -1881,6 +2054,10 @@ unsafe fn paint_library_page(
     }
 
     let list_top = y;
+    if lib_tab == ManagerTab::Downloads {
+        paint_downloads_library(d2d, st, main_r, left, right, list_top, palette, dpi, dpi_s);
+        return;
+    }
     let row_h = scale_px(44, dpi);
     let count = match lib_tab {
         ManagerTab::Bookmarks => bm_len,
@@ -2052,6 +2229,534 @@ unsafe fn paint_library_page(
         },
         st.library_scroll,
         total_rows_h + scale_px(24, dpi),
+        dpi,
+        dpi_s,
+        palette,
+    );
+}
+
+fn dl_category_color(cat: FileCategory, accent: u32) -> u32 {
+    match cat {
+        FileCategory::Video => 0x00C86B5A,
+        FileCategory::Audio => 0x00B87AD9,
+        FileCategory::Image => 0x005BB38A,
+        FileCategory::Document => 0x00E07A5F,
+        FileCategory::Archive => accent,
+        FileCategory::Executable => 0x005E7CE2,
+        FileCategory::Code => 0x0062B6CB,
+        FileCategory::Other => 0x008A929E,
+    }
+}
+
+fn today_midnight_epoch_s() -> i64 {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let lt = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let since_midnight = (lt.wHour as i64) * 3600 + (lt.wMinute as i64) * 60 + (lt.wSecond as i64);
+    now_s - since_midnight
+}
+
+fn local_tz_offset_s() -> i64 {
+    let lt = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let st = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
+    let mut diff_min = ((lt.wHour as i64) * 60 + (lt.wMinute as i64))
+        - ((st.wHour as i64) * 60 + (st.wMinute as i64));
+    if diff_min > 720 {
+        diff_min -= 1440;
+    } else if diff_min < -720 {
+        diff_min += 1440;
+    }
+    diff_min * 60
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn format_download_time(epoch_s: i64, today_midnight: i64) -> String {
+    if epoch_s <= 0 {
+        return String::new();
+    }
+    let yesterday_midnight = today_midnight - 86_400;
+    let local_s = epoch_s + local_tz_offset_s();
+    let days = local_s.div_euclid(86_400);
+    let sec_of_day = local_s.rem_euclid(86_400);
+    let hour = (sec_of_day / 3600) as u32;
+    let minute = ((sec_of_day % 3600) / 60) as u32;
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let ampm = if hour < 12 { "AM" } else { "PM" };
+    let time_str = format!("{h12}:{minute:02} {ampm}");
+    if epoch_s >= today_midnight {
+        format!("Today, {time_str}")
+    } else if epoch_s >= yesterday_midnight {
+        format!("Yesterday, {time_str}")
+    } else {
+        let (year, month_n, day) = civil_from_days(days);
+        let month = match month_n {
+            1 => "Jan",
+            2 => "Feb",
+            3 => "Mar",
+            4 => "Apr",
+            5 => "May",
+            6 => "Jun",
+            7 => "Jul",
+            8 => "Aug",
+            9 => "Sep",
+            10 => "Oct",
+            11 => "Nov",
+            _ => "Dec",
+        };
+        format!("{month} {day}, {year} • {time_str}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_downloads_library(
+    d2d: &mut D2dRenderer,
+    st: &mut InternalPageState,
+    main_r: RECT,
+    left: i32,
+    right: i32,
+    list_top: i32,
+    palette: &ThemePalette,
+    dpi: u32,
+    dpi_s: f32,
+) {
+    if st.downloads.is_empty() {
+        st.library_max_scroll = 0;
+        let msg = if st.library_search.trim().is_empty() {
+            "No downloads yet."
+        } else {
+            "No downloads match your search."
+        };
+        d2d.draw_text_scaled(
+            msg,
+            RECT {
+                left,
+                top: list_top + scale_px(32, dpi),
+                right,
+                bottom: list_top + scale_px(68, dpi),
+            },
+            palette.text_muted,
+            1.0,
+            TextStyle::Body,
+            TextAlign::Center,
+            dpi_s,
+        );
+        return;
+    }
+
+    let today_mid = today_midnight_epoch_s();
+    let yesterday_mid = today_mid - 86_400;
+
+    let mut active_idx = Vec::new();
+    let mut today_idx = Vec::new();
+    let mut yesterday_idx = Vec::new();
+    let mut older_idx = Vec::new();
+
+    for (i, dl) in st.downloads.iter().enumerate() {
+        if dl.status.is_active() {
+            active_idx.push(i);
+        } else if dl.started_epoch_s >= today_mid {
+            today_idx.push(i);
+        } else if dl.started_epoch_s >= yesterday_mid {
+            yesterday_idx.push(i);
+        } else {
+            older_idx.push(i);
+        }
+    }
+
+    let sections: [(&str, &[usize]); 4] = [
+        ("Active downloads", &active_idx),
+        ("Today", &today_idx),
+        ("Yesterday", &yesterday_idx),
+        ("Previous downloads", &older_idx),
+    ];
+
+    let downloads_snapshot = st.downloads.clone();
+    let sec_hdr_h = scale_px(28, dpi);
+    let active_row_h = scale_px(76, dpi);
+    let done_row_h = scale_px(62, dpi);
+    let row_gap = scale_px(4, dpi);
+    let sec_gap = scale_px(12, dpi);
+
+    let mut ry = list_top - st.library_scroll.max(0);
+    let start_y = ry;
+
+    for (sec_title, indices) in sections {
+        if indices.is_empty() {
+            continue;
+        }
+        if ry + sec_hdr_h >= list_top && ry <= main_r.bottom {
+            d2d.draw_text_scaled(
+                sec_title,
+                RECT {
+                    left,
+                    top: ry,
+                    right,
+                    bottom: ry + sec_hdr_h,
+                },
+                palette.text_muted,
+                1.0,
+                TextStyle::Caption,
+                TextAlign::Left,
+                dpi_s * 1.05,
+            );
+        }
+        ry += sec_hdr_h + scale_px(4, dpi);
+
+        for &idx in indices {
+            let dl = &downloads_snapshot[idx];
+            let is_active = dl.status.is_active();
+            let row_h = if is_active { active_row_h } else { done_row_h };
+
+            if ry + row_h >= list_top && ry <= main_r.bottom - scale_px(8, dpi) {
+                let rr = RECT {
+                    left,
+                    top: ry,
+                    right,
+                    bottom: ry + row_h,
+                };
+                let sel = st.library_selected == Some(dl.id as i64);
+                if sel {
+                    d2d.fill_rounded_rect(rr, 10.0 * dpi_s, palette.hover_bg, 1.0);
+                }
+
+                // Subtle bottom separator (no heavy card boxes)
+                d2d.draw_line(
+                    (rr.left + scale_px(56, dpi)) as f32,
+                    rr.bottom as f32,
+                    (rr.right - scale_px(12, dpi)) as f32,
+                    rr.bottom as f32,
+                    palette.border_subtle,
+                    0.4,
+                    1.0,
+                );
+
+                // File-type icon badge
+                let icon_sz = scale_px(36, dpi);
+                let icon_r = RECT {
+                    left: rr.left + scale_px(10, dpi),
+                    top: rr.top + (row_h - icon_sz) / 2,
+                    right: rr.left + scale_px(10, dpi) + icon_sz,
+                    bottom: rr.top + (row_h + icon_sz) / 2,
+                };
+                let cat = dl.file_category();
+                let cat_col = dl_category_color(cat, palette.accent);
+                d2d.fill_rounded_rect(icon_r, 8.0 * dpi_s, cat_col, 0.16);
+                d2d.draw_text_scaled(
+                    cat.badge_label(),
+                    icon_r,
+                    cat_col,
+                    1.0,
+                    TextStyle::Caption,
+                    TextAlign::Center,
+                    dpi_s * 0.9,
+                );
+
+                // Right-aligned contextual action buttons
+                let btn_h = scale_px(28, dpi);
+                let btn_y = rr.top + (row_h - btn_h) / 2;
+                let mut bx = rr.right - scale_px(10, dpi);
+                let mut add_row_btn =
+                    |lbl: &str, w_dp: i32, danger: bool, act: InternalHitAction| {
+                        let bw = scale_px(w_dp, dpi);
+                        let br = RECT {
+                            left: bx - bw,
+                            top: btn_y,
+                            right: bx,
+                            bottom: btn_y + btn_h,
+                        };
+                        draw_pill_btn(
+                            d2d,
+                            br,
+                            lbl,
+                            false,
+                            danger,
+                            dpi_s,
+                            palette,
+                            &mut st.hit_rects,
+                            act,
+                        );
+                        bx -= bw + scale_px(6, dpi);
+                    };
+
+                match dl.status {
+                    DownloadStatus::InProgress => {
+                        add_row_btn(
+                            "Cancel",
+                            68,
+                            true,
+                            InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
+                        );
+                        add_row_btn(
+                            "Pause",
+                            64,
+                            false,
+                            InternalHitAction::Library(ManagerAction::PauseDownload(dl.id)),
+                        );
+                    }
+                    DownloadStatus::Paused => {
+                        add_row_btn(
+                            "Cancel",
+                            68,
+                            true,
+                            InternalHitAction::Library(ManagerAction::CancelDownload(dl.id)),
+                        );
+                        add_row_btn(
+                            "Resume",
+                            72,
+                            false,
+                            InternalHitAction::Library(ManagerAction::ResumeDownload(dl.id)),
+                        );
+                    }
+                    DownloadStatus::Completed => {
+                        add_row_btn(
+                            "Remove",
+                            70,
+                            false,
+                            InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
+                        );
+                        add_row_btn(
+                            "Copy link",
+                            78,
+                            false,
+                            InternalHitAction::Library(ManagerAction::CopyDownloadLink(dl.id)),
+                        );
+                        add_row_btn(
+                            "Show in folder",
+                            108,
+                            false,
+                            InternalHitAction::Library(ManagerAction::ShowDownloadInFolder(dl.id)),
+                        );
+                        add_row_btn(
+                            "Open file",
+                            80,
+                            false,
+                            InternalHitAction::Library(ManagerAction::OpenDownloadFile(dl.id)),
+                        );
+                    }
+                    DownloadStatus::Interrupted => {
+                        add_row_btn(
+                            "Remove",
+                            70,
+                            false,
+                            InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
+                        );
+                        add_row_btn(
+                            "Copy link",
+                            78,
+                            false,
+                            InternalHitAction::Library(ManagerAction::CopyDownloadLink(dl.id)),
+                        );
+                        if dl.can_resume || dl.source_url.starts_with("http") {
+                            add_row_btn(
+                                "Retry",
+                                64,
+                                false,
+                                InternalHitAction::Library(ManagerAction::RetryDownload(dl.id)),
+                            );
+                        }
+                    }
+                    DownloadStatus::Canceled => {
+                        add_row_btn(
+                            "Remove",
+                            70,
+                            false,
+                            InternalHitAction::Library(ManagerAction::RemoveDownload(dl.id)),
+                        );
+                        if dl.source_url.starts_with("http") {
+                            add_row_btn(
+                                "Retry",
+                                64,
+                                false,
+                                InternalHitAction::Library(ManagerAction::RetryDownload(dl.id)),
+                            );
+                        }
+                    }
+                }
+
+                let text_l = icon_r.right + scale_px(14, dpi);
+                let text_r = (bx - scale_px(12, dpi)).max(text_l + 60);
+
+                // Filename
+                let title = if dl.is_executable_warning {
+                    format!("{}  [Executable]", dl.filename)
+                } else {
+                    dl.filename.clone()
+                };
+                d2d.draw_text_scaled(
+                    &title,
+                    RECT {
+                        left: text_l,
+                        top: rr.top + scale_px(9, dpi),
+                        right: text_r,
+                        bottom: rr.top + scale_px(29, dpi),
+                    },
+                    palette.text_primary,
+                    1.0,
+                    TextStyle::BodySemiBold,
+                    TextAlign::Left,
+                    dpi_s,
+                );
+
+                // Metadata line
+                let host = dl.source_host();
+                let time_lbl = format_download_time(dl.started_epoch_s, today_mid);
+                let meta = match dl.status {
+                    DownloadStatus::InProgress => {
+                        let sz = match dl.total_bytes {
+                            Some(t) if t > 0 => format!(
+                                "{} of {}",
+                                format_bytes(dl.bytes_received),
+                                format_bytes(t)
+                            ),
+                            _ => format_bytes(dl.bytes_received),
+                        };
+                        let spd = if dl.speed_bps > 0 {
+                            format_speed(dl.speed_bps)
+                        } else {
+                            "Starting...".into()
+                        };
+                        let eta = format_eta(dl.eta_seconds, false, dl.speed_bps > 0);
+                        match dl.progress_percent() {
+                            Some(pct) => format!("{host} • {sz} • {spd} • {eta} • {pct}%"),
+                            None => format!("{host} • {sz} • {spd} • {eta}"),
+                        }
+                    }
+                    DownloadStatus::Paused => {
+                        let sz = match dl.total_bytes {
+                            Some(t) if t > 0 => format!(
+                                "{} of {}",
+                                format_bytes(dl.bytes_received),
+                                format_bytes(t)
+                            ),
+                            _ => format_bytes(dl.bytes_received),
+                        };
+                        format!("{host} • {sz} • Paused")
+                    }
+                    DownloadStatus::Completed => {
+                        let final_sz = dl
+                            .total_bytes
+                            .filter(|&t| t > 0)
+                            .unwrap_or(dl.bytes_received);
+                        format!(
+                            "{host} • {} • {time_lbl} • Completed",
+                            format_bytes(final_sz)
+                        )
+                    }
+                    DownloadStatus::Interrupted => {
+                        let reason = dl.interrupt_reason.as_deref().unwrap_or("Download failed");
+                        format!("{host} • {time_lbl} • Failed: {reason}")
+                    }
+                    DownloadStatus::Canceled => {
+                        format!("{host} • {time_lbl} • Canceled")
+                    }
+                };
+                let meta_col = if dl.status == DownloadStatus::Interrupted {
+                    palette.danger
+                } else {
+                    palette.text_muted
+                };
+                d2d.draw_text_scaled(
+                    &meta,
+                    RECT {
+                        left: text_l,
+                        top: rr.top + scale_px(30, dpi),
+                        right: text_r,
+                        bottom: rr.top + scale_px(48, dpi),
+                    },
+                    meta_col,
+                    1.0,
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    dpi_s,
+                );
+
+                // Horizontal progress bar ONLY for active downloads (removed from completed!)
+                if is_active {
+                    let bar_r = RECT {
+                        left: text_l,
+                        top: rr.bottom - scale_px(14, dpi),
+                        right: text_r,
+                        bottom: rr.bottom - scale_px(9, dpi),
+                    };
+                    d2d.fill_rounded_rect(bar_r, 2.5 * dpi_s, palette.border_subtle, 0.8);
+                    let bar_w = (bar_r.right - bar_r.left).max(1);
+                    if let Some(frac) = dl.progress_fraction() {
+                        let fw = ((bar_w as f32) * frac).round() as i32;
+                        if fw > 0 {
+                            let col = if dl.status == DownloadStatus::Paused {
+                                palette.text_muted
+                            } else {
+                                palette.accent
+                            };
+                            d2d.fill_rounded_rect(
+                                RECT {
+                                    right: bar_r.left + fw.min(bar_w),
+                                    ..bar_r
+                                },
+                                2.5 * dpi_s,
+                                col,
+                                1.0,
+                            );
+                        }
+                    } else {
+                        let seg_w = (bar_w / 4).max(32);
+                        let travel = bar_w - seg_w;
+                        let phase = ((std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            % 1400) as f32)
+                            / 1400.0;
+                        let sx = bar_r.left + ((travel as f32) * phase).round() as i32;
+                        d2d.fill_rounded_rect(
+                            RECT {
+                                left: sx,
+                                right: (sx + seg_w).min(bar_r.right),
+                                ..bar_r
+                            },
+                            2.5 * dpi_s,
+                            palette.accent,
+                            1.0,
+                        );
+                    }
+                }
+
+                st.hit_rects
+                    .push((rr, InternalHitAction::SelectLibraryRow(idx)));
+            }
+            ry += row_h + row_gap;
+        }
+        ry += sec_gap;
+    }
+
+    let total_h = (ry - start_y).max(0);
+    let view_h = (main_r.bottom - list_top).max(1);
+    st.library_max_scroll = (total_h - view_h + scale_px(24, dpi)).max(0);
+    draw_scrollbar_thumb(
+        d2d,
+        RECT {
+            top: list_top,
+            ..main_r
+        },
+        st.library_scroll,
+        total_h + scale_px(24, dpi),
         dpi,
         dpi_s,
         palette,
@@ -2311,6 +3016,24 @@ unsafe fn paint_profiles_page(
     );
     y += scale_px(30, dpi);
     let mut ix = left;
+    let wiz_w = scale_px(220, dpi);
+    draw_pill_btn(
+        d2d,
+        RECT {
+            left: ix,
+            top: y,
+            right: ix + wiz_w,
+            bottom: y + scale_px(30, dpi),
+        },
+        "Import Browser Data...",
+        true,
+        false,
+        dpi_s,
+        palette,
+        &mut st.hit_rects,
+        InternalHitAction::Migration(MigrationAction::StartImportFlow),
+    );
+    ix += wiz_w + scale_px(10, dpi);
     for b in ExternalBrowser::ALL {
         let iw = scale_px(140, dpi);
         draw_pill_btn(

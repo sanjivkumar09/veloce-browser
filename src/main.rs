@@ -117,7 +117,7 @@ fn main() {
         return;
     }
 
-    let _unclean_previous = CrashRecoveryGuard::check_and_mark_running(&profile.crash_marker_path);
+    let unclean_previous = CrashRecoveryGuard::check_and_mark_running(&profile.crash_marker_path);
 
     let (storage, settings, session) =
         match StorageHandle::open(&profile.database_path, is_private || is_guest) {
@@ -139,6 +139,7 @@ fn main() {
         startup_metrics,
         initial_urls,
         bench,
+        unclean_previous,
     ) {
         eprintln!("Browser window error: {e:?}");
     }

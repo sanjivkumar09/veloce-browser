@@ -15,10 +15,15 @@ pub enum Picker {
     OpenImage,
     SaveBookmarks,
     SaveDownload,
+    OpenSession,
+    SaveSession,
 }
 
 pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option<PathBuf>> {
-    let save = matches!(kind, Picker::SaveBookmarks | Picker::SaveDownload);
+    let save = matches!(
+        kind,
+        Picker::SaveBookmarks | Picker::SaveDownload | Picker::SaveSession
+    );
     let dialog: IFileDialog = CoCreateInstance(
         if save {
             &FileSaveDialog
@@ -31,7 +36,7 @@ pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option
     let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
     options |= match kind {
         Picker::Folder => FOS_PICKFOLDERS,
-        Picker::OpenBookmarks | Picker::OpenImage => FOS_FILEMUSTEXIST,
+        Picker::OpenBookmarks | Picker::OpenImage | Picker::OpenSession => FOS_FILEMUSTEXIST,
         _ => FOS_OVERWRITEPROMPT,
     };
     dialog.SetOptions(options)?;
@@ -41,6 +46,8 @@ pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option
         Picker::OpenImage => w!("Choose Wallpaper Image"),
         Picker::SaveBookmarks => w!("Export bookmarks"),
         Picker::SaveDownload => w!("Save download"),
+        Picker::OpenSession => w!("Import Session / Workspaces"),
+        Picker::SaveSession => w!("Export Session / Workspaces"),
     })?;
     if matches!(kind, Picker::OpenBookmarks | Picker::SaveBookmarks) {
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
@@ -48,6 +55,12 @@ pub unsafe fn choose(owner: HWND, kind: Picker, initial: &Path) -> Result<Option
             pszSpec: w!("*.html;*.htm"),
         }])?;
         dialog.SetDefaultExtension(w!("html"))?;
+    } else if matches!(kind, Picker::OpenSession | Picker::SaveSession) {
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("Veloce Session JSON"),
+            pszSpec: w!("*.json"),
+        }])?;
+        dialog.SetDefaultExtension(w!("json"))?;
     } else if matches!(kind, Picker::OpenImage) {
         dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
             pszName: w!("Image files"),

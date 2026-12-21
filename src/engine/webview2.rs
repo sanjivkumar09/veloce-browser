@@ -15,7 +15,33 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY,
     COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
     COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
-    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
     COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
@@ -39,8 +65,9 @@ use webview2_com::{
     ClearBrowsingDataCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContextMenuRequestedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
-    FaviconChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler,
+    EstimatedEndTimeChangedEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler, HistoryChangedEventHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
@@ -185,6 +212,9 @@ pub enum BrowserEvent {
         total_bytes: Option<u64>,
         is_executable_warning: bool,
         operation: ICoreWebView2DownloadOperation,
+        bytes_token: EventRegistrationToken,
+        eta_token: EventRegistrationToken,
+        state_token: EventRegistrationToken,
     },
     DownloadProgress {
         download_id: u64,
@@ -195,6 +225,8 @@ pub enum BrowserEvent {
         tab_id: TabId,
         download_id: u64,
         status: DownloadStatus,
+        can_resume: bool,
+        interrupt_reason: Option<String>,
     },
     SuspendResult {
         tab_id: TabId,
@@ -326,6 +358,26 @@ pub fn seed_next_download_id(next_id: u64) {
     NEXT_DOWNLOAD_ID.fetch_max(next_id.max(1), Ordering::Relaxed);
 }
 
+pub struct DownloadOpEntry {
+    pub tab_id: TabId,
+    pub operation: ICoreWebView2DownloadOperation,
+    pub bytes_token: EventRegistrationToken,
+    pub eta_token: EventRegistrationToken,
+    pub state_token: EventRegistrationToken,
+}
+
+impl DownloadOpEntry {
+    fn detach_events(&self) {
+        unsafe {
+            let _ = self.operation.remove_BytesReceivedChanged(self.bytes_token);
+            let _ = self
+                .operation
+                .remove_EstimatedEndTimeChanged(self.eta_token);
+            let _ = self.operation.remove_StateChanged(self.state_token);
+        }
+    }
+}
+
 pub struct WebView2Host {
     hwnd: HWND,
     is_private: bool,
@@ -336,8 +388,9 @@ pub struct WebView2Host {
     env: Option<ICoreWebView2Environment>,
     browser_pid: Option<u32>,
     controllers: HashMap<TabId, TabController>,
+    detached_controllers: HashMap<TabId, TabController>,
     pending_tabs: HashMap<TabId, String>,
-    downloads: HashMap<u64, ICoreWebView2DownloadOperation>,
+    downloads: HashMap<u64, DownloadOpEntry>,
     events: Arc<Mutex<EventQueue>>,
     preferred_color_scheme: ThemeMode,
     search_engine: Arc<Mutex<SearchEngine>>,
@@ -368,6 +421,7 @@ impl WebView2Host {
             env: None,
             browser_pid: None,
             controllers: HashMap::new(),
+            detached_controllers: HashMap::new(),
             pending_tabs: HashMap::new(),
             downloads: HashMap::new(),
             events: Arc::new(Mutex::new(EventQueue::default())),
@@ -1272,9 +1326,9 @@ impl WebView2Host {
         let is_exec = is_potentially_dangerous_filename(&safe_name);
 
         // BytesReceivedChanged
+        let mut t_bytes = EventRegistrationToken::default();
         {
             let ev_p = Arc::clone(events);
-            let mut t_bytes = EventRegistrationToken::default();
             let bh = BytesReceivedChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(dl) = sender {
                     let mut rec = 0i64;
@@ -1300,22 +1354,49 @@ impl WebView2Host {
             }
         }
 
+        // EstimatedEndTimeChanged
+        let mut t_eta = EventRegistrationToken::default();
+        {
+            let ev_e = Arc::clone(events);
+            let eh = EstimatedEndTimeChangedEventHandler::create(Box::new(move |sender, _| {
+                if let Some(dl) = sender {
+                    let mut rec = 0i64;
+                    let mut tot = 0i64;
+                    unsafe {
+                        let _ = dl.BytesReceived(&mut rec);
+                        let _ = dl.TotalBytesToReceive(&mut tot);
+                    }
+                    push_event(
+                        &ev_e,
+                        hwnd,
+                        BrowserEvent::DownloadProgress {
+                            download_id,
+                            bytes_received: rec.max(0) as u64,
+                            total_bytes: if tot > 0 { Some(tot as u64) } else { None },
+                        },
+                    );
+                }
+                Ok(())
+            }));
+            unsafe {
+                let _ = op.add_EstimatedEndTimeChanged(&eh, &mut t_eta);
+            }
+        }
+
         // StateChanged
+        let mut t_state = EventRegistrationToken::default();
         {
             let ev_s = Arc::clone(events);
-            let mut t_state = EventRegistrationToken::default();
             let sh = StateChangedEventHandler::create(Box::new(move |sender, _| {
                 if let Some(dl) = sender {
                     let mut raw_st = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+                    let mut can_resume = BOOL(0);
                     unsafe {
                         let _ = dl.State(&mut raw_st);
+                        let _ = dl.InterruptReason(&mut reason);
+                        let _ = dl.CanResume(&mut can_resume);
                     }
-                    let mut reason = Default::default();
-                    let _ = dl.InterruptReason(&mut reason);
-                    use webview2_com::Microsoft::Web::WebView2::Win32::{
-                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
-                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
-                    };
                     let status = if raw_st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
                         DownloadStatus::Completed
                     } else if raw_st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED {
@@ -1329,6 +1410,11 @@ impl WebView2Host {
                     } else {
                         DownloadStatus::InProgress
                     };
+                    let interrupt_reason = if status == DownloadStatus::Interrupted {
+                        Some(format_interrupt_reason(reason))
+                    } else {
+                        None
+                    };
                     push_event(
                         &ev_s,
                         hwnd,
@@ -1336,6 +1422,8 @@ impl WebView2Host {
                             tab_id,
                             download_id,
                             status,
+                            can_resume: can_resume.as_bool(),
+                            interrupt_reason,
                         },
                     );
                 }
@@ -1358,6 +1446,9 @@ impl WebView2Host {
                 total_bytes,
                 is_executable_warning: is_exec,
                 operation: op,
+                bytes_token: t_bytes,
+                eta_token: t_eta,
+                state_token: t_state,
             },
         );
         Ok(())
@@ -1515,6 +1606,15 @@ impl WebView2Host {
         }
     }
 
+    pub fn execute_script(&self, tab_id: TabId, js: &str) {
+        if let Some(tc) = self.controllers.get(&tab_id) {
+            let hjs = HSTRING::from(js);
+            unsafe {
+                let _ = tc.webview.ExecuteScript(&hjs, None);
+            }
+        }
+    }
+
     pub fn reload(&self, tab_id: TabId) {
         if let Some(tc) = self.controllers.get(&tab_id) {
             unsafe {
@@ -1631,33 +1731,53 @@ impl WebView2Host {
         }
     }
 
-    pub fn register_download(&mut self, id: u64, op: ICoreWebView2DownloadOperation) {
-        self.downloads.insert(id, op);
+    pub fn register_download(&mut self, id: u64, entry: DownloadOpEntry) {
+        self.downloads.insert(id, entry);
+    }
+
+    pub fn unregister_download(&mut self, id: u64) {
+        if let Some(entry) = self.downloads.remove(&id) {
+            let tab_id = entry.tab_id;
+            entry.detach_events();
+            let still_has_active = self.downloads.values().any(|e| e.tab_id == tab_id);
+            if !still_has_active {
+                if let Some(tc) = self.detached_controllers.remove(&tab_id) {
+                    tc.teardown();
+                }
+            }
+        }
     }
 
     pub fn download_bytes(&self, id: u64) -> Option<(u64, Option<u64>)> {
-        let op = self.downloads.get(&id)?;
+        let entry = self.downloads.get(&id)?;
         let (mut got, mut total) = (0, 0);
         unsafe {
-            op.BytesReceived(&mut got).ok()?;
-            op.TotalBytesToReceive(&mut total).ok()?;
+            entry.operation.BytesReceived(&mut got).ok()?;
+            entry.operation.TotalBytesToReceive(&mut total).ok()?;
         }
-        Some((got.max(0) as u64, (total >= 0).then_some(total as u64)))
+        Some((got.max(0) as u64, (total > 0).then_some(total as u64)))
     }
     pub fn pause_download(&self, id: u64) -> bool {
         self.downloads
             .get(&id)
-            .is_some_and(|op| unsafe { op.Pause().is_ok() })
+            .is_some_and(|e| unsafe { e.operation.Pause().is_ok() })
     }
     pub fn resume_download(&self, id: u64) -> bool {
         self.downloads
             .get(&id)
-            .is_some_and(|op| unsafe { op.Resume().is_ok() })
+            .is_some_and(|e| unsafe { e.operation.Resume().is_ok() })
     }
     pub fn cancel_download(&self, id: u64) -> bool {
         self.downloads
             .get(&id)
-            .is_some_and(|op| unsafe { op.Cancel().is_ok() })
+            .is_some_and(|e| unsafe { e.operation.Cancel().is_ok() })
+    }
+    pub fn cancel_all_downloads(&self) {
+        for entry in self.downloads.values() {
+            unsafe {
+                let _ = entry.operation.Cancel();
+            }
+        }
     }
     pub fn try_suspend(&self, tab_id: TabId) -> bool {
         let Some(tc) = self.controllers.get(&tab_id) else {
@@ -1737,20 +1857,55 @@ impl WebView2Host {
         }
     }
 
+    pub fn set_split_tabs(&mut self, primary: (TabId, RECT), secondary: (TabId, RECT)) {
+        for (tid, b) in [primary, secondary] {
+            if let Some(tc) = self.controllers.get(&tid) {
+                unsafe {
+                    let _ = tc.controller.SetBounds(b);
+                    let _ = tc.controller.SetIsVisible(true);
+                }
+            }
+        }
+        for (&tid, tc) in &self.controllers {
+            if tid != primary.0 && tid != secondary.0 {
+                unsafe {
+                    let _ = tc.controller.SetIsVisible(false);
+                }
+            }
+        }
+        self.visible_tab_id = Some(primary.0);
+        self.last_bounds = None;
+    }
+
     pub fn close_tab(&mut self, tab_id: TabId) {
         self.pending_tabs.remove(&tab_id);
         if self.visible_tab_id == Some(tab_id) {
             self.visible_tab_id = None;
         }
         if let Some(tc) = self.controllers.remove(&tab_id) {
-            tc.teardown();
+            let has_active_dl = self.downloads.values().any(|e| e.tab_id == tab_id);
+            if has_active_dl {
+                // Keep the WebView2 controller hidden until its active downloads finish.
+                unsafe {
+                    let _ = tc.controller.SetIsVisible(BOOL(0));
+                }
+                self.detached_controllers.insert(tab_id, tc);
+            } else {
+                tc.teardown();
+            }
         }
     }
 
     pub fn close_all(&mut self) {
         self.pending_tabs.clear();
         self.visible_tab_id = None;
+        for (_, entry) in self.downloads.drain() {
+            entry.detach_events();
+        }
         for (_, tc) in self.controllers.drain() {
+            tc.teardown();
+        }
+        for (_, tc) in self.detached_controllers.drain() {
             tc.teardown();
         }
         // Release environment reference so msedgewebview2 flushes persistent profile cookies/storage cleanly.
@@ -1810,6 +1965,60 @@ fn map_permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> PermissionKind {
             PermissionKind::MultipleAutomaticDownloads
         }
         _ => PermissionKind::Unknown,
+    }
+}
+
+fn format_interrupt_reason(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> String {
+    if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED {
+        "File write failed".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED {
+        "File access denied".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE {
+        "Insufficient disk space".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG {
+        "Filename too long".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE {
+        "File too large for filesystem".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS {
+        "Blocked: potentially dangerous file".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TRANSIENT_ERROR {
+        "Temporary file error".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY {
+        "Blocked by security policy".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED {
+        "Security check failed".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH {
+        "File verification failed".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED {
+        "Network connection failed".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT {
+        "Network request timed out".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED {
+        "Network disconnected".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN {
+        "Server unavailable".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST {
+        "Invalid download request".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED {
+        "Server error".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_NO_RANGE {
+        "Server does not support resume".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT {
+        "Invalid server response".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_UNAUTHORIZED {
+        "Authorization required".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CERTIFICATE_PROBLEM {
+        "Server certificate error".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FORBIDDEN {
+        "Access forbidden by server".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_CONTENT_LENGTH_MISMATCH {
+        "File size mismatch".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN {
+        "Interrupted by browser shutdown".into()
+    } else if reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_DOWNLOAD_PROCESS_CRASHED {
+        "Download process crashed".into()
+    } else {
+        "Download interrupted".into()
     }
 }
 

@@ -39,19 +39,21 @@ pub enum SettingsCategory {
     Performance,
     Search,
     PrivacySecurity,
+    Profiles,
     Downloads,
     Shortcuts,
     About,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::General,
         Self::Appearance,
         Self::TabsAndWorkspaces,
         Self::Performance,
         Self::Search,
         Self::PrivacySecurity,
+        Self::Profiles,
         Self::Downloads,
         Self::Shortcuts,
         Self::About,
@@ -65,6 +67,7 @@ impl SettingsCategory {
             Self::Performance => "Performance",
             Self::Search => "Search",
             Self::PrivacySecurity => "Privacy & Security",
+            Self::Profiles => "Profiles",
             Self::Downloads => "Downloads",
             Self::Shortcuts => "Keyboard Shortcuts",
             Self::About => "About Veloce",
@@ -112,7 +115,16 @@ pub enum SettingsCmd {
     SetShieldMode(crate::core::shield::ShieldMode),
     UpdateFilterLists,
     RevokeAllPermissions,
+    TogglePasswordAutosave,
+    ToggleGeneralAutofill,
     ClearBrowsingData(crate::core::browsing_data::ClearTimeRange),
+    AddUserScript,
+    ToggleUserScript(usize),
+    DeleteUserScript(usize),
+    OpenImportWizard,
+    OpenProfilesPage,
+    ToggleOnlineSuggestions,
+    CheckForUpdates,
 }
 
 #[allow(dead_code)]
@@ -733,6 +745,21 @@ impl SettingsWinState {
                     );
                     y += btn_h + gap;
                 }
+                add_btn(
+                    SettingsCmd::ToggleOnlineSuggestions,
+                    &format!(
+                        "Online Search Suggestions: {}",
+                        if self.settings.online_search_suggestions {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    self.settings.online_search_suggestions,
+                    cx,
+                    cw.min(320),
+                    y,
+                );
             }
             SettingsCategory::PrivacySecurity => {
                 let third = (cw - gap * 2) / 3;
@@ -767,6 +794,37 @@ impl SettingsWinState {
                 y += btn_h + gap;
                 let half = (cw - gap) / 2;
                 add_btn(
+                    SettingsCmd::TogglePasswordAutosave,
+                    &format!(
+                        "Password Autosave: {}",
+                        if self.settings.password_autosave_enabled {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    self.settings.password_autosave_enabled,
+                    cx,
+                    half.min(240),
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::ToggleGeneralAutofill,
+                    &format!(
+                        "General Autofill: {}",
+                        if self.settings.general_autofill_enabled {
+                            "On"
+                        } else {
+                            "Off"
+                        }
+                    ),
+                    self.settings.general_autofill_enabled,
+                    cx + half.min(240) + gap,
+                    half.min(240),
+                    y,
+                );
+                y += btn_h + gap;
+                add_btn(
                     SettingsCmd::ClearBrowsingData(
                         crate::core::browsing_data::ClearTimeRange::LastHour,
                     ),
@@ -786,6 +844,39 @@ impl SettingsWinState {
                     half.min(240),
                     y,
                 );
+                y += btn_h + gap;
+                add_btn(
+                    SettingsCmd::AddUserScript,
+                    "Add Userscript...",
+                    false,
+                    cx,
+                    cw.min(220),
+                    y,
+                );
+                for (i, script) in self.settings.userscripts.iter().take(5).enumerate() {
+                    y += btn_h + gap;
+                    let toggle_w = (cw - 110 - gap).max(160);
+                    add_btn(
+                        SettingsCmd::ToggleUserScript(i),
+                        &format!(
+                            "{} ({})",
+                            script.name,
+                            if script.enabled { "On" } else { "Off" }
+                        ),
+                        script.enabled,
+                        cx,
+                        toggle_w,
+                        y,
+                    );
+                    add_btn(
+                        SettingsCmd::DeleteUserScript(i),
+                        "Delete",
+                        false,
+                        cx + toggle_w + gap,
+                        100,
+                        y,
+                    );
+                }
                 let updated_lbl = if let Some(ts) = self.settings.shield.last_updated_epoch_s {
                     format!("Filter Lists Last Updated (epoch): {}", ts)
                 } else {
@@ -807,6 +898,28 @@ impl SettingsWinState {
                     .push("Unsafe URI Schemes (javascript:/file:/data:): Blocked".into());
                 self.info_lines
                     .push("Profile Isolation: Dedicated UserDataFolder + SQLite WAL".into());
+            }
+            SettingsCategory::Profiles => {
+                add_btn(
+                    SettingsCmd::OpenImportWizard,
+                    "Import Browser Data",
+                    true,
+                    cx,
+                    cw.min(240),
+                    y,
+                );
+                add_btn(
+                    SettingsCmd::OpenProfilesPage,
+                    "Manage Profiles...",
+                    false,
+                    cx + cw.min(240) + gap,
+                    cw.min(200),
+                    y,
+                );
+                self.info_lines.push(
+                    "Import bookmarks, history, shortcuts, and separate profiles from Chrome, Edge, Brave, or Chromium."
+                        .into(),
+                );
             }
             SettingsCategory::Downloads => {
                 self.info_lines.push("Download Filename Sanitization: Active (traversal & Windows reserved names stripped)".into());
@@ -834,8 +947,16 @@ impl SettingsWinState {
                 }
             }
             SettingsCategory::About => {
+                add_btn(
+                    SettingsCmd::CheckForUpdates,
+                    "Check for Updates",
+                    false,
+                    cx,
+                    cw.min(220),
+                    y,
+                );
                 self.info_lines
-                    .push("Veloce Browser v0.3.0 (Phase 3)".into());
+                    .push(format!("Veloce Browser v{}", env!("CARGO_PKG_VERSION")));
                 self.info_lines
                     .push("Engine: Microsoft Edge WebView2 Evergreen + Rust Win32".into());
                 self.info_lines

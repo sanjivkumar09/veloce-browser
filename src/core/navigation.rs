@@ -174,6 +174,76 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+/// Returns `true` only when sending a search query to an online suggestion provider
+/// is safe: non-private mode, user-enabled, >= 2 chars, and not a URL/IP/sensitive string.
+pub fn should_fetch_online_suggestions(query: &str, is_private: bool, enabled: bool) -> bool {
+    if is_private || !enabled {
+        return false;
+    }
+    let t = query.trim();
+    if t.len() < 2 || t.len() > 120 {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    !(low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("veloce://")
+        || low.starts_with("about:")
+        || low.starts_with("localhost")
+        || low.contains('@')
+        || (!t.contains(' ') && t.contains('.')))
+}
+
+/// Strips common tracking query parameters (`utm_*`, `fbclid`, `gclid`) when copying a clean URL.
+pub fn clean_url_for_copy(raw: &str) -> String {
+    let Ok(mut u) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if u.query().is_none() {
+        return raw.to_string();
+    }
+    let kept: Vec<(String, String)> = u
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !kl.starts_with("utm_") && kl != "fbclid" && kl != "gclid"
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        u.set_query(None);
+    } else {
+        u.query_pairs_mut().clear().extend_pairs(kept);
+    }
+    u.to_string()
+}
+
+/// Matches built-in `veloce://` pages for omnibox suggestions.
+pub fn internal_page_suggestions(query: &str) -> Vec<(&'static str, &'static str)> {
+    const PAGES: [(&str, &str); 8] = [
+        ("Veloce Settings", "veloce://settings"),
+        ("Performance Dashboard", "veloce://performance"),
+        ("Downloads Library", "veloce://downloads"),
+        ("Browsing History", "veloce://history"),
+        ("Bookmarks Manager", "veloce://bookmarks"),
+        ("Profiles & Sync", "veloce://profiles"),
+        ("Welcome & Browser Import", "veloce://welcome"),
+        ("New Tab", "veloce://newtab"),
+    ];
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    PAGES
+        .iter()
+        .filter(|&&(title, url)| {
+            title.to_ascii_lowercase().contains(&q) || url.to_ascii_lowercase().contains(&q)
+        })
+        .copied()
+        .take(3)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +308,33 @@ mod tests {
         assert!(!is_safe_navigation_uri("javascript:alert(1)"));
         assert!(is_safe_navigation_uri("https://example.com"));
         assert!(is_safe_navigation_uri("about:blank"));
+    }
+
+    #[test]
+    fn online_suggestions_guard_and_clean_url() {
+        assert!(!should_fetch_online_suggestions("a", false, true));
+        assert!(!should_fetch_online_suggestions("rust lang", true, true));
+        assert!(!should_fetch_online_suggestions("rust lang", false, false));
+        assert!(!should_fetch_online_suggestions(
+            "https://example.com",
+            false,
+            true
+        ));
+        assert!(!should_fetch_online_suggestions(
+            "user@example.com",
+            false,
+            true
+        ));
+        assert!(should_fetch_online_suggestions("rust lang", false, true));
+
+        assert_eq!(
+            clean_url_for_copy("https://example.com/post?id=42&utm_source=x&fbclid=y"),
+            "https://example.com/post?id=42"
+        );
+        assert_eq!(
+            clean_url_for_copy("https://example.com/post?utm_medium=social"),
+            "https://example.com/post"
+        );
+        assert!(!internal_page_suggestions("set").is_empty());
     }
 }

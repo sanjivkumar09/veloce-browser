@@ -7,7 +7,7 @@ use crate::core::shield::ShieldConfig;
 use crate::core::shortcuts::ShortcutMap;
 use crate::core::theme::{
     BackdropStyle, LightThemeVariant, MotionIntensity, NewTabStyle, ThemeMode, UiDensity,
-    ACCENT_PRESETS,
+    VeloceThemePreset, ACCENT_PRESETS,
 };
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
@@ -190,6 +190,8 @@ impl Default for NewTabConfig {
 pub struct BrowserSettings {
     pub schema_version: u32,
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub theme_preset: Option<VeloceThemePreset>,
     pub light_variant: LightThemeVariant,
     pub accent_rgb: u32,
     pub density: UiDensity,
@@ -225,6 +227,51 @@ pub struct BrowserSettings {
     pub site_permissions: Vec<OriginPermissionRule>,
     pub new_tab: NewTabConfig,
     pub shortcuts: ShortcutMap,
+    #[serde(default)]
+    pub userscripts: Vec<UserScript>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub online_search_suggestions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserScript {
+    pub name: String,
+    pub match_pattern: String,
+    pub code: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl UserScript {
+    pub fn matches_url(&self, url: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pat = self.match_pattern.trim();
+        if pat.is_empty() {
+            return false;
+        }
+        if pat == "*" || pat == "<all_urls>" {
+            return url.starts_with("http://") || url.starts_with("https://");
+        }
+        let u_low = url.to_ascii_lowercase();
+        let p_low = pat.to_ascii_lowercase();
+        if let Some(suffix) = p_low.strip_prefix("*.") {
+            if let Ok(parsed) = url::Url::parse(&u_low) {
+                if let Some(host) = parsed.host_str() {
+                    return host == suffix || host.ends_with(&format!(".{suffix}"));
+                }
+            }
+            return false;
+        }
+        u_low.contains(&p_low)
+    }
 }
 
 impl Default for BrowserSettings {
@@ -232,6 +279,7 @@ impl Default for BrowserSettings {
         Self {
             schema_version: SETTINGS_SCHEMA_VERSION,
             theme_mode: ThemeMode::System,
+            theme_preset: None,
             light_variant: LightThemeVariant::Ivory,
             accent_rgb: ACCENT_PRESETS[0].rgb,
             density: UiDensity::Comfortable,
@@ -267,6 +315,9 @@ impl Default for BrowserSettings {
             site_permissions: Vec::new(),
             new_tab: NewTabConfig::default(),
             shortcuts: ShortcutMap::default(),
+            userscripts: Vec::new(),
+            onboarding_completed: false,
+            online_search_suggestions: true,
         }
     }
 }
@@ -372,5 +423,27 @@ mod tests {
         assert!(ds.take_if_ready(1200, false).is_none());
         assert!(ds.take_if_ready(1450, false).is_some());
         assert!(!ds.is_dirty());
+    }
+
+    #[test]
+    fn userscript_url_matching() {
+        let all = UserScript {
+            name: "All".into(),
+            match_pattern: "*".into(),
+            code: "1".into(),
+            enabled: true,
+        };
+        assert!(all.matches_url("https://example.com/page"));
+        assert!(!all.matches_url("veloce://newtab"));
+
+        let sub = UserScript {
+            name: "Sub".into(),
+            match_pattern: "*.github.com".into(),
+            code: "1".into(),
+            enabled: true,
+        };
+        assert!(sub.matches_url("https://gist.github.com/test"));
+        assert!(sub.matches_url("https://github.com/"));
+        assert!(!sub.matches_url("https://example.com/github.com"));
     }
 }

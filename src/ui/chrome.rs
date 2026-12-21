@@ -47,7 +47,7 @@ pub enum ChromeHit {
     BookmarkBarItem(usize),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChromeLayout {
     pub dpi: u32,
     pub width: i32,
@@ -1637,6 +1637,17 @@ fn hash_str(s: &str) -> u64 {
     h
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DownloadToolbarVisual {
+    pub active_count: usize,
+    pub paused_count: usize,
+    pub progress: Option<f32>,
+    pub has_error: bool,
+    pub completion_t: f32,
+    pub start_pulse_t: f32,
+    pub indeterminate_phase: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn paint_chrome_d2d(
     d2d: &mut D2dRenderer,
@@ -1654,6 +1665,7 @@ pub unsafe fn paint_chrome_d2d(
     shield_active: bool,
     is_maximized: bool,
     motion: &MotionState,
+    dl_visual: DownloadToolbarVisual,
     now: std::time::Instant,
 ) {
     if layout.top_chrome_height == 0 && layout.sidebar_width == 0 {
@@ -2157,13 +2169,128 @@ pub unsafe fn paint_chrome_d2d(
         );
     }
     if settings.show_downloads_btn {
-        draw_tb_icon(
-            layout.downloads_rect,
-            VectorIcon::Downloads,
-            true,
-            ChromeHit::Downloads,
-            None,
-        );
+        let r = layout.downloads_rect;
+        if r.right > r.left {
+            let total_live = dl_visual.active_count + dl_visual.paused_count;
+            let show_check = dl_visual.completion_t > 0.0 && total_live == 0;
+            let icon = if show_check {
+                VectorIcon::Checkmark
+            } else {
+                VectorIcon::Downloads
+            };
+            let icon_col = if dl_visual.active_count > 0 || show_check {
+                Some(palette.accent)
+            } else {
+                None
+            };
+            draw_tb_icon(r, icon, true, ChromeHit::Downloads, icon_col);
+
+            let cx = (r.left + r.right) as f32 * 0.5;
+            let cy = (r.top + r.bottom) as f32 * 0.5;
+            let base_rad = ((r.right - r.left).min(r.bottom - r.top) as f32 * 0.5) - 2.5 * dpi_s;
+            let pulse_rad = base_rad + dl_visual.start_pulse_t * 2.0 * dpi_s;
+
+            if total_live > 0 {
+                // Track ring
+                d2d.stroke_arc_ring(
+                    cx,
+                    cy,
+                    pulse_rad,
+                    0.0,
+                    std::f32::consts::TAU,
+                    palette.border_subtle,
+                    0.65,
+                    1.8 * dpi_s,
+                );
+                let start = -std::f32::consts::FRAC_PI_2;
+                if dl_visual.active_count > 0 {
+                    if let Some(p) = dl_visual.progress {
+                        let sweep = p.clamp(0.02, 1.0) * std::f32::consts::TAU;
+                        d2d.stroke_arc_ring(
+                            cx,
+                            cy,
+                            pulse_rad,
+                            start,
+                            sweep,
+                            palette.accent,
+                            1.0,
+                            2.2 * dpi_s,
+                        );
+                    } else {
+                        let rot = start + dl_visual.indeterminate_phase * std::f32::consts::TAU;
+                        d2d.stroke_arc_ring(
+                            cx,
+                            cy,
+                            pulse_rad,
+                            rot,
+                            std::f32::consts::TAU * 0.34,
+                            palette.accent,
+                            1.0,
+                            2.2 * dpi_s,
+                        );
+                    }
+                } else {
+                    // Paused indicator ring
+                    let sweep = dl_visual
+                        .progress
+                        .map(|p| p.clamp(0.05, 1.0) * std::f32::consts::TAU)
+                        .unwrap_or(std::f32::consts::TAU * 0.5);
+                    d2d.stroke_arc_ring(
+                        cx,
+                        cy,
+                        pulse_rad,
+                        start,
+                        sweep,
+                        palette.text_muted,
+                        0.85,
+                        2.0 * dpi_s,
+                    );
+                }
+
+                // Active count badge
+                let bx = r.right as f32 - 5.5 * dpi_s;
+                let by = r.top as f32 + 5.5 * dpi_s;
+                let brad = 5.5 * dpi_s;
+                d2d.fill_circle(bx, by, brad, palette.accent, 1.0);
+                let cnt_txt = if total_live > 9 {
+                    "9+".to_string()
+                } else {
+                    total_live.to_string()
+                };
+                let badge_r = RECT {
+                    left: (bx - brad) as i32,
+                    top: (by - brad) as i32,
+                    right: (bx + brad) as i32,
+                    bottom: (by + brad) as i32,
+                };
+                d2d.draw_text_scaled(
+                    &cnt_txt,
+                    badge_r,
+                    0x00121417,
+                    1.0,
+                    TextStyle::Caption,
+                    TextAlign::Center,
+                    dpi_s * 0.78,
+                );
+            } else if show_check {
+                d2d.stroke_arc_ring(
+                    cx,
+                    cy,
+                    base_rad,
+                    0.0,
+                    std::f32::consts::TAU,
+                    palette.accent,
+                    dl_visual.completion_t.clamp(0.0, 1.0),
+                    2.0 * dpi_s,
+                );
+            }
+
+            if dl_visual.has_error {
+                let bx = r.right as f32 - 5.0 * dpi_s;
+                let by = r.bottom as f32 - 5.0 * dpi_s;
+                d2d.fill_circle(bx, by, 3.6 * dpi_s, palette.danger, 1.0);
+            }
+        }
     }
     if settings.show_devtools_btn {
         draw_tb_icon(

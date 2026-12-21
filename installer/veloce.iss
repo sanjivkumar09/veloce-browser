@@ -1,7 +1,7 @@
 ; Veloce Browser Windows x64 Installer Script (Inno Setup 6)
 #define MyAppName "Veloce Browser"
 #define MyAppShortName "Veloce"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "Veloce Browser Contributors"
 #define MyAppExeName "veloce-browser.exe"
 #define WebView2ClientGuid "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
