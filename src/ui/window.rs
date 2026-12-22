@@ -77,7 +77,7 @@ use crate::core::shortcuts::BrowserCommand;
 use crate::core::tab::{
     split_rect_pair, SplitOrientation, SplitViewState, TabId, TabLifecycleState, TabManager,
 };
-use crate::core::theme::{BackdropStyle, ThemePalette, ACCENT_PRESETS};
+use crate::core::theme::{BackdropStyle, ThemeManager, ThemePalette, ACCENT_PRESETS};
 use crate::core::workspace::{TabGroupId, WORKSPACE_ICONS};
 use crate::engine::webview2::{BrowserEvent, DownloadOpEntry, WebView2Host, WM_APP_BROWSER_EVENT};
 use crate::storage::sqlite::StorageHandle;
@@ -86,6 +86,9 @@ use crate::ui::browser_menu::{
 };
 use crate::ui::chrome::{
     paint_chrome_d2d, pt_in_rect, scale_px, ChromeHit, ChromeLayout, DownloadToolbarVisual,
+};
+use crate::ui::customization_studio::{
+    paint_customization_studio, CustomizationSession, StudioAction,
 };
 use crate::ui::d2d::D2dRenderer;
 use crate::ui::download_popup::{
@@ -153,6 +156,7 @@ pub struct BenchConfig {
 
 pub struct BrowserApp {
     hwnd: HWND,
+    last_font_dp: i32,
     profile: ProfilePaths,
     profile_registry: ProfileRegistry,
     storage: StorageHandle,
@@ -215,6 +219,8 @@ pub struct BrowserApp {
     ntp_hover_shortcut: Option<usize>,
     ntp_hover_frequent: Option<usize>,
     ntp_search_focused: bool,
+    studio: CustomizationSession,
+    studio_hits: Vec<(RECT, StudioAction)>,
     ntp_recent_open: bool,
     ntp_customize_open: bool,
     ntp_scroll: i32,
@@ -2920,6 +2926,11 @@ impl BrowserApp {
                 let _ = InvalidateRect(self.hwnd, None, false);
                 return true;
             }
+            if self.studio.active {
+                self.studio.cancel(&mut self.settings.current);
+                self.refresh_live_preview();
+                return true;
+            }
             if let Some(ref mut popup) = self.omnibox_popup {
                 if popup.is_visible() {
                     popup.hide();
@@ -3727,21 +3738,212 @@ impl BrowserApp {
         }
     }
 
-    unsafe fn apply_settings_change(&mut self) {
-        self.palette = ThemePalette::resolve_with_variant(
+    unsafe fn refresh_live_preview(&mut self) {
+        self.palette = ThemeManager::resolve_for_settings(
             self.settings.current.theme_mode,
             self.settings.current.light_variant,
+            self.settings.current.theme_preset,
+            self.settings.current.custom_theme_id.as_deref(),
+            &self.settings.current.custom_themes,
             self.settings.current.accent_rgb,
             self.profile.is_private,
         );
-        let old_font = self.font;
-        self.font = BrowserApp::create_font(self.dpi, self.settings.current.density.font_size_dp());
-        self.omnibox.set_font(self.font);
-        self.find_bar.set_font(self.font);
-        let _ = DeleteObject(old_font);
+        self.apply_dwm_theme();
+        self.omnibox.update_theme(&self.palette);
+        self.ntp_search.sync_palette(&self.palette);
+        self.find_bar.update_theme(&self.palette);
+        self.relayout();
+    }
+
+    unsafe fn handle_studio_action(&mut self, act: StudioAction) {
+        match act {
+            StudioAction::SelectSection(sec) => {
+                self.studio.section = sec;
+            }
+            StudioAction::Undo => {
+                if self.studio.undo(&mut self.settings.current) {
+                    self.refresh_live_preview();
+                }
+            }
+            StudioAction::Redo => {
+                if self.studio.redo(&mut self.settings.current) {
+                    self.refresh_live_preview();
+                }
+            }
+            StudioAction::Reset => {
+                self.studio.reset_appearance(&mut self.settings.current);
+                self.refresh_live_preview();
+            }
+            StudioAction::Cancel => {
+                self.studio.cancel(&mut self.settings.current);
+                self.refresh_live_preview();
+            }
+            StudioAction::Done => {
+                self.studio.commit();
+                self.apply_settings_change();
+            }
+            StudioAction::SetThemeMode(m) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.theme_mode = m;
+                    s.theme_preset = None;
+                    s.custom_theme_id = None;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SelectPreset(p) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.theme_preset = Some(p);
+                    s.custom_theme_id = None;
+                    s.accent_rgb = p.default_accent_rgb();
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SelectAccent(rgb) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.accent_rgb = rgb;
+                    if !s.recent_accents.contains(&rgb) {
+                        s.recent_accents.insert(0, rgb);
+                        s.recent_accents.truncate(6);
+                    }
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SetNtpLayout(l) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.ntp_layout = l;
+                    if l == crate::core::settings::NtpLayoutPreset::Minimal {
+                        s.new_tab.show_recent = false;
+                    }
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SetOmniboxStyle(st) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.omnibox_style = st);
+                self.refresh_live_preview();
+            }
+            StudioAction::SetShortcutShape(sh) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.shortcut_shape = sh);
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleClock => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.new_tab.show_clock = !s.new_tab.show_clock;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleClock24h => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.clock_24h = !s.clock_24h;
+                    s.new_tab.clock_24h = s.clock_24h;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleShortcuts => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.new_tab.show_shortcuts = !s.new_tab.show_shortcuts;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleRecent => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.new_tab.show_recent = !s.new_tab.show_recent;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleGreeting => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.show_greeting = !s.show_greeting;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SetTabShape(sh) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.tab_shape = sh);
+                self.refresh_live_preview();
+            }
+            StudioAction::SetTabLayout(lay) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.tab_layout = lay);
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleHomeBtn => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.show_home_btn = !s.show_home_btn;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::ToggleBookmarksBar => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.show_bookmarks_bar = !s.show_bookmarks_bar;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SetMotion(m) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.motion_intensity = m);
+                self.refresh_live_preview();
+            }
+            StudioAction::AdjustDim(d) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    let cur = (s.new_tab.wallpaper_dim * 100.0).round() as i32;
+                    s.new_tab.wallpaper_dim = ((cur + d).clamp(0, 85) as f32) / 100.0;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::AdjustBlur(d) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    let cur = (s.new_tab.wallpaper_blur * 100.0).round() as i32;
+                    s.new_tab.wallpaper_blur = ((cur + d).clamp(0, 100) as f32) / 100.0;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::AdjustBrightness(d) => {
+                self.studio.apply_draft(&mut self.settings.current, |s| {
+                    s.wallpaper_brightness =
+                        s.wallpaper_brightness.saturating_add(d).clamp(-30, 30);
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::SetWallpaperFit(fit) => {
+                self.studio
+                    .apply_draft(&mut self.settings.current, |s| s.wallpaper_fit = fit);
+                self.refresh_live_preview();
+            }
+            StudioAction::ChooseWallpaper => {
+                self.handle_internal_action(InternalHitAction::ChooseWallpaper);
+            }
+            StudioAction::SaveCustomTheme => {
+                self.handle_settings_cmd(SettingsCmd::SaveCustomTheme);
+            }
+        }
+        let _ = InvalidateRect(self.hwnd, None, false);
+    }
+
+    unsafe fn apply_settings_change(&mut self) {
+        self.palette = ThemeManager::resolve_for_settings(
+            self.settings.current.theme_mode,
+            self.settings.current.light_variant,
+            self.settings.current.theme_preset,
+            self.settings.current.custom_theme_id.as_deref(),
+            &self.settings.current.custom_themes,
+            self.settings.current.accent_rgb,
+            self.profile.is_private,
+        );
+        let target_dp = self.settings.current.density.font_size_dp();
+        if target_dp != self.last_font_dp {
+            let old_font = self.font;
+            self.font = BrowserApp::create_font(self.dpi, target_dp);
+            self.omnibox.set_font(self.font);
+            self.find_bar.set_font(self.font);
+            let _ = DeleteObject(old_font);
+            self.last_font_dp = target_dp;
+        }
 
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
+        self.ntp_search.sync_palette(&self.palette);
         self.omnibox.set_placeholder(&format!(
             "Search {} or enter address...",
             self.settings.current.search_engine.label()
@@ -3793,7 +3995,45 @@ impl BrowserApp {
 
     unsafe fn handle_settings_cmd(&mut self, cmd: SettingsCmd) {
         match cmd {
-            SettingsCmd::SetTheme(m) => self.settings.current.theme_mode = m,
+            SettingsCmd::SetTheme(m) => {
+                self.settings.current.theme_mode = m;
+                self.settings.current.theme_preset = None;
+                self.settings.current.custom_theme_id = None;
+            }
+            SettingsCmd::SelectThemePreset(p) => {
+                self.settings.current.theme_preset = Some(p);
+                self.settings.current.custom_theme_id = None;
+                self.settings.current.accent_rgb = p.default_accent_rgb();
+            }
+            SettingsCmd::SaveCustomTheme => {
+                if let Some(name) = prompt_text_dialog(
+                    self.hwnd,
+                    "Save Custom Theme",
+                    "Theme name:",
+                    "My Veloce Theme",
+                    self.palette,
+                    self.font,
+                ) {
+                    let clean: String = name.trim().chars().take(40).collect();
+                    if !clean.is_empty() {
+                        let id = format!("custom_{}", now_epoch_s());
+                        let ct = crate::core::theme::CustomTheme {
+                            id: id.clone(),
+                            name: clean,
+                            is_dark: self.palette.is_dark,
+                            window_bg_rgb: crate::core::theme::colorref_to_rgb(
+                                self.palette.window_bg,
+                            ),
+                            toolbar_bg_rgb: crate::core::theme::colorref_to_rgb(
+                                self.palette.toolbar_bg,
+                            ),
+                            accent_rgb: self.settings.current.accent_rgb,
+                        };
+                        self.settings.current.custom_themes.push(ct);
+                        self.settings.current.custom_theme_id = Some(id);
+                    }
+                }
+            }
             SettingsCmd::SetAccent(rgb) => self.settings.current.accent_rgb = rgb,
             SettingsCmd::SetDensity(d) => self.settings.current.density = d,
             SettingsCmd::SetTabLayout(tl) => self.settings.current.tab_layout = tl,
@@ -4723,10 +4963,14 @@ pub fn run_browser(
 
         let dpi = GetDpiForWindow(hwnd).max(96);
         crate::core::branding::apply_window_icons(hwnd, dpi);
-        let font = BrowserApp::create_font(dpi, initial_settings.density.font_size_dp());
-        let palette = ThemePalette::resolve_with_variant(
+        let font_dp = initial_settings.density.font_size_dp();
+        let font = BrowserApp::create_font(dpi, font_dp);
+        let palette = ThemeManager::resolve_for_settings(
             initial_settings.theme_mode,
             initial_settings.light_variant,
+            initial_settings.theme_preset,
+            initial_settings.custom_theme_id.as_deref(),
+            &initial_settings.custom_themes,
             initial_settings.accent_rgb,
             profile.is_private,
         );
@@ -4743,7 +4987,8 @@ pub fn run_browser(
 
         let mut find_bar = FindBar::create(hwnd, font)?;
         find_bar.update_theme(&palette);
-        let ntp_search = NtpSearchInput::create(hwnd, dpi)?;
+        let mut ntp_search = NtpSearchInput::create(hwnd, dpi)?;
+        ntp_search.sync_palette(&palette);
 
         let mut tabs = TabManager::new();
         let now = now_ms();
@@ -4868,6 +5113,7 @@ pub fn run_browser(
 
         let app = Box::new(BrowserApp {
             hwnd,
+            last_font_dp: font_dp,
             profile,
             profile_registry,
             storage,
@@ -4930,6 +5176,8 @@ pub fn run_browser(
             ntp_hover_shortcut: None,
             ntp_hover_frequent: None,
             ntp_search_focused: false,
+            studio: CustomizationSession::default(),
+            studio_hits: Vec::new(),
             ntp_recent_open: false,
             ntp_customize_open: false,
             ntp_scroll: 0,
@@ -5149,6 +5397,18 @@ unsafe extern "system" fn wnd_proc(
                             app.ntp_customize_open,
                             undo_msg.as_deref(),
                         );
+                        app.studio_hits.clear();
+                        if app.studio.active {
+                            paint_customization_studio(
+                                d2d,
+                                ntp.area,
+                                app.dpi,
+                                &app.palette,
+                                &app.settings.current,
+                                &app.studio,
+                                &mut app.studio_hits,
+                            );
+                        }
                     } else if let Some(kind) = active_internal {
                         let area = RECT {
                             left: app.chrome_layout.sidebar_width,
@@ -5487,6 +5747,14 @@ unsafe extern "system" fn wnd_proc(
                 app.internal_search_focused = false;
             }
 
+            if app.studio.active {
+                for (r, act) in app.studio_hits.clone().into_iter().rev() {
+                    if pt_in_rect(r, x, y) {
+                        app.handle_studio_action(act);
+                        return LRESULT(0);
+                    }
+                }
+            }
             if let Some(ref ntp) = app.new_tab_layout {
                 match ntp.hit_test(x, y) {
                     NewTabHit::FocusSearch => {
@@ -5555,8 +5823,14 @@ unsafe extern "system" fn wnd_proc(
                         return LRESULT(0);
                     }
                     NewTabHit::ToggleCustomize => {
-                        app.ntp_customize_open = !app.ntp_customize_open;
+                        app.ntp_customize_open = false;
                         app.ntp_recent_open = false;
+                        if app.studio.active {
+                            app.studio.cancel(&mut app.settings.current);
+                            app.refresh_live_preview();
+                        } else {
+                            app.studio.open(&app.settings.current);
+                        }
                         app.relayout();
                         return LRESULT(0);
                     }
@@ -6097,14 +6371,18 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            app.palette = ThemePalette::resolve_with_variant(
+            app.palette = ThemeManager::resolve_for_settings(
                 app.settings.current.theme_mode,
                 app.settings.current.light_variant,
+                app.settings.current.theme_preset,
+                app.settings.current.custom_theme_id.as_deref(),
+                &app.settings.current.custom_themes,
                 app.settings.current.accent_rgb,
                 app.profile.is_private,
             );
             app.apply_dwm_theme();
             app.omnibox.update_theme(&app.palette);
+            app.ntp_search.sync_palette(&app.palette);
             app.find_bar.update_theme(&app.palette);
             app.webview
                 .set_preferred_color_scheme(app.settings.current.theme_mode);

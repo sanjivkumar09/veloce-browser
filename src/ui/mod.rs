@@ -1,5 +1,6 @@
 pub mod browser_menu;
 pub mod chrome;
+pub mod customization_studio;
 pub mod d2d;
 pub mod download_popup;
 pub mod find_bar;

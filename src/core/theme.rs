@@ -9,16 +9,28 @@ pub enum VeloceThemePreset {
     Titanium,
     Emerald,
     Rosewood,
+    Arctic,
+    Sandstone,
+    LavenderMist,
+    Carbon,
+    Ocean,
+    Velvet,
 }
 
 impl VeloceThemePreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 12] = [
         Self::ChampagneNoir,
         Self::Porcelain,
         Self::MidnightSapphire,
         Self::Titanium,
         Self::Emerald,
         Self::Rosewood,
+        Self::Arctic,
+        Self::Sandstone,
+        Self::LavenderMist,
+        Self::Carbon,
+        Self::Ocean,
+        Self::Velvet,
     ];
 
     #[allow(dead_code)]
@@ -30,7 +42,21 @@ impl VeloceThemePreset {
             Self::Titanium => "Titanium",
             Self::Emerald => "Emerald",
             Self::Rosewood => "Rosewood",
+            Self::Arctic => "Arctic",
+            Self::Sandstone => "Sandstone",
+            Self::LavenderMist => "Lavender Mist",
+            Self::Carbon => "Carbon",
+            Self::Ocean => "Ocean",
+            Self::Velvet => "Velvet",
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_dark(self) -> bool {
+        !matches!(
+            self,
+            Self::Porcelain | Self::Arctic | Self::Sandstone | Self::LavenderMist
+        )
     }
 
     pub fn default_accent_rgb(self) -> u32 {
@@ -41,7 +67,63 @@ impl VeloceThemePreset {
             Self::Titanium => 0x9CA3AF,
             Self::Emerald => 0xC8A96A,
             Self::Rosewood => 0xD69EA5,
+            Self::Arctic => 0x5B84B1,
+            Self::Sandstone => 0xA67C52,
+            Self::LavenderMist => 0x8474A1,
+            Self::Carbon => 0xA3A3A3,
+            Self::Ocean => 0x4EA8B8,
+            Self::Velvet => 0xD8B48A,
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub is_dark: bool,
+    pub window_bg_rgb: u32,
+    pub toolbar_bg_rgb: u32,
+    pub accent_rgb: u32,
+}
+
+impl CustomTheme {
+    pub fn to_palette(&self) -> ThemePalette {
+        let bdr = if self.is_dark { 0x3A3A40 } else { 0xD6D8DE };
+        if self.is_dark {
+            ThemePalette::tinted_dark(
+                self.window_bg_rgb,
+                self.toolbar_bg_rgb,
+                bdr,
+                self.accent_rgb,
+            )
+        } else {
+            ThemePalette::tinted_light(
+                self.window_bg_rgb,
+                self.toolbar_bg_rgb,
+                bdr,
+                self.accent_rgb,
+            )
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn validate_json(raw: &str) -> Result<Self, String> {
+        let mut parsed: Self =
+            serde_json::from_str(raw).map_err(|e| format!("Invalid theme JSON: {e}"))?;
+        parsed.name = parsed.name.trim().chars().take(40).collect();
+        if parsed.name.is_empty() {
+            return Err("Custom theme name cannot be empty".into());
+        }
+        parsed.window_bg_rgb &= 0x00FF_FFFF;
+        parsed.toolbar_bg_rgb &= 0x00FF_FFFF;
+        parsed.accent_rgb &= 0x00FF_FFFF;
+        Ok(parsed)
+    }
+
+    #[allow(dead_code)]
+    pub fn export_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("Export failed: {e}"))
     }
 }
 
@@ -176,6 +258,10 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
 }
 
 /// Converts Win32 COLORREF (0x00BBGGRR) to `(r, g, b)` floats in `0.0..=1.0`.
+pub const fn colorref_to_rgb(cr: u32) -> u32 {
+    rgb_to_colorref(cr)
+}
+
 pub fn colorref_to_rgb_f32(cr: u32) -> (f32, f32, f32) {
     let r = (cr & 0xFF) as f32 / 255.0;
     let g = ((cr >> 8) & 0xFF) as f32 / 255.0;
@@ -345,6 +431,33 @@ impl ThemeManager {
         ThemePalette::resolve_with_private(mode, accent_rgb, is_private)
     }
 
+    /// Single authoritative theme resolver used by startup, `apply_settings_change`,
+    /// `WM_SETTINGCHANGE`, and live Customization Studio previews.
+    /// Precedence: Private Mode > Active Custom Theme > Theme Preset > ThemeMode + LightVariant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_for_settings(
+        mode: ThemeMode,
+        light_variant: LightThemeVariant,
+        preset: Option<VeloceThemePreset>,
+        custom_theme_id: Option<&str>,
+        custom_themes: &[CustomTheme],
+        accent_rgb: u32,
+        is_private: bool,
+    ) -> ThemePalette {
+        if is_private {
+            return ThemePalette::resolve_with_private(mode, accent_rgb, true);
+        }
+        if let Some(cid) = custom_theme_id {
+            if let Some(ct) = custom_themes.iter().find(|t| t.id == cid) {
+                return ct.to_palette();
+            }
+        }
+        if let Some(p) = preset {
+            return ThemePalette::from_preset_with_accent(p, accent_rgb);
+        }
+        ThemePalette::resolve_with_variant(mode, light_variant, accent_rgb, false)
+    }
+
     pub fn effective_is_dark(mode: ThemeMode, is_private: bool) -> bool {
         if is_private {
             return true;
@@ -364,7 +477,15 @@ impl ThemePalette {
     }
 
     pub fn from_preset(preset: VeloceThemePreset) -> Self {
-        let accent = preset.default_accent_rgb();
+        Self::from_preset_with_accent(preset, preset.default_accent_rgb())
+    }
+
+    pub fn from_preset_with_accent(preset: VeloceThemePreset, accent_rgb: u32) -> Self {
+        let accent = if accent_rgb == 0 {
+            preset.default_accent_rgb()
+        } else {
+            accent_rgb
+        };
         match preset {
             VeloceThemePreset::ChampagneNoir => Self::from_dark_flag(true, accent),
             VeloceThemePreset::Porcelain => Self::porcelain(accent),
@@ -374,7 +495,51 @@ impl ThemePalette {
             VeloceThemePreset::Titanium => Self::tinted_dark(0x1E2126, 0x282C33, 0x3A404A, accent),
             VeloceThemePreset::Emerald => Self::tinted_dark(0x0E1D18, 0x162B24, 0x254238, accent),
             VeloceThemePreset::Rosewood => Self::tinted_dark(0x1F1117, 0x2B1921, 0x442934, accent),
+            VeloceThemePreset::Arctic => Self::tinted_light(0xEDF3F8, 0xF7FAFD, 0xD2DEE9, accent),
+            VeloceThemePreset::Sandstone => {
+                Self::tinted_light(0xEFE8DC, 0xF8F4EC, 0xDDD2C0, accent)
+            }
+            VeloceThemePreset::LavenderMist => {
+                Self::tinted_light(0xEFEBF7, 0xF8F6FC, 0xD8D0E8, accent)
+            }
+            VeloceThemePreset::Carbon => Self::tinted_dark(0x171718, 0x222224, 0x353538, accent),
+            VeloceThemePreset::Ocean => Self::tinted_dark(0x0B1B24, 0x122835, 0x214154, accent),
+            VeloceThemePreset::Velvet => Self::tinted_dark(0x1B1224, 0x261A33, 0x3E2B52, accent),
         }
+    }
+
+    pub fn tinted_light(base_rgb: u32, elev_rgb: u32, border_rgb: u32, accent_rgb: u32) -> Self {
+        let mut p = Self::porcelain(accent_rgb);
+        let base = rgb_to_colorref(base_rgb);
+        let elev = rgb_to_colorref(elev_rgb);
+        let bdr = rgb_to_colorref(border_rgb);
+        let hover = lerp_colorref(elev, rgb_to_colorref(0x000000), 0.05);
+        let pressed = lerp_colorref(elev, rgb_to_colorref(0x000000), 0.10);
+        p.window_bg = base;
+        p.titlebar_bg = base;
+        p.tab_strip_bg = base;
+        p.tab_inactive_bg = base;
+        p.tab_active_bg = elev;
+        p.toolbar_bg = elev;
+        p.tab_hover_bg = hover;
+        p.hover_bg = hover;
+        p.pressed_bg = pressed;
+        p.omnibox_bg = hover;
+        p.input_bg = elev;
+        p.menu_bg = elev;
+        p.card_bg = elev;
+        p.dialog_bg = elev;
+        p.surface_elevated = elev;
+        p.surface_subtle = base;
+        p.page_bg = base;
+        p.omnibox_border = bdr;
+        p.input_border = bdr;
+        p.menu_border = bdr;
+        p.border = bdr;
+        p.border_subtle = bdr;
+        p.ntp_bg_top = base;
+        p.ntp_bg_bottom = elev;
+        p
     }
 
     fn tinted_dark(base_rgb: u32, elev_rgb: u32, border_rgb: u32, accent_rgb: u32) -> Self {
@@ -729,5 +894,60 @@ mod tests {
         let light = ThemePalette::from_dark_flag(false, 0x2563EB);
         assert_ne!(dark.toolbar_bg, light.toolbar_bg);
         assert_eq!(dark.accent, light.accent);
+    }
+
+    #[test]
+    fn all_twelve_presets_and_precedence_resolve_cleanly() {
+        for preset in VeloceThemePreset::ALL {
+            let pal = ThemePalette::from_preset(preset);
+            assert_eq!(pal.is_dark, preset.is_dark());
+            assert_ne!(pal.window_bg, pal.text_primary);
+        }
+
+        let ct = CustomTheme {
+            id: "c1".into(),
+            name: "Studio Gold".into(),
+            is_dark: true,
+            window_bg_rgb: 0x18181B,
+            toolbar_bg_rgb: 0x242429,
+            accent_rgb: 0xD4AF37,
+        };
+        let json = ct.export_json().unwrap();
+        let parsed = CustomTheme::validate_json(&json).unwrap();
+        assert_eq!(parsed, ct);
+
+        // Precedence: Private > CustomTheme > ThemePreset > ThemeMode
+        let priv_pal = ThemeManager::resolve_for_settings(
+            ThemeMode::Light,
+            LightThemeVariant::Porcelain,
+            Some(VeloceThemePreset::Porcelain),
+            Some("c1"),
+            std::slice::from_ref(&ct),
+            0x2563EB,
+            true,
+        );
+        assert!(priv_pal.is_private);
+
+        let custom_pal = ThemeManager::resolve_for_settings(
+            ThemeMode::Light,
+            LightThemeVariant::Porcelain,
+            Some(VeloceThemePreset::Porcelain),
+            Some("c1"),
+            &[ct],
+            0x2563EB,
+            false,
+        );
+        assert_eq!(custom_pal.accent, rgb_to_colorref(0xD4AF37));
+
+        let preset_pal = ThemeManager::resolve_for_settings(
+            ThemeMode::Light,
+            LightThemeVariant::Porcelain,
+            Some(VeloceThemePreset::MidnightSapphire),
+            None,
+            &[],
+            0,
+            false,
+        );
+        assert!(preset_pal.is_dark);
     }
 }

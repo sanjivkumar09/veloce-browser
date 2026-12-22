@@ -442,11 +442,15 @@ impl ChromeLayout {
             right: layout.forward_rect.right + gap + btn_w,
             bottom: btn_top + btn_h,
         };
-        layout.home_rect = RECT {
-            left: layout.reload_rect.right + gap,
-            top: btn_top,
-            right: layout.reload_rect.right + gap + btn_w,
-            bottom: btn_top + btn_h,
+        layout.home_rect = if settings.show_home_btn {
+            RECT {
+                left: layout.reload_rect.right + gap,
+                top: btn_top,
+                right: layout.reload_rect.right + gap + btn_w,
+                bottom: btn_top + btn_h,
+            }
+        } else {
+            RECT::default()
         };
 
         // Right-side customizable buttons
@@ -501,7 +505,12 @@ impl ChromeLayout {
         layout.downloads_rect = alloc_right_w(settings.show_downloads_btn, btn_w);
         layout.bookmark_rect = alloc_right_w(settings.show_bookmark_btn, btn_w);
 
-        let omni_left = layout.home_rect.right + scale_px(10, dpi);
+        let omni_anchor = if settings.show_home_btn {
+            layout.home_rect.right
+        } else {
+            layout.reload_rect.right
+        };
+        let omni_left = omni_anchor + scale_px(10, dpi);
         let omni_right = (rx - scale_px(8, dpi)).max(omni_left + scale_px(80, dpi));
         layout.omnibox_outer_rect = RECT {
             left: omni_left,
@@ -2100,18 +2109,27 @@ pub unsafe fn paint_chrome_d2d(
         ChromeHit::ReloadOrStop,
         None,
     );
-    draw_tb_icon(
-        layout.home_rect,
-        VectorIcon::Home,
-        true,
-        ChromeHit::Home,
-        None,
-    );
+    if settings.show_home_btn && layout.home_rect.right > layout.home_rect.left {
+        draw_tb_icon(
+            layout.home_rect,
+            VectorIcon::Home,
+            true,
+            ChromeHit::Home,
+            None,
+        );
+    }
 
-    // 7. Capsule omnibox with restrained focus border
+    // 7. Omnibox with selectable shape and restrained focus border
     let focus_t = motion.omnibox_focus_t.value_at(now);
     let omni_border = lerp_colorref(palette.omnibox_border, palette.focus_ring, focus_t * 0.75);
-    let omni_r = ((layout.omnibox_outer_rect.bottom - layout.omnibox_outer_rect.top) as f32) * 0.5;
+    let omni_r = match settings.omnibox_style {
+        crate::core::settings::OmniboxStylePreset::Capsule => {
+            ((layout.omnibox_outer_rect.bottom - layout.omnibox_outer_rect.top) as f32) * 0.5
+        }
+        crate::core::settings::OmniboxStylePreset::Rounded => 10.0 * dpi_s,
+        crate::core::settings::OmniboxStylePreset::Classic => 6.0 * dpi_s,
+        crate::core::settings::OmniboxStylePreset::Compact => 4.0 * dpi_s,
+    };
     d2d.fill_rounded_rect(layout.omnibox_outer_rect, omni_r, palette.omnibox_bg, 1.0);
     d2d.stroke_rounded_rect(
         layout.omnibox_outer_rect,

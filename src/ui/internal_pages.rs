@@ -777,62 +777,113 @@ unsafe fn paint_settings_page(
 
     match active_cat {
         SettingsCategory::Appearance => {
-            section_hdr(d2d, &mut y, "Theme");
-            // Theme preview cards
-            let card_w = ((content_w - scale_px(24, dpi)) / 3).max(scale_px(110, dpi));
-            let card_h = scale_px(76, dpi);
-            if y + card_h > main_r.top && y < main_r.bottom {
+            section_hdr(d2d, &mut y, "Live Browser Preview & Color Mode");
+            let live_h = scale_px(96, dpi);
+            if y + live_h > main_r.top && y < main_r.bottom {
+                crate::ui::customization_studio::draw_mini_browser_preview(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + content_w.min(scale_px(320, dpi)),
+                        bottom: y + live_h,
+                    },
+                    palette,
+                    palette,
+                    "Current Active Appearance",
+                    true,
+                    dpi,
+                    dpi_s,
+                    hit_rects,
+                    InternalHitAction::SelectSettingsCat(SettingsCategory::Appearance),
+                );
+            }
+            y += live_h + scale_px(14, dpi);
+
+            let card_w = ((content_w - scale_px(24, dpi)) / 3).max(scale_px(100, dpi));
+            let seg_h = scale_px(34, dpi);
+            if y + seg_h > main_r.top && y < main_r.bottom {
                 for (i, mode) in ThemeMode::ALL.iter().enumerate() {
                     let cx = left + i as i32 * (card_w + scale_px(12, dpi));
-                    let cr = RECT {
-                        left: cx,
-                        top: y,
-                        right: cx + card_w,
-                        bottom: y + card_h,
-                    };
-                    let active = settings.theme_mode == *mode;
-                    let preview_bg = match mode {
-                        ThemeMode::Light => rgb_to_colorref(0xF7F6F2),
-                        ThemeMode::Dark => rgb_to_colorref(0x151516),
-                        ThemeMode::System => palette.card_bg,
-                    };
-                    let preview_fg = match mode {
-                        ThemeMode::Light => rgb_to_colorref(0x252525),
-                        ThemeMode::Dark => rgb_to_colorref(0xF3F2EF),
-                        ThemeMode::System => palette.text_primary,
-                    };
-                    d2d.fill_rounded_rect(cr, 10.0 * dpi_s, preview_bg, 1.0);
-                    d2d.stroke_rounded_rect(
-                        cr,
-                        10.0 * dpi_s,
-                        if active {
-                            palette.accent
-                        } else {
-                            palette.border
+                    draw_pill_btn(
+                        d2d,
+                        RECT {
+                            left: cx,
+                            top: y,
+                            right: cx + card_w,
+                            bottom: y + seg_h,
                         },
-                        1.0,
-                        if active { 2.0 } else { 1.0 },
-                    );
-                    d2d.draw_text_scaled(
                         mode.label(),
-                        cr,
-                        preview_fg,
-                        1.0,
-                        if active {
-                            TextStyle::BodySemiBold
-                        } else {
-                            TextStyle::Body
-                        },
-                        TextAlign::Center,
+                        settings.theme_mode == *mode && settings.theme_preset.is_none(),
+                        false,
                         dpi_s,
-                    );
-                    hit_rects.push((
-                        cr,
+                        palette,
+                        hit_rects,
                         InternalHitAction::Settings(SettingsCmd::SetTheme(*mode)),
-                    ));
+                    );
                 }
             }
-            y += card_h + scale_px(14, dpi);
+            y += seg_h + scale_px(18, dpi);
+
+            section_hdr(d2d, &mut y, "Theme Gallery (12 Curated Themes)");
+            let cols = if content_w >= scale_px(640, dpi) {
+                4
+            } else {
+                3
+            };
+            let gap = scale_px(12, dpi);
+            let gal_w = ((content_w - gap * (cols - 1)) / cols).max(scale_px(120, dpi));
+            let gal_h = scale_px(82, dpi);
+            let rows = (crate::core::theme::VeloceThemePreset::ALL.len() as i32 + cols - 1) / cols;
+            for (i, preset) in crate::core::theme::VeloceThemePreset::ALL
+                .iter()
+                .enumerate()
+            {
+                let c = (i as i32) % cols;
+                let r = (i as i32) / cols;
+                let gx = left + c * (gal_w + gap);
+                let gy = y + r * (gal_h + gap);
+                if gy + gal_h > main_r.top && gy < main_r.bottom {
+                    let preview_pal = ThemePalette::from_preset(*preset);
+                    crate::ui::customization_studio::draw_mini_browser_preview(
+                        d2d,
+                        RECT {
+                            left: gx,
+                            top: gy,
+                            right: gx + gal_w,
+                            bottom: gy + gal_h,
+                        },
+                        &preview_pal,
+                        palette,
+                        preset.label(),
+                        settings.theme_preset == Some(*preset),
+                        dpi,
+                        dpi_s,
+                        hit_rects,
+                        InternalHitAction::Settings(SettingsCmd::SelectThemePreset(*preset)),
+                    );
+                }
+            }
+            y += rows * (gal_h + gap) + scale_px(6, dpi);
+            if y + scale_px(32, dpi) > main_r.top && y < main_r.bottom {
+                draw_pill_btn(
+                    d2d,
+                    RECT {
+                        left,
+                        top: y,
+                        right: left + scale_px(210, dpi),
+                        bottom: y + scale_px(30, dpi),
+                    },
+                    "Save Current as Custom Theme...",
+                    false,
+                    false,
+                    dpi_s,
+                    palette,
+                    hit_rects,
+                    InternalHitAction::Settings(SettingsCmd::SaveCustomTheme),
+                );
+            }
+            y += scale_px(42, dpi);
 
             section_hdr(d2d, &mut y, "Light Theme Style");
             let lv_h = scale_px(30, dpi);

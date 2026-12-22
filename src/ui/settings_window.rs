@@ -124,6 +124,8 @@ pub enum SettingsCmd {
     OpenImportWizard,
     OpenProfilesPage,
     ToggleOnlineSuggestions,
+    SelectThemePreset(crate::core::theme::VeloceThemePreset),
+    SaveCustomTheme,
     CheckForUpdates,
 }
 

@@ -6,8 +6,8 @@ use crate::core::resource_manager::PerformanceProfile;
 use crate::core::shield::ShieldConfig;
 use crate::core::shortcuts::ShortcutMap;
 use crate::core::theme::{
-    BackdropStyle, LightThemeVariant, MotionIntensity, NewTabStyle, ThemeMode, UiDensity,
-    VeloceThemePreset, ACCENT_PRESETS,
+    BackdropStyle, CustomTheme, LightThemeVariant, MotionIntensity, NewTabStyle, ThemeMode,
+    UiDensity, VeloceThemePreset, ACCENT_PRESETS,
 };
 
 pub const SETTINGS_SCHEMA_VERSION: u32 = 3;
@@ -143,6 +143,46 @@ pub const BUILTIN_WALLPAPERS: [(&str, &str); 6] = [
     ("builtin:dusk", "Dusk"),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperFit {
+    #[default]
+    Fill,
+    Fit,
+    Stretch,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NtpLayoutPreset {
+    #[default]
+    Signature,
+    Minimal,
+    Classic,
+    Focus,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniboxStylePreset {
+    #[default]
+    Capsule,
+    Rounded,
+    Classic,
+    Compact,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShortcutShape {
+    #[default]
+    Circle,
+    RoundedSquare,
+    Minimal,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewTabConfig {
@@ -233,6 +273,40 @@ pub struct BrowserSettings {
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub online_search_suggestions: bool,
+    #[serde(default)]
+    pub custom_theme_id: Option<String>,
+    #[serde(default)]
+    pub custom_themes: Vec<CustomTheme>,
+    #[serde(default)]
+    pub favorite_themes: Vec<VeloceThemePreset>,
+    #[serde(default)]
+    pub recent_accents: Vec<u32>,
+    #[serde(default)]
+    pub wallpaper_brightness: i8,
+    #[serde(default)]
+    pub wallpaper_contrast: i8,
+    #[serde(default)]
+    pub wallpaper_saturation: i8,
+    #[serde(default)]
+    pub wallpaper_fit: WallpaperFit,
+    #[serde(default)]
+    pub ntp_layout: NtpLayoutPreset,
+    #[serde(default)]
+    pub omnibox_style: OmniboxStylePreset,
+    #[serde(default)]
+    pub shortcut_shape: ShortcutShape,
+    #[serde(default = "default_shortcut_size")]
+    pub shortcut_size_dp: i32,
+    #[serde(default)]
+    pub clock_24h: bool,
+    #[serde(default = "default_true")]
+    pub show_home_btn: bool,
+    #[serde(default)]
+    pub show_greeting: bool,
+}
+
+fn default_shortcut_size() -> i32 {
+    44
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -318,6 +392,21 @@ impl Default for BrowserSettings {
             userscripts: Vec::new(),
             onboarding_completed: false,
             online_search_suggestions: true,
+            custom_theme_id: None,
+            custom_themes: Vec::new(),
+            favorite_themes: Vec::new(),
+            recent_accents: Vec::new(),
+            wallpaper_brightness: 0,
+            wallpaper_contrast: 0,
+            wallpaper_saturation: 0,
+            wallpaper_fit: WallpaperFit::Fill,
+            ntp_layout: NtpLayoutPreset::Signature,
+            omnibox_style: OmniboxStylePreset::Capsule,
+            shortcut_shape: ShortcutShape::Circle,
+            shortcut_size_dp: 44,
+            clock_24h: false,
+            show_home_btn: true,
+            show_greeting: false,
         }
     }
 }

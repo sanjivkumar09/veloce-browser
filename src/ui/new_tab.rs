@@ -1,4 +1,9 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+
+static NTP_BG_COLOR: AtomicU32 = AtomicU32::new(0x002B_2B2E);
+static NTP_TEXT_COLOR: AtomicU32 = AtomicU32::new(0x00F2_F6F8);
+static NTP_MUTED_COLOR: AtomicU32 = AtomicU32::new(0x009D_A1A6);
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -331,9 +336,17 @@ impl NtpSearchInput {
             last_rect: None,
             last_visible: None,
         };
-        s.update_theme(0x002A_2523);
+        s.update_theme(NTP_BG_COLOR.load(Ordering::Relaxed));
         s.set_placeholder("Search the web or enter address...");
         Ok(s)
+    }
+
+    pub unsafe fn sync_palette(&mut self, palette: &ThemePalette) {
+        NTP_BG_COLOR.store(palette.input_bg, Ordering::Relaxed);
+        NTP_TEXT_COLOR.store(palette.text_primary, Ordering::Relaxed);
+        NTP_MUTED_COLOR.store(palette.text_muted, Ordering::Relaxed);
+        self.update_theme(palette.input_bg);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(self.hwnd, None, true);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -397,8 +410,14 @@ impl NtpSearchInput {
     }
 
     pub unsafe fn handle_ctlcolor(&self, hdc: HDC) -> LRESULT {
-        SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00F2_F6F8));
-        SetBkColor(hdc, windows::Win32::Foundation::COLORREF(0x002A_2523));
+        SetTextColor(
+            hdc,
+            windows::Win32::Foundation::COLORREF(NTP_TEXT_COLOR.load(Ordering::Relaxed)),
+        );
+        SetBkColor(
+            hdc,
+            windows::Win32::Foundation::COLORREF(NTP_BG_COLOR.load(Ordering::Relaxed)),
+        );
         if let Some(b) = self.bg_brush {
             LRESULT(b.0 as isize)
         } else {
@@ -505,7 +524,9 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
                 if !hdc.is_invalid() {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let fill = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x002A_2523));
+                    let fill = CreateSolidBrush(windows::Win32::Foundation::COLORREF(
+                        NTP_BG_COLOR.load(Ordering::Relaxed),
+                    ));
                     let _ = FillRect(hdc, &rc, fill);
                     let _ = DeleteObject(fill);
                     let font = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
@@ -519,7 +540,12 @@ unsafe extern "system" fn ntp_edit_subclass_proc(
                     };
                     rc.left += 2;
                     SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x009D_A1A6));
+                    SetTextColor(
+                        hdc,
+                        windows::Win32::Foundation::COLORREF(
+                            NTP_MUTED_COLOR.load(Ordering::Relaxed),
+                        ),
+                    );
                     let mut text: Vec<u16> = "Search the web or enter address..."
                         .encode_utf16()
                         .collect();
@@ -1372,14 +1398,16 @@ pub unsafe fn paint_new_tab_d2d(
         cfg.background_rgb
             .filter(|_| !is_private)
             .map(rgb_to_colorref)
-            .unwrap_or_else(|| rgb_to_colorref(0x151516)),
+            .unwrap_or(palette.window_bg),
         1.0,
     );
 
+    let mut has_wallpaper = false;
     if !is_private {
         if let Some((key, bgra, bw, bh)) =
             wallpapers.get_or_load_bgra_with_blur(cfg.wallpaper_path.as_deref(), cfg.wallpaper_blur)
         {
+            has_wallpaper = true;
             draw_cover_wallpaper(d2d, key, bgra, bw, bh, layout.area);
             if tight {
                 d2d.fill_rect(layout.area, rgb_to_colorref(0x0D0D0F), 0.48);
@@ -1412,9 +1440,17 @@ pub unsafe fn paint_new_tab_d2d(
         0.0,
     );
 
-    let ivory = rgb_to_colorref(0xF8F6F2);
-    let muted = rgb_to_colorref(0xB8B5AE);
-    let champagne = rgb_to_colorref(0xEED7B7);
+    let ivory = if has_wallpaper {
+        rgb_to_colorref(0xF8F6F2)
+    } else {
+        palette.text_primary
+    };
+    let muted = if has_wallpaper {
+        rgb_to_colorref(0xB8B5AE)
+    } else {
+        palette.text_muted
+    };
+    let champagne = palette.accent;
 
     // 2. Upper-left Clock & Date
     let (wm_alpha, wm_dy) = layout::intro(layout::Part::Wordmark, elapsed_ms, animate);
@@ -1486,16 +1522,16 @@ pub unsafe fn paint_new_tab_d2d(
         bottom: layout.search_box.bottom + s_dy,
     };
     let sb_rad = (sb.bottom - sb.top) as f32 * 0.5;
-    d2d.fill_rounded_rect(sb, sb_rad, rgb_to_colorref(0x23252A), sb_alpha);
+    d2d.fill_rounded_rect(sb, sb_rad, palette.input_bg, sb_alpha);
     d2d.stroke_rounded_rect(
         sb,
         sb_rad,
         if search_focused {
             champagne
         } else {
-            rgb_to_colorref(0xFFFFFF)
+            palette.input_border
         },
-        if search_focused { 0.85 } else { 0.21 } * sb_alpha,
+        if search_focused { 0.85 } else { 0.55 } * sb_alpha,
         if search_focused { 1.5 } else { 1.0 },
     );
     let g_sz = scale_px((22.0 * layout.spec_scale) as i32, dpi);
@@ -1524,7 +1560,7 @@ pub unsafe fn paint_new_tab_d2d(
     d2d.draw_icon(
         VectorIcon::ArrowRight,
         go,
-        rgb_to_colorref(0x19191B),
+        palette.accent_text,
         sb_alpha,
         dpi_s * layout.spec_scale,
     );
