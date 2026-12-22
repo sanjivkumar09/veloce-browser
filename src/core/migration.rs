@@ -1163,6 +1163,7 @@ where
                         name: dest_name.clone(),
                         icon: src.avatar_icon.clone(),
                         color_rgb: src.color_rgb,
+                        source_key: Some(format!("{}:{}", src.browser.short_tag(), src.dir_name)),
                     });
                 }
                 registry.save(&req.profiles_root);

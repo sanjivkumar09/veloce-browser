@@ -12,6 +12,7 @@ pub mod new_tab;
 pub mod omnibox;
 pub mod omnibox_popup;
 pub mod palette_window;
+pub mod profile_popup;
 pub mod settings_window;
 pub mod shield_panel;
 pub mod task_manager;

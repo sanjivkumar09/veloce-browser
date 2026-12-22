@@ -309,6 +309,44 @@ fn default_shortcut_size() -> i32 {
     44
 }
 
+impl BrowserSettings {
+    /// Reset all appearance preferences to defaults while preserving user-created
+    /// custom themes, homepage shortcuts, and hidden-frequent entries.
+    pub fn reset_appearance_preserving_user_data(&mut self) {
+        let def = Self::default();
+        let saved_custom_themes = std::mem::take(&mut self.custom_themes);
+        let saved_shortcuts = std::mem::take(&mut self.new_tab.shortcuts);
+        let saved_hidden = std::mem::take(&mut self.new_tab.hidden_frequent);
+
+        self.theme_mode = def.theme_mode;
+        self.theme_preset = def.theme_preset;
+        self.custom_theme_id = None;
+        self.light_variant = def.light_variant;
+        self.accent_rgb = def.accent_rgb;
+        self.density = def.density;
+        self.motion_intensity = def.motion_intensity;
+        self.backdrop_style = def.backdrop_style;
+        self.tab_layout = def.tab_layout;
+        self.tab_shape = def.tab_shape;
+        self.omnibox_style = def.omnibox_style;
+        self.ntp_layout = def.ntp_layout;
+        self.shortcut_shape = def.shortcut_shape;
+        self.shortcut_size_dp = def.shortcut_size_dp;
+        self.wallpaper_brightness = def.wallpaper_brightness;
+        self.wallpaper_contrast = def.wallpaper_contrast;
+        self.wallpaper_saturation = def.wallpaper_saturation;
+        self.wallpaper_fit = def.wallpaper_fit;
+        self.clock_24h = def.clock_24h;
+        self.show_greeting = def.show_greeting;
+        self.show_home_btn = def.show_home_btn;
+        self.show_bookmarks_bar = def.show_bookmarks_bar;
+        self.new_tab = def.new_tab;
+        self.custom_themes = saved_custom_themes;
+        self.new_tab.shortcuts = saved_shortcuts;
+        self.new_tab.hidden_frequent = saved_hidden;
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserScript {
     pub name: String,
@@ -534,5 +572,43 @@ mod tests {
         assert!(sub.matches_url("https://gist.github.com/test"));
         assert!(sub.matches_url("https://github.com/"));
         assert!(!sub.matches_url("https://example.com/github.com"));
+    }
+
+    #[test]
+    fn reset_appearance_preserves_custom_themes_and_shortcuts() {
+        let mut s = BrowserSettings {
+            theme_preset: Some(VeloceThemePreset::Rosewood),
+            custom_theme_id: Some("ct-1".to_string()),
+            ntp_layout: NtpLayoutPreset::Focus,
+            shortcut_shape: ShortcutShape::RoundedSquare,
+            wallpaper_brightness: 15,
+            show_greeting: true,
+            ..Default::default()
+        };
+        s.custom_themes.push(CustomTheme {
+            id: "ct-1".to_string(),
+            name: "My Theme".to_string(),
+            is_dark: true,
+            accent_rgb: 0xAABBCC,
+            window_bg_rgb: 0x101014,
+            toolbar_bg_rgb: 0x18181E,
+        });
+        s.new_tab.shortcuts.push(NewTabShortcut {
+            id: 1,
+            title: "Example".to_string(),
+            url: "https://example.com".to_string(),
+        });
+
+        s.reset_appearance_preserving_user_data();
+
+        let def = BrowserSettings::default();
+        assert_eq!(s.theme_preset, def.theme_preset);
+        assert_eq!(s.custom_theme_id, None);
+        assert_eq!(s.ntp_layout, def.ntp_layout);
+        assert_eq!(s.shortcut_shape, def.shortcut_shape);
+        assert_eq!(s.wallpaper_brightness, 0);
+        assert!(!s.show_greeting);
+        assert_eq!(s.custom_themes.len(), 1);
+        assert_eq!(s.new_tab.shortcuts.len(), 1);
     }
 }

@@ -94,10 +94,44 @@ pub enum ProfileAction {
     ImportFromBrowser(ExternalBrowser),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeGalleryFilter {
+    #[default]
+    All,
+    Light,
+    Dark,
+    Favorites,
+    MyThemes,
+}
+
+impl ThemeGalleryFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Light,
+        Self::Dark,
+        Self::Favorites,
+        Self::MyThemes,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::Favorites => "Favorites",
+            Self::MyThemes => "My Themes",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum InternalHitAction {
     SelectSettingsCat(SettingsCategory),
     Settings(SettingsCmd),
+    SetGalleryFilter(ThemeGalleryFilter),
+    ToggleFavoriteTheme(crate::core::theme::VeloceThemePreset),
+    ApplyCustomTheme(String),
+    DeleteCustomTheme(String),
     SelectLibraryTab(ManagerTab),
     SelectBookmarkFolder(Option<i64>),
     ToggleBookmarkSort,
@@ -123,6 +157,7 @@ pub enum InternalHitAction {
 pub struct InternalPageState {
     pub settings_cat: SettingsCategory,
     pub settings_search: String,
+    pub gallery_filter: ThemeGalleryFilter,
     pub clear_selection: crate::core::browsing_data::BrowsingDataSelection,
     pub clearing: bool,
     pub settings_scroll: i32,
@@ -146,6 +181,7 @@ pub struct InternalPageState {
     pub perf_snapshot: Option<crate::ui::task_manager::TaskManagerSnapshot>,
     pub hit_rects: Vec<(RECT, InternalHitAction)>,
     pub search_box_rect: RECT,
+    pub viewport_rect: RECT,
 }
 
 impl InternalPageState {
@@ -183,8 +219,10 @@ pub unsafe fn paint_internal_page_d2d(
 ) {
     st.hit_rects.clear();
     st.search_box_rect = RECT::default();
+    st.viewport_rect = area;
     let dpi_s = (dpi as f32 / 96.0).max(1.0);
 
+    d2d.push_clip(area);
     d2d.fill_rect(area, palette.page_bg, 1.0);
 
     let sidebar_w = scale_px(230, dpi).min((area.right - area.left) / 3);
@@ -244,6 +282,15 @@ pub unsafe fn paint_internal_page_d2d(
             paint_performance_page(d2d, main_r, dpi, dpi_s, palette, settings, st);
         }
     }
+    for (r, _) in &mut st.hit_rects {
+        r.left = r.left.max(area.left);
+        r.top = r.top.max(area.top);
+        r.right = r.right.min(area.right);
+        r.bottom = r.bottom.min(area.bottom);
+    }
+    st.hit_rects
+        .retain(|(r, _)| r.right > r.left && r.bottom > r.top);
+    d2d.pop_clip();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,6 +443,9 @@ unsafe fn paint_performance_page(
 }
 
 pub fn hit_test_internal_page(st: &InternalPageState, x: i32, y: i32) -> Option<InternalHitAction> {
+    if !pt_in_rect(st.viewport_rect, x, y) {
+        return None;
+    }
     if pt_in_rect(st.search_box_rect, x, y) {
         return Some(InternalHitAction::FocusSearch);
     }
@@ -734,6 +784,7 @@ unsafe fn paint_settings_page(
     let left = main_r.left + (avail_w - content_w) / 2;
     let right = left + content_w;
     let mut y = main_r.top + scale_px(24, dpi) - st.settings_scroll.max(0);
+    d2d.push_clip(main_r);
 
     let cat_title = if st.settings_cat == SettingsCategory::About {
         format!("About {}", BRANDING.full_name)
@@ -826,45 +877,244 @@ unsafe fn paint_settings_page(
             y += seg_h + scale_px(18, dpi);
 
             section_hdr(d2d, &mut y, "Theme Gallery (12 Curated Themes)");
-            let cols = if content_w >= scale_px(640, dpi) {
-                4
-            } else {
-                3
-            };
-            let gap = scale_px(12, dpi);
-            let gal_w = ((content_w - gap * (cols - 1)) / cols).max(scale_px(120, dpi));
-            let gal_h = scale_px(82, dpi);
-            let rows = (crate::core::theme::VeloceThemePreset::ALL.len() as i32 + cols - 1) / cols;
-            for (i, preset) in crate::core::theme::VeloceThemePreset::ALL
-                .iter()
-                .enumerate()
-            {
-                let c = (i as i32) % cols;
-                let r = (i as i32) / cols;
-                let gx = left + c * (gal_w + gap);
-                let gy = y + r * (gal_h + gap);
-                if gy + gal_h > main_r.top && gy < main_r.bottom {
-                    let preview_pal = ThemePalette::from_preset(*preset);
-                    crate::ui::customization_studio::draw_mini_browser_preview(
+            section_hdr(d2d, &mut y, "Theme Gallery");
+            let mut fx = left;
+            let f_h = scale_px(28, dpi);
+            let f_gap = scale_px(8, dpi);
+            for f in ThemeGalleryFilter::ALL {
+                let lbl = f.label();
+                let fw = ((lbl.chars().count() as i32 * scale_px(8, dpi)) + scale_px(26, dpi))
+                    .clamp(scale_px(64, dpi), content_w);
+                if fx > left && fx + fw > right {
+                    fx = left;
+                    y += f_h + scale_px(8, dpi);
+                }
+                let fr = RECT {
+                    left: fx,
+                    top: y,
+                    right: (fx + fw).min(right),
+                    bottom: y + f_h,
+                };
+                if fr.bottom > main_r.top && fr.top < main_r.bottom {
+                    draw_pill_btn(
                         d2d,
-                        RECT {
-                            left: gx,
-                            top: gy,
-                            right: gx + gal_w,
-                            bottom: gy + gal_h,
-                        },
-                        &preview_pal,
-                        palette,
-                        preset.label(),
-                        settings.theme_preset == Some(*preset),
-                        dpi,
+                        fr,
+                        lbl,
+                        st.gallery_filter == f,
+                        false,
                         dpi_s,
+                        palette,
                         hit_rects,
-                        InternalHitAction::Settings(SettingsCmd::SelectThemePreset(*preset)),
+                        InternalHitAction::SetGalleryFilter(f),
                     );
                 }
+                fx += fw + f_gap;
             }
-            y += rows * (gal_h + gap) + scale_px(6, dpi);
+            y += f_h + scale_px(10, dpi);
+
+            if st.gallery_filter == ThemeGalleryFilter::MyThemes {
+                if settings.custom_themes.is_empty() {
+                    if y + scale_px(28, dpi) > main_r.top && y < main_r.bottom {
+                        d2d.draw_text_scaled(
+                            "No saved custom themes yet. Save your current look below.",
+                            RECT {
+                                left,
+                                top: y,
+                                right,
+                                bottom: y + scale_px(24, dpi),
+                            },
+                            palette.text_muted,
+                            1.0,
+                            TextStyle::Caption,
+                            TextAlign::Left,
+                            dpi_s,
+                        );
+                    }
+                    y += scale_px(32, dpi);
+                } else {
+                    for ct in &settings.custom_themes {
+                        let row_h = scale_px(40, dpi);
+                        if y + row_h > main_r.top && y < main_r.bottom {
+                            let is_active =
+                                settings.custom_theme_id.as_deref() == Some(ct.id.as_str());
+                            let card = RECT {
+                                left,
+                                top: y,
+                                right: (left + scale_px(420, dpi)).min(right),
+                                bottom: y + row_h,
+                            };
+                            d2d.fill_rounded_rect(card, 8.0 * dpi_s, palette.surface_subtle, 1.0);
+                            d2d.stroke_rounded_rect(
+                                card,
+                                8.0 * dpi_s,
+                                if is_active {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                },
+                                1.0,
+                                if is_active { 1.5 } else { 1.0 },
+                            );
+                            d2d.fill_rounded_rect(
+                                RECT {
+                                    left: card.left + scale_px(10, dpi),
+                                    top: card.top + scale_px(10, dpi),
+                                    right: card.left + scale_px(30, dpi),
+                                    bottom: card.top + scale_px(30, dpi),
+                                },
+                                10.0 * dpi_s,
+                                rgb_to_colorref(ct.accent_rgb),
+                                1.0,
+                            );
+                            d2d.draw_text_scaled(
+                                &ct.name,
+                                RECT {
+                                    left: card.left + scale_px(40, dpi),
+                                    top: card.top,
+                                    right: card.right - scale_px(140, dpi),
+                                    bottom: card.bottom,
+                                },
+                                palette.text_primary,
+                                1.0,
+                                TextStyle::Body,
+                                TextAlign::Left,
+                                dpi_s,
+                            );
+                            draw_pill_btn(
+                                d2d,
+                                RECT {
+                                    left: card.right - scale_px(136, dpi),
+                                    top: card.top + scale_px(6, dpi),
+                                    right: card.right - scale_px(72, dpi),
+                                    bottom: card.bottom - scale_px(6, dpi),
+                                },
+                                if is_active { "Active" } else { "Apply" },
+                                is_active,
+                                false,
+                                dpi_s,
+                                palette,
+                                hit_rects,
+                                InternalHitAction::ApplyCustomTheme(ct.id.clone()),
+                            );
+                            draw_pill_btn(
+                                d2d,
+                                RECT {
+                                    left: card.right - scale_px(66, dpi),
+                                    top: card.top + scale_px(6, dpi),
+                                    right: card.right - scale_px(8, dpi),
+                                    bottom: card.bottom - scale_px(6, dpi),
+                                },
+                                "Delete",
+                                false,
+                                false,
+                                dpi_s,
+                                palette,
+                                hit_rects,
+                                InternalHitAction::DeleteCustomTheme(ct.id.clone()),
+                            );
+                        }
+                        y += row_h + scale_px(8, dpi);
+                    }
+                }
+            } else {
+                let filtered_presets: Vec<crate::core::theme::VeloceThemePreset> =
+                    crate::core::theme::VeloceThemePreset::ALL
+                        .iter()
+                        .copied()
+                        .filter(|p| {
+                            let is_dark = ThemePalette::from_preset(*p).is_dark;
+                            match st.gallery_filter {
+                                ThemeGalleryFilter::All => true,
+                                ThemeGalleryFilter::Light => !is_dark,
+                                ThemeGalleryFilter::Dark => is_dark,
+                                ThemeGalleryFilter::Favorites => {
+                                    settings.favorite_themes.contains(p)
+                                }
+                                ThemeGalleryFilter::MyThemes => false,
+                            }
+                        })
+                        .collect();
+                if filtered_presets.is_empty() {
+                    if y + scale_px(28, dpi) > main_r.top && y < main_r.bottom {
+                        d2d.draw_text_scaled(
+                            "No themes match this filter yet.",
+                            RECT {
+                                left,
+                                top: y,
+                                right,
+                                bottom: y + scale_px(24, dpi),
+                            },
+                            palette.text_muted,
+                            1.0,
+                            TextStyle::Caption,
+                            TextAlign::Left,
+                            dpi_s,
+                        );
+                    }
+                    y += scale_px(32, dpi);
+                } else {
+                    let cols = if content_w >= scale_px(640, dpi) {
+                        4
+                    } else {
+                        3
+                    };
+                    let gap = scale_px(12, dpi);
+                    let gal_w = ((content_w - gap * (cols - 1)) / cols).max(scale_px(120, dpi));
+                    let gal_h = scale_px(82, dpi);
+                    let rows = (filtered_presets.len() as i32 + cols - 1) / cols;
+                    for (i, preset) in filtered_presets.iter().enumerate() {
+                        let c = (i as i32) % cols;
+                        let r = (i as i32) / cols;
+                        let gx = left + c * (gal_w + gap);
+                        let gy = y + r * (gal_h + gap);
+                        if gy + gal_h > main_r.top && gy < main_r.bottom {
+                            let preview_pal = ThemePalette::from_preset(*preset);
+                            crate::ui::customization_studio::draw_mini_browser_preview(
+                                d2d,
+                                RECT {
+                                    left: gx,
+                                    top: gy,
+                                    right: gx + gal_w,
+                                    bottom: gy + gal_h,
+                                },
+                                &preview_pal,
+                                palette,
+                                preset.label(),
+                                settings.theme_preset == Some(*preset),
+                                dpi,
+                                dpi_s,
+                                hit_rects,
+                                InternalHitAction::Settings(SettingsCmd::SelectThemePreset(
+                                    *preset,
+                                )),
+                            );
+                            let fav = settings.favorite_themes.contains(preset);
+                            let fav_r = RECT {
+                                left: gx + gal_w - scale_px(24, dpi),
+                                top: gy + scale_px(4, dpi),
+                                right: gx + gal_w - scale_px(4, dpi),
+                                bottom: gy + scale_px(22, dpi),
+                            };
+                            d2d.draw_text_scaled(
+                                if fav { "★" } else { "☆" },
+                                fav_r,
+                                if fav {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                },
+                                1.0,
+                                TextStyle::Caption,
+                                TextAlign::Center,
+                                dpi_s,
+                            );
+                            hit_rects
+                                .push((fav_r, InternalHitAction::ToggleFavoriteTheme(*preset)));
+                        }
+                    }
+                    y += rows * (gal_h + gap) + scale_px(6, dpi);
+                }
+            }
             if y + scale_px(32, dpi) > main_r.top && y < main_r.bottom {
                 draw_pill_btn(
                     d2d,
@@ -988,71 +1238,92 @@ unsafe fn paint_settings_page(
             }
             y += pill_h + scale_px(18, dpi);
 
-            section_hdr(d2d, &mut y, "Motion & Window Appearance");
-            if y + pill_h > main_r.top && y < main_r.bottom {
-                let mut px = left;
-                for m in MotionIntensity::ALL {
-                    draw_pill_btn(
-                        d2d,
-                        RECT {
+            let draw_wrapped_pills =
+                |d2d: &mut D2dRenderer,
+                 y: &mut i32,
+                 hit_rects: &mut Vec<(RECT, InternalHitAction)>,
+                 items: Vec<(&str, bool, InternalHitAction)>| {
+                    let mut px = left;
+                    let gap = scale_px(10, dpi);
+                    let row_h = pill_h;
+                    let mut row_used = false;
+                    for (lbl, active, act) in items {
+                        let bw = ((lbl.chars().count() as i32 * scale_px(8, dpi))
+                            + scale_px(28, dpi))
+                        .clamp(scale_px(88, dpi), content_w);
+                        if row_used && px + bw > right {
+                            px = left;
+                            *y += row_h + scale_px(8, dpi);
+                        }
+                        let pr = RECT {
                             left: px,
-                            top: y,
-                            right: px + pill_w,
-                            bottom: y + pill_h,
-                        },
-                        m.label(),
-                        settings.motion_intensity == m,
-                        false,
-                        dpi_s,
-                        palette,
-                        hit_rects,
-                        InternalHitAction::Settings(SettingsCmd::SetMotionIntensity(m)),
-                    );
-                    px += pill_w + scale_px(10, dpi);
-                }
-                for b in BackdropStyle::ALL {
-                    draw_pill_btn(
-                        d2d,
-                        RECT {
-                            left: px,
-                            top: y,
-                            right: px + pill_w,
-                            bottom: y + pill_h,
-                        },
-                        b.label(),
-                        settings.backdrop_style == b,
-                        false,
-                        dpi_s,
-                        palette,
-                        hit_rects,
-                        InternalHitAction::Settings(SettingsCmd::SetBackdropStyle(b)),
-                    );
-                    px += pill_w + scale_px(10, dpi);
-                }
-            }
-            if y + pill_h > main_r.top && y < main_r.bottom {
-                let mut px = left;
-                for shape in crate::core::settings::TabShape::ALL {
-                    draw_pill_btn(
-                        d2d,
-                        RECT {
-                            left: px,
-                            top: y,
-                            right: px + pill_w,
-                            bottom: y + pill_h,
-                        },
-                        shape.label(),
-                        settings.tab_shape == shape,
-                        false,
-                        dpi_s,
-                        palette,
-                        hit_rects,
-                        InternalHitAction::Settings(SettingsCmd::SetTabShape(shape)),
-                    );
-                    px += pill_w + scale_px(10, dpi);
-                }
-            }
-            y += pill_h + scale_px(18, dpi);
+                            top: *y,
+                            right: (px + bw).min(right),
+                            bottom: *y + row_h,
+                        };
+                        if pr.bottom > main_r.top && pr.top < main_r.bottom {
+                            draw_pill_btn(
+                                d2d, pr, lbl, active, false, dpi_s, palette, hit_rects, act,
+                            );
+                        }
+                        px += bw + gap;
+                        row_used = true;
+                    }
+                    if row_used {
+                        *y += row_h + scale_px(16, dpi);
+                    }
+                };
+
+            section_hdr(d2d, &mut y, "Tab Shape");
+            draw_wrapped_pills(
+                d2d,
+                &mut y,
+                hit_rects,
+                crate::core::settings::TabShape::ALL
+                    .iter()
+                    .map(|&shape| {
+                        (
+                            shape.label(),
+                            settings.tab_shape == shape,
+                            InternalHitAction::Settings(SettingsCmd::SetTabShape(shape)),
+                        )
+                    })
+                    .collect(),
+            );
+
+            section_hdr(d2d, &mut y, "Motion");
+            draw_wrapped_pills(
+                d2d,
+                &mut y,
+                hit_rects,
+                MotionIntensity::ALL
+                    .iter()
+                    .map(|&m| {
+                        (
+                            m.label(),
+                            settings.motion_intensity == m,
+                            InternalHitAction::Settings(SettingsCmd::SetMotionIntensity(m)),
+                        )
+                    })
+                    .collect(),
+            );
+
+            section_hdr(d2d, &mut y, "Window Backdrop");
+            draw_wrapped_pills(
+                d2d,
+                &mut y,
+                hit_rects,
+                BackdropStyle::ALL
+                    .iter()
+                    .map(|&b| {
+                        (
+                            b.label(),
+                            settings.backdrop_style == b,
+                            InternalHitAction::Settings(SettingsCmd::SetBackdropStyle(b)),
+                        )
+                    })
+                    .collect(),
+            );
 
             section_hdr(d2d, &mut y, "Toolbar & Bookmarks Bar");
             if y + pill_h > main_r.top && y < main_r.bottom {
@@ -1677,6 +1948,7 @@ unsafe fn paint_settings_page(
     let view_h = (main_r.bottom - main_r.top).max(1);
     let total_h = (content_end_unscrolled - main_r.top + scale_px(24, dpi)).max(view_h);
     st.settings_max_scroll = (total_h - view_h).max(0);
+    st.settings_scroll = st.settings_scroll.clamp(0, st.settings_max_scroll);
     draw_scrollbar_thumb(
         d2d,
         main_r,
@@ -1686,6 +1958,7 @@ unsafe fn paint_settings_page(
         dpi_s,
         palette,
     );
+    d2d.pop_clip();
 }
 
 unsafe fn draw_scrollbar_thumb(
@@ -4030,5 +4303,31 @@ mod shortcut_tests {
         assert!(validate_shortcut_inputs("", "https://example.com").is_err());
         assert!(validate_shortcut_inputs("Bad", "javascript:alert(1)").is_err());
         assert!(validate_shortcut_inputs("Query", "not a url").is_err());
+    }
+
+    #[test]
+    fn hit_test_respects_viewport_clipping() {
+        let mut st = super::InternalPageState {
+            viewport_rect: windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 100,
+                right: 1000,
+                bottom: 700,
+            },
+            ..Default::default()
+        };
+        st.hit_rects.push((
+            windows::Win32::Foundation::RECT {
+                left: 260,
+                top: 60,
+                right: 400,
+                bottom: 130,
+            },
+            super::InternalHitAction::PerfSuspendEligible,
+        ));
+        // Point inside the rect's original top (60..100), but above the content viewport (top=100)
+        assert!(super::hit_test_internal_page(&st, 300, 80).is_none());
+        // Point inside both the hit rect and the content viewport
+        assert!(super::hit_test_internal_page(&st, 300, 110).is_some());
     }
 }

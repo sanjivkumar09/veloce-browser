@@ -101,17 +101,25 @@ impl MigrationWizardState {
     pub fn set_discovered(
         &mut self,
         browsers: Vec<DiscoveredBrowser>,
-        _existing_profiles: &[ProfileInfo],
+        existing_profiles: &[ProfileInfo],
     ) {
         self.selected_browsers.clear();
         self.selected_profiles.clear();
         self.conflicts.clear();
         for (bi, b) in browsers.iter().enumerate() {
             self.selected_browsers.insert(b.browser);
-            for (pi, _p) in b.profiles.iter().enumerate() {
+            for (pi, p) in b.profiles.iter().enumerate() {
                 self.selected_profiles.insert((bi, pi));
-                self.conflicts
-                    .push(((bi, pi), ProfileConflictResolution::CreateNew));
+                let src_key = format!("{}:{}", b.browser.short_tag(), p.dir_name);
+                let res = if let Some(existing) = existing_profiles
+                    .iter()
+                    .find(|ep| ep.source_key.as_deref() == Some(src_key.as_str()))
+                {
+                    ProfileConflictResolution::MergeIntoExisting(existing.id.clone())
+                } else {
+                    ProfileConflictResolution::CreateNew
+                };
+                self.conflicts.push(((bi, pi), res));
             }
         }
         self.discovered = browsers;

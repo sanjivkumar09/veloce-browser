@@ -119,6 +119,7 @@ use crate::ui::omnibox_popup::{
     OmniboxPopup, OmniboxSuggestion, SuggestionKind, WM_APP_OMNIBOX_PICK,
 };
 use crate::ui::palette_window::{PaletteWindow, WM_APP_PALETTE_ACTION};
+use crate::ui::profile_popup::{ProfilePopupAction, ProfilePopupWindow, WM_APP_PROFILE_ACTION};
 use crate::ui::settings_window::{
     SettingsCategory, SettingsCmd, SettingsWindow, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_CMD,
 };
@@ -181,6 +182,7 @@ pub struct BrowserApp {
     omnibox: Omnibox,
     omnibox_popup: Option<OmniboxPopup>,
     palette_win: Option<PaletteWindow>,
+    profile_popup: Option<ProfilePopupWindow>,
     split_view: Option<SplitViewState>,
     omnibox_suggest_gen: u64,
     omnibox_online_cache: (String, Vec<String>),
@@ -799,18 +801,27 @@ impl BrowserApp {
         self.open_new_tab(url, false);
     }
 
+    fn active_ui_settings(&self) -> &crate::core::settings::BrowserSettings {
+        if self.studio.active {
+            &self.studio.draft
+        } else {
+            &self.settings.current
+        }
+    }
+
     unsafe fn relayout(&mut self) {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
+        let ui_settings = self.active_ui_settings().clone();
 
         self.chrome_layout = ChromeLayout::compute(
             w,
             h,
             self.dpi,
             &self.tabs,
-            &self.settings.current,
+            &ui_settings,
             &self.bookmarks_cache,
             self.tab_scroll_offset,
             self.fullscreen,
@@ -830,10 +841,11 @@ impl BrowserApp {
 
         let show_native_ntp = self.is_showing_native_new_tab();
         if show_native_ntp {
-            let l = NewTabLayout::compute(
+            let l = NewTabLayout::compute_with_settings(
                 web_bounds,
                 self.dpi,
-                &self.settings.current.new_tab,
+                &ui_settings.new_tab,
+                &ui_settings,
                 self.tabs.workspaces(),
                 &self.frequent_cache,
                 self.profile.is_private,
@@ -844,6 +856,7 @@ impl BrowserApp {
             let show_edit = !self.fullscreen
                 && !self.ntp_recent_open
                 && !self.ntp_customize_open
+                && !self.studio.active
                 && l.search_edit_rect.right > l.search_edit_rect.left;
             self.ntp_search.set_bounds(l.search_edit_rect, show_edit);
             self.new_tab_layout = Some(l);
@@ -1542,91 +1555,61 @@ impl BrowserApp {
         if self.profile.is_private {
             return;
         }
-        let Ok(hmenu) = CreatePopupMenu() else {
-            return;
-        };
-        let cur_label: Vec<u16> = format!("Current: {}", self.profile.name)
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let _ = AppendMenuW(
-            hmenu,
-            MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_DISABLED,
-            0,
-            windows::core::PCWSTR(cur_label.as_ptr()),
-        );
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-
-        let profiles = self.profile_registry.profiles.clone();
-        for (i, p) in profiles.iter().enumerate() {
-            let lbl = if p.id == self.profile.name {
-                format!("✓ {} {}", p.icon, p.name)
-            } else {
-                format!("   {} {}", p.icon, p.name)
-            };
-            let wide: Vec<u16> = lbl.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                5000 + i,
-                windows::core::PCWSTR(wide.as_ptr()),
-            );
+        if let Some(pp) = self.profile_popup.take() {
+            pp.close();
         }
-        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-        let _ = AppendMenuW(hmenu, MF_STRING, 4901, w!("Add Profile..."));
-        let _ = AppendMenuW(hmenu, MF_STRING, 4902, w!("Manage Profiles..."));
-        let _ = AppendMenuW(hmenu, MF_STRING, 4903, w!("Open Guest Window"));
-
         let mut pt = POINT {
-            x: self.chrome_layout.profile_rect.left,
-            y: self.chrome_layout.profile_rect.bottom,
+            x: self.chrome_layout.profile_rect.right,
+            y: self.chrome_layout.profile_rect.bottom + scale_px(4, self.dpi),
         };
         let _ = ClientToScreen(self.hwnd, &mut pt);
-        let cmd = TrackPopupMenu(
-            hmenu,
-            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        if let Ok(pp) = ProfilePopupWindow::open(
+            self.hwnd,
             pt.x,
             pt.y,
-            0,
-            self.hwnd,
-            None,
-        );
-        let _ = DestroyMenu(hmenu);
+            self.profile_registry.profiles.clone(),
+            self.profile.name.clone(),
+            self.palette,
+            self.dpi,
+        ) {
+            self.profile_popup = Some(pp);
+        }
+    }
 
-        match cmd.0 {
-            4901 => {
+    unsafe fn handle_profile_popup_action(&mut self, act: ProfilePopupAction) {
+        match act {
+            ProfilePopupAction::SwitchProfile(id) => {
+                if id != self.profile.name {
+                    self.spawn_browser_process(&["--profile", &id]);
+                }
+            }
+            ProfilePopupAction::EditCurrentProfile => self.open_internal_page("profiles"),
+            ProfilePopupAction::ImportBrowserData => self.start_import_wizard(),
+            ProfilePopupAction::OpenPrivateWindow => self.spawn_browser_process(&["--private"]),
+            ProfilePopupAction::OpenGuestWindow => self.spawn_browser_process(&["--guest"]),
+            ProfilePopupAction::CreateProfile => {
+                let profiles_len = self.profile_registry.profiles.len();
                 if let Some(name) = prompt_text_dialog(
                     self.hwnd,
                     "Add Profile",
                     "Profile name:",
-                    &format!("Profile {}", profiles.len() + 1),
+                    &format!("Profile {}", profiles_len + 1),
                     self.palette,
                     self.font,
                 ) {
                     let trimmed = name.trim();
                     if !trimmed.is_empty() {
-                        let idx = self.profile_registry.profiles.len();
                         let info = self.profile_registry.create(
                             trimmed.to_string(),
-                            PROFILE_ICONS[idx % PROFILE_ICONS.len()].to_string(),
-                            ACCENT_PRESETS[idx % ACCENT_PRESETS.len()].rgb,
+                            PROFILE_ICONS[profiles_len % PROFILE_ICONS.len()].to_string(),
+                            ACCENT_PRESETS[profiles_len % ACCENT_PRESETS.len()].rgb,
                         );
                         self.profile_registry.save(&self.profile.profiles_root);
                         self.spawn_browser_process(&["--profile", &info.id]);
                     }
                 }
             }
-            4902 => self.open_internal_page("profiles"),
-            4903 => self.spawn_browser_process(&["--guest"]),
-            id if id >= 5000 => {
-                let idx = (id - 5000) as usize;
-                if let Some(p) = profiles.get(idx) {
-                    if p.id != self.profile.name {
-                        self.spawn_browser_process(&["--profile", &p.id]);
-                    }
-                }
-            }
-            _ => {}
+            ProfilePopupAction::ManageAllProfiles => self.open_internal_page("profiles"),
         }
     }
 
@@ -2023,6 +2006,39 @@ impl BrowserApp {
                         Some(chosen.to_string_lossy().to_string());
                     self.apply_settings_change();
                 }
+            }
+            InternalHitAction::SetGalleryFilter(f) => {
+                self.internal_state.gallery_filter = f;
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            InternalHitAction::ToggleFavoriteTheme(preset) => {
+                if let Some(pos) = self
+                    .settings
+                    .current
+                    .favorite_themes
+                    .iter()
+                    .position(|p| *p == preset)
+                {
+                    self.settings.current.favorite_themes.remove(pos);
+                } else {
+                    self.settings.current.favorite_themes.push(preset);
+                }
+                self.settings.mark_dirty(now_ms());
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            InternalHitAction::ApplyCustomTheme(id) => {
+                self.settings.current.custom_theme_id = Some(id);
+                self.settings.current.theme_preset = None;
+                self.settings.mark_dirty(now_ms());
+                self.apply_settings_change();
+            }
+            InternalHitAction::DeleteCustomTheme(id) => {
+                self.settings.current.custom_themes.retain(|t| t.id != id);
+                if self.settings.current.custom_theme_id.as_deref() == Some(id.as_str()) {
+                    self.settings.current.custom_theme_id = None;
+                }
+                self.settings.mark_dirty(now_ms());
+                self.apply_settings_change();
             }
             InternalHitAction::ClearWallpaper => {
                 self.settings.current.new_tab.wallpaper_path = None;
@@ -2927,7 +2943,7 @@ impl BrowserApp {
                 return true;
             }
             if self.studio.active {
-                self.studio.cancel(&mut self.settings.current);
+                self.studio.cancel();
                 self.refresh_live_preview();
                 return true;
             }
@@ -3739,15 +3755,25 @@ impl BrowserApp {
     }
 
     unsafe fn refresh_live_preview(&mut self) {
+        let ui = self.active_ui_settings().clone();
         self.palette = ThemeManager::resolve_for_settings(
-            self.settings.current.theme_mode,
-            self.settings.current.light_variant,
-            self.settings.current.theme_preset,
-            self.settings.current.custom_theme_id.as_deref(),
-            &self.settings.current.custom_themes,
-            self.settings.current.accent_rgb,
+            ui.theme_mode,
+            ui.light_variant,
+            ui.theme_preset,
+            ui.custom_theme_id.as_deref(),
+            &ui.custom_themes,
+            ui.accent_rgb,
             self.profile.is_private,
         );
+        let target_dp = ui.density.font_size_dp();
+        if target_dp != self.last_font_dp {
+            let old_font = self.font;
+            self.font = BrowserApp::create_font(self.dpi, target_dp);
+            self.omnibox.set_font(self.font);
+            self.find_bar.set_font(self.font);
+            let _ = DeleteObject(old_font);
+            self.last_font_dp = target_dp;
+        }
         self.apply_dwm_theme();
         self.omnibox.update_theme(&self.palette);
         self.ntp_search.sync_palette(&self.palette);
@@ -3757,33 +3783,41 @@ impl BrowserApp {
 
     unsafe fn handle_studio_action(&mut self, act: StudioAction) {
         match act {
-            StudioAction::SelectSection(sec) => {
+            StudioAction::EnterSection(sec) => {
                 self.studio.section = sec;
+                self.studio.in_home = false;
+                self.studio.scroll = 0;
+            }
+            StudioAction::BackHome => {
+                self.studio.in_home = true;
+                self.studio.scroll = 0;
             }
             StudioAction::Undo => {
-                if self.studio.undo(&mut self.settings.current) {
+                if self.studio.undo() {
                     self.refresh_live_preview();
                 }
             }
             StudioAction::Redo => {
-                if self.studio.redo(&mut self.settings.current) {
+                if self.studio.redo() {
                     self.refresh_live_preview();
                 }
             }
             StudioAction::Reset => {
-                self.studio.reset_appearance(&mut self.settings.current);
+                self.studio.reset_appearance();
                 self.refresh_live_preview();
             }
             StudioAction::Cancel => {
-                self.studio.cancel(&mut self.settings.current);
+                self.studio.cancel();
                 self.refresh_live_preview();
             }
             StudioAction::Done => {
-                self.studio.commit();
+                let committed = self.studio.commit();
+                self.settings.current = committed;
+                self.settings.mark_dirty(now_ms());
                 self.apply_settings_change();
             }
             StudioAction::SetThemeMode(m) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.theme_mode = m;
                     s.theme_preset = None;
                     s.custom_theme_id = None;
@@ -3791,7 +3825,7 @@ impl BrowserApp {
                 self.refresh_live_preview();
             }
             StudioAction::SelectPreset(p) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.theme_preset = Some(p);
                     s.custom_theme_id = None;
                     s.accent_rgb = p.default_accent_rgb();
@@ -3799,7 +3833,7 @@ impl BrowserApp {
                 self.refresh_live_preview();
             }
             StudioAction::SelectAccent(rgb) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.accent_rgb = rgb;
                     if !s.recent_accents.contains(&rgb) {
                         s.recent_accents.insert(0, rgb);
@@ -3809,7 +3843,7 @@ impl BrowserApp {
                 self.refresh_live_preview();
             }
             StudioAction::SetNtpLayout(l) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.ntp_layout = l;
                     if l == crate::core::settings::NtpLayoutPreset::Minimal {
                         s.new_tab.show_recent = false;
@@ -3818,104 +3852,182 @@ impl BrowserApp {
                 self.refresh_live_preview();
             }
             StudioAction::SetOmniboxStyle(st) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.omnibox_style = st);
+                self.studio.apply_draft(|s| s.omnibox_style = st);
                 self.refresh_live_preview();
             }
             StudioAction::SetShortcutShape(sh) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.shortcut_shape = sh);
+                self.studio.apply_draft(|s| s.shortcut_shape = sh);
                 self.refresh_live_preview();
             }
             StudioAction::ToggleClock => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.new_tab.show_clock = !s.new_tab.show_clock;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::ToggleClock24h => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.clock_24h = !s.clock_24h;
                     s.new_tab.clock_24h = s.clock_24h;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::ToggleShortcuts => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.new_tab.show_shortcuts = !s.new_tab.show_shortcuts;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::ToggleRecent => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.new_tab.show_recent = !s.new_tab.show_recent;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::ToggleGreeting => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.show_greeting = !s.show_greeting;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::SetTabShape(sh) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.tab_shape = sh);
+                self.studio.apply_draft(|s| s.tab_shape = sh);
                 self.refresh_live_preview();
             }
             StudioAction::SetTabLayout(lay) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.tab_layout = lay);
+                self.studio.apply_draft(|s| s.tab_layout = lay);
                 self.refresh_live_preview();
             }
             StudioAction::ToggleHomeBtn => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.show_home_btn = !s.show_home_btn;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::ToggleBookmarksBar => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.show_bookmarks_bar = !s.show_bookmarks_bar;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::SetMotion(m) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.motion_intensity = m);
+                self.studio.apply_draft(|s| s.motion_intensity = m);
                 self.refresh_live_preview();
             }
             StudioAction::AdjustDim(d) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     let cur = (s.new_tab.wallpaper_dim * 100.0).round() as i32;
                     s.new_tab.wallpaper_dim = ((cur + d).clamp(0, 85) as f32) / 100.0;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::AdjustBlur(d) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     let cur = (s.new_tab.wallpaper_blur * 100.0).round() as i32;
                     s.new_tab.wallpaper_blur = ((cur + d).clamp(0, 100) as f32) / 100.0;
                 });
                 self.refresh_live_preview();
             }
             StudioAction::AdjustBrightness(d) => {
-                self.studio.apply_draft(&mut self.settings.current, |s| {
+                self.studio.apply_draft(|s| {
                     s.wallpaper_brightness =
                         s.wallpaper_brightness.saturating_add(d).clamp(-30, 30);
                 });
                 self.refresh_live_preview();
             }
+            StudioAction::AdjustContrast(d) => {
+                self.studio.apply_draft(|s| {
+                    s.wallpaper_contrast = s.wallpaper_contrast.saturating_add(d).clamp(-30, 30);
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::AdjustSaturation(d) => {
+                self.studio.apply_draft(|s| {
+                    s.wallpaper_saturation =
+                        s.wallpaper_saturation.saturating_add(d).clamp(-30, 30);
+                });
+                self.refresh_live_preview();
+            }
             StudioAction::SetWallpaperFit(fit) => {
-                self.studio
-                    .apply_draft(&mut self.settings.current, |s| s.wallpaper_fit = fit);
+                self.studio.apply_draft(|s| s.wallpaper_fit = fit);
                 self.refresh_live_preview();
             }
             StudioAction::ChooseWallpaper => {
-                self.handle_internal_action(InternalHitAction::ChooseWallpaper);
+                let initial = self
+                    .studio
+                    .draft
+                    .new_tab
+                    .wallpaper_path
+                    .as_deref()
+                    .filter(|p| !p.starts_with("builtin:"))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::var_os("USERPROFILE")
+                            .map(|h| PathBuf::from(h).join("Pictures"))
+                            .unwrap_or_default()
+                    });
+                if let Ok(Some(chosen)) = crate::ui::file_dialog::choose(
+                    self.hwnd,
+                    crate::ui::file_dialog::Picker::OpenImage,
+                    &initial,
+                ) {
+                    let path_str = chosen.to_string_lossy().to_string();
+                    self.studio.apply_draft(|s| {
+                        s.new_tab.wallpaper_path = Some(path_str);
+                    });
+                    self.refresh_live_preview();
+                }
             }
             StudioAction::SaveCustomTheme => {
-                self.handle_settings_cmd(SettingsCmd::SaveCustomTheme);
+                let id = format!(
+                    "custom-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                );
+                let idx = self.studio.draft.custom_themes.len() + 1;
+                let base_name = self
+                    .studio
+                    .draft
+                    .theme_preset
+                    .map(|p| format!("{} Custom", p.label()))
+                    .unwrap_or_else(|| format!("Custom Design {idx}"));
+                let theme = crate::core::theme::CustomTheme {
+                    id: id.clone(),
+                    name: base_name,
+                    is_dark: self.palette.is_dark,
+                    accent_rgb: self.studio.draft.accent_rgb,
+                    window_bg_rgb: self.palette.window_bg,
+                    toolbar_bg_rgb: self.palette.toolbar_bg,
+                };
+                self.settings.current.custom_themes.push(theme.clone());
+                self.studio.draft.custom_themes.push(theme);
+                self.studio.apply_draft(|s| {
+                    s.custom_theme_id = Some(id);
+                    s.theme_preset = None;
+                });
+                self.settings.mark_dirty(now_ms());
+                self.refresh_live_preview();
+            }
+            StudioAction::ApplyCustomTheme(id) => {
+                self.studio.apply_draft(|s| {
+                    s.custom_theme_id = Some(id);
+                    s.theme_preset = None;
+                });
+                self.refresh_live_preview();
+            }
+            StudioAction::DeleteCustomTheme(id) => {
+                self.settings.current.custom_themes.retain(|t| t.id != id);
+                self.studio.draft.custom_themes.retain(|t| t.id != id);
+                if self.studio.draft.custom_theme_id.as_deref() == Some(id.as_str()) {
+                    self.studio.apply_draft(|s| s.custom_theme_id = None);
+                }
+                if self.settings.current.custom_theme_id.as_deref() == Some(id.as_str()) {
+                    self.settings.current.custom_theme_id = None;
+                }
+                self.settings.mark_dirty(now_ms());
+                self.refresh_live_preview();
             }
         }
         let _ = InvalidateRect(self.hwnd, None, false);
@@ -4128,18 +4240,9 @@ impl BrowserApp {
                 self.settings.current.new_tab.wallpaper_blur = b as f32 / 100.0;
             }
             SettingsCmd::ResetAppearance => {
-                let def = BrowserSettings::default();
-                let saved_shortcuts = self.settings.current.new_tab.shortcuts.clone();
-                let saved_hidden = self.settings.current.new_tab.hidden_frequent.clone();
-                self.settings.current.theme_mode = def.theme_mode;
-                self.settings.current.accent_rgb = def.accent_rgb;
-                self.settings.current.density = def.density;
-                self.settings.current.motion_intensity = def.motion_intensity;
-                self.settings.current.backdrop_style = def.backdrop_style;
-                self.settings.current.tab_shape = def.tab_shape;
-                self.settings.current.new_tab = def.new_tab;
-                self.settings.current.new_tab.shortcuts = saved_shortcuts;
-                self.settings.current.new_tab.hidden_frequent = saved_hidden;
+                self.settings
+                    .current
+                    .reset_appearance_preserving_user_data();
                 self.apply_dwm_theme();
             }
             SettingsCmd::CreateWorkspace => {
@@ -5138,6 +5241,7 @@ pub fn run_browser(
             omnibox,
             omnibox_popup,
             palette_win: None,
+            profile_popup: None,
             split_view: None,
             omnibox_suggest_gen: 0,
             omnibox_online_cache: (String::new(), Vec::new()),
@@ -5378,11 +5482,16 @@ unsafe extern "system" fn wnd_proc(
                             .ntp_last_removed
                             .as_ref()
                             .map(|(_, s)| format!("Removed \"{}\"  |  Undo", s.title));
+                        let ntp_settings = if app.studio.active {
+                            &app.studio.draft.new_tab
+                        } else {
+                            &app.settings.current.new_tab
+                        };
                         paint_new_tab_d2d(
                             d2d,
                             ntp,
                             app.dpi,
-                            &app.settings.current.new_tab,
+                            ntp_settings,
                             app.tabs.workspaces(),
                             app.tabs.active_workspace_id(),
                             &app.palette,
@@ -5404,8 +5513,7 @@ unsafe extern "system" fn wnd_proc(
                                 ntp.area,
                                 app.dpi,
                                 &app.palette,
-                                &app.settings.current,
-                                &app.studio,
+                                &mut app.studio,
                                 &mut app.studio_hits,
                             );
                         }
@@ -5732,28 +5840,15 @@ unsafe extern "system" fn wnd_proc(
                 app.internal_search_focused = false;
             }
 
-            if app.chrome_layout.hit_test(x, y) != ChromeHit::Downloads {
-                if let Some(ref dp) = app.download_popup {
-                    if dp.is_visible() {
-                        dp.hide();
-                    }
-                }
-            }
-            if app.active_internal_page().is_some() {
-                if let Some(act) = hit_test_internal_page(&app.internal_state, x, y) {
-                    app.handle_internal_action(act);
-                    return LRESULT(0);
-                }
-                app.internal_search_focused = false;
-            }
-
-            if app.studio.active {
+            if app.studio.active && pt_in_rect(app.studio.panel_rect, x, y) {
                 for (r, act) in app.studio_hits.clone().into_iter().rev() {
                     if pt_in_rect(r, x, y) {
                         app.handle_studio_action(act);
                         return LRESULT(0);
                     }
                 }
+                // Eat clicks inside the panel so underlying NTP controls are never triggered.
+                return LRESULT(0);
             }
             if let Some(ref ntp) = app.new_tab_layout {
                 match ntp.hit_test(x, y) {
@@ -5826,7 +5921,7 @@ unsafe extern "system" fn wnd_proc(
                         app.ntp_customize_open = false;
                         app.ntp_recent_open = false;
                         if app.studio.active {
-                            app.studio.cancel(&mut app.settings.current);
+                            app.studio.cancel();
                             app.refresh_live_preview();
                         } else {
                             app.studio.open(&app.settings.current);
@@ -6189,6 +6284,20 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if app.studio.active {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt_in_rect(app.studio.panel_rect, pt.x, pt.y) {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let step = -delta / 3;
+                    let max_s = app.studio.max_scroll.max(0);
+                    app.studio.scroll = (app.studio.scroll + step).clamp(0, max_s);
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             if let Some(kind) = app.active_internal_page() {
                 let step = match wparam.0 as u16 {
                     0x26 => Some(-48),  // VK_UP
@@ -6232,6 +6341,20 @@ unsafe extern "system" fn wnd_proc(
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CHAR => {
             if app.internal_search_focused {
+                if app.studio.active {
+                    let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    if pt_in_rect(app.studio.panel_rect, pt.x, pt.y) {
+                        let delta = ((wparam.0 >> 16) as i16) as i32;
+                        let step = -delta / 3;
+                        let max_s = app.studio.max_scroll.max(0);
+                        app.studio.scroll = (app.studio.scroll + step).clamp(0, max_s);
+                        let _ = InvalidateRect(hwnd, None, false);
+                        return LRESULT(0);
+                    }
+                }
                 if let Some(kind) = app.active_internal_page() {
                     let ch = char::from_u32(wparam.0 as u32);
                     let target = match kind {
@@ -6308,6 +6431,20 @@ unsafe extern "system" fn wnd_proc(
                         app.tab_scroll_offset = app.tab_scroll_offset.saturating_sub(1);
                     }
                     app.relayout();
+                    return LRESULT(0);
+                }
+            }
+            if app.studio.active {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt_in_rect(app.studio.panel_rect, pt.x, pt.y) {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let step = -delta / 3;
+                    let max_s = app.studio.max_scroll.max(0);
+                    app.studio.scroll = (app.studio.scroll + step).clamp(0, max_s);
+                    let _ = InvalidateRect(hwnd, None, false);
                     return LRESULT(0);
                 }
             }
@@ -6526,6 +6663,11 @@ unsafe extern "system" fn wnd_proc(
             app.handle_palette_action(*act);
             LRESULT(0)
         }
+        WM_APP_PROFILE_ACTION => {
+            let act = Box::from_raw(wparam.0 as *mut ProfilePopupAction);
+            app.handle_profile_popup_action(*act);
+            LRESULT(0)
+        }
         crate::ui::omnibox::WM_APP_OMNIBOX_FOCUS => {
             let focused = wparam.0 != 0;
             app.motion.trigger_omnibox_focus(
@@ -6727,6 +6869,20 @@ unsafe extern "system" fn wnd_proc(
                     .filter(|(u, _)| !hidden.iter().any(|h| h == u))
                     .take(4)
                     .collect();
+            }
+            if app.studio.active {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt_in_rect(app.studio.panel_rect, pt.x, pt.y) {
+                    let delta = ((wparam.0 >> 16) as i16) as i32;
+                    let step = -delta / 3;
+                    let max_s = app.studio.max_scroll.max(0);
+                    app.studio.scroll = (app.studio.scroll + step).clamp(0, max_s);
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
             }
             if let Some(kind) = app.active_internal_page() {
                 if let InternalPageKind::Library(ltab) = kind {

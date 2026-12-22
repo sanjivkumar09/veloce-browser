@@ -8,6 +8,8 @@ pub struct ProfileInfo {
     pub name: String,
     pub icon: String,
     pub color_rgb: u32,
+    #[serde(default)]
+    pub source_key: Option<String>,
 }
 
 impl Default for ProfileInfo {
@@ -17,6 +19,7 @@ impl Default for ProfileInfo {
             name: "Default".to_string(),
             icon: "◉".to_string(),
             color_rgb: 0x2563EB,
+            source_key: None,
         }
     }
 }
@@ -63,6 +66,7 @@ impl ProfileRegistry {
             name,
             icon,
             color_rgb,
+            source_key: None,
         };
         self.profiles.push(info.clone());
         info

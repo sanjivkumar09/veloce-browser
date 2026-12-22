@@ -24,7 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::favicon_cache::FaviconCache;
-use crate::core::settings::NewTabConfig;
+use crate::core::settings::{
+    BrowserSettings, NewTabConfig, NtpLayoutPreset, OmniboxStylePreset, ShortcutShape, WallpaperFit,
+};
 use crate::core::theme::{rgb_to_colorref, ThemePalette};
 use crate::core::workspace::{Workspace, WorkspaceId};
 use crate::ui::chrome::{pt_in_rect, scale_px};
@@ -39,6 +41,8 @@ const EM_SETCUEBANNER: u32 = 0x1501;
 
 /// Exact geometry & intro motion from `Veloce-New-Tab/native/new_tab_layout.rs`.
 pub mod layout {
+    use super::NtpLayoutPreset;
+
     #[derive(Clone, Copy, Debug)]
     pub struct Rect {
         pub x: f32,
@@ -80,14 +84,31 @@ pub mod layout {
     }
 
     impl Layout {
+        #[cfg(test)]
         pub fn calculate(w: f32, h: f32, count: usize, clock: bool) -> Option<Self> {
+            Self::calculate_with_options(w, h, count, clock, NtpLayoutPreset::Signature, 54)
+        }
+
+        pub fn calculate_with_options(
+            w: f32,
+            h: f32,
+            count: usize,
+            clock: bool,
+            ntp_layout: NtpLayoutPreset,
+            shortcut_size_dp: i32,
+        ) -> Option<Self> {
             if !w.is_finite() || !h.is_finite() || w < 128.0 || h <= 0.0 {
                 return None;
             }
             let tight = w < 760.0;
             let low = h < 610.0;
             let edge = (w * 0.042).clamp(22.0, 88.0).round();
-            let preferred = (w * 0.51).clamp(620.0, 864.0);
+            let width_ratio = match ntp_layout {
+                NtpLayoutPreset::Focus => 0.58,
+                NtpLayoutPreset::Compact => 0.46,
+                _ => 0.51,
+            };
+            let preferred = (w * width_ratio).clamp(580.0, 940.0);
             let width = (w - 2.0 * edge).min(preferred).round();
             let x = (w - width) * 0.5;
             let min_slot = if tight { 73.0 } else { 78.0 };
@@ -95,15 +116,34 @@ pub mod layout {
             let rows = count.div_ceil(capacity);
             let columns = count.div_ceil(rows.max(1)).max(1);
             let scale = (w / 1470.0).min(h / 715.0).clamp(0.85, 1.14);
-            let logo = (width * 0.80)
-                .min(if low { 315.0 * scale } else { 380.0 * scale })
+            let logo_mult = match ntp_layout {
+                NtpLayoutPreset::Signature => 1.0,
+                NtpLayoutPreset::Minimal => 0.72,
+                NtpLayoutPreset::Classic => 0.68,
+                NtpLayoutPreset::Focus => 0.74,
+                NtpLayoutPreset::Compact => 0.76,
+            };
+            let logo = ((width * 0.80).min(if low { 315.0 * scale } else { 380.0 * scale })
+                * logo_mult)
                 .round();
             let logo_height = logo * 163.0 / 836.0;
-            let gap1 = ((if low { 26.0 } else { 40.0 }) * scale).round();
-            let gap2 = ((if low { 25.0 } else { 41.0 }) * scale).round();
-            let bar = ((if tight { 60.0 } else { 66.0 }) * scale).round();
-            let diameter = (54.0 * scale).round();
-            let row_height = diameter + ((if low { 42.0 } else { 56.0 }) * scale).round();
+            let gap_mult = match ntp_layout {
+                NtpLayoutPreset::Compact => 0.76,
+                NtpLayoutPreset::Minimal => 0.80,
+                _ => 1.0,
+            };
+            let gap1 = ((if low { 26.0 } else { 40.0 }) * scale * gap_mult).round();
+            let gap2 = ((if low { 25.0 } else { 41.0 }) * scale * gap_mult).round();
+            let bar_mult = if ntp_layout == NtpLayoutPreset::Compact {
+                0.86
+            } else {
+                1.0
+            };
+            let bar = ((if tight { 60.0 } else { 66.0 }) * scale * bar_mult).round();
+            let base_diam = (shortcut_size_dp.clamp(36, 76) as f32).max(36.0);
+            let diameter = (base_diam * scale).round();
+            let row_height =
+                diameter + ((if low { 42.0 } else { 56.0 }) * scale * gap_mult).round();
             let list_height = if count == 0 {
                 0.0
             } else {
@@ -117,7 +157,13 @@ pub mod layout {
             } else {
                 top + 15.0
             };
-            let ty = (h * 0.47 - total * 0.5).max(head).round();
+            let ty = match ntp_layout {
+                NtpLayoutPreset::Classic => (head + 18.0).round(),
+                NtpLayoutPreset::Minimal | NtpLayoutPreset::Focus => {
+                    (h * 0.42 - total * 0.5).max(head).round()
+                }
+                _ => (h * 0.47 - total * 0.5).max(head).round(),
+            };
             let sy = (ty + logo_height + gap1).round();
             let scroll_height = h.max(ty + total + top + 73.0).ceil();
             let inset = 9.0 * scale;
@@ -606,6 +652,7 @@ pub enum NewTabHit {
 pub struct WallpaperCache {
     loaded_path: Option<String>,
     loaded_blur_pct: u8,
+    loaded_adj: (i8, i8, i8),
     bitmap: Option<(HBITMAP, i32, i32)>,
     raw_bgra: Option<(Vec<u8>, u32, u32)>,
     bgra: Option<(Vec<u8>, u32, u32)>,
@@ -634,14 +681,22 @@ fn champagne_wallpaper_pixels() -> Option<&'static (Vec<u8>, u32, u32)> {
 }
 
 impl WallpaperCache {
-    pub fn get_or_load_bgra_with_blur(
+    pub fn get_or_load_bgra_adjusted(
         &mut self,
         path: Option<&str>,
         blur: f32,
+        brightness: i8,
+        contrast: i8,
+        saturation: i8,
     ) -> Option<(u64, &[u8], u32, u32)> {
         let p = path.filter(|s| !s.trim().is_empty())?;
         let blur_pct = (blur.clamp(0.0, 1.0) * 100.0).round() as u8;
-        if p == "builtin:champagne" && blur_pct <= 2 {
+        let adj = (
+            brightness.clamp(-30, 30),
+            contrast.clamp(-30, 30),
+            saturation.clamp(-30, 30),
+        );
+        if p == "builtin:champagne" && blur_pct <= 2 && adj == (0, 0, 0) {
             let (buf, w, h) = champagne_wallpaper_pixels()?;
             return Some((0x4348_414D_5041_474E, buf.as_slice(), *w, *h));
         }
@@ -674,14 +729,22 @@ impl WallpaperCache {
             }
         }
         let (raw, w, h) = self.raw_bgra.as_ref()?;
-        if self.loaded_blur_pct != blur_pct || self.bgra.is_none() {
+        if self.loaded_blur_pct != blur_pct || self.loaded_adj != adj || self.bgra.is_none() {
             self.loaded_blur_pct = blur_pct;
+            self.loaded_adj = adj;
             let mut out = raw.clone();
             if blur_pct > 2 {
                 let radius = ((blur_pct as u32) / 14).clamp(1, 7) as usize;
                 box_blur_bgra(&mut out, *w as usize, *h as usize, radius);
             }
-            let mut hash: u64 = 0x7777_0000_0000_0001 ^ (blur_pct as u64);
+            if adj != (0, 0, 0) {
+                adjust_bgra_pixels(&mut out, adj.0, adj.1, adj.2);
+            }
+            let mut hash: u64 = 0x7777_0000_0000_0001
+                ^ (blur_pct as u64)
+                ^ ((adj.0 as u8 as u64) << 8)
+                ^ ((adj.1 as u8 as u64) << 16)
+                ^ ((adj.2 as u8 as u64) << 24);
             for b in p.bytes() {
                 hash = hash.wrapping_mul(1099511628211).wrapping_add(b as u64);
             }
@@ -691,6 +754,36 @@ impl WallpaperCache {
         self.bgra
             .as_ref()
             .map(|(v, bw, bh)| (self.cache_key, v.as_slice(), *bw, *bh))
+    }
+}
+
+fn adjust_bgra_pixels(buf: &mut [u8], brightness: i8, contrast: i8, saturation: i8) {
+    let b_off = brightness as f32 * 2.5;
+    let c_fac = 1.0 + (contrast as f32 / 35.0);
+    let s_fac = 1.0 + (saturation as f32 / 30.0);
+    for px in buf.as_chunks_mut::<4>().0 {
+        let mut b = px[0] as f32;
+        let mut g = px[1] as f32;
+        let mut r = px[2] as f32;
+        if saturation != 0 {
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = luma + (r - luma) * s_fac;
+            g = luma + (g - luma) * s_fac;
+            b = luma + (b - luma) * s_fac;
+        }
+        if contrast != 0 {
+            r = (r - 128.0) * c_fac + 128.0;
+            g = (g - 128.0) * c_fac + 128.0;
+            b = (b - 128.0) * c_fac + 128.0;
+        }
+        if brightness != 0 {
+            r += b_off;
+            g += b_off;
+            b += b_off;
+        }
+        px[0] = b.clamp(0.0, 255.0) as u8;
+        px[1] = g.clamp(0.0, 255.0) as u8;
+        px[2] = r.clamp(0.0, 255.0) as u8;
     }
 }
 
@@ -892,6 +985,13 @@ fn load_wallpaper_hbitmap(path: &str) -> Option<(HBITMAP, i32, i32, Vec<u8>)> {
 pub struct NewTabLayout {
     pub area: RECT,
     pub spec_scale: f32,
+    pub shortcut_shape: ShortcutShape,
+    pub omnibox_style: OmniboxStylePreset,
+    pub show_greeting: bool,
+    pub wallpaper_brightness: i8,
+    pub wallpaper_contrast: i8,
+    pub wallpaper_saturation: i8,
+    pub wallpaper_fit: WallpaperFit,
     pub clock_rect: RECT,
     pub wordmark_rect: RECT,
     pub search_box: RECT,
@@ -915,10 +1015,11 @@ pub struct NewTabLayout {
 
 impl NewTabLayout {
     #[allow(clippy::too_many_arguments)]
-    pub fn compute(
+    pub fn compute_with_settings(
         area: RECT,
         dpi: u32,
         cfg: &NewTabConfig,
+        ui: &BrowserSettings,
         workspaces: &[Workspace],
         recent: &[(String, String)],
         is_private: bool,
@@ -936,7 +1037,14 @@ impl NewTabLayout {
         } else {
             0
         };
-        let Some(l) = layout::Layout::calculate(w_dp, h_dp, visible_sc, cfg.show_clock) else {
+        let Some(l) = layout::Layout::calculate_with_options(
+            w_dp,
+            h_dp,
+            visible_sc,
+            cfg.show_clock,
+            ui.ntp_layout,
+            ui.shortcut_size_dp.max(cfg.shortcut_size_dp as i32),
+        ) else {
             return Self::default();
         };
 
@@ -1185,6 +1293,13 @@ impl NewTabLayout {
         Self {
             area,
             spec_scale: l.scale,
+            shortcut_shape: ui.shortcut_shape,
+            omnibox_style: ui.omnibox_style,
+            show_greeting: ui.show_greeting,
+            wallpaper_brightness: ui.wallpaper_brightness,
+            wallpaper_contrast: ui.wallpaper_contrast,
+            wallpaper_saturation: ui.wallpaper_saturation,
+            wallpaper_fit: ui.wallpaper_fit,
             clock_rect,
             wordmark_rect,
             search_box,
@@ -1327,38 +1442,109 @@ pub fn format_ntp_clock_and_date(use_24h: bool) -> (String, String) {
     (time_str, date_str)
 }
 
-unsafe fn draw_cover_wallpaper(
+unsafe fn draw_wallpaper_fitted(
     d2d: &mut D2dRenderer,
     key: u64,
     bgra: &[u8],
     bw: u32,
     bh: u32,
     area: RECT,
+    fit: WallpaperFit,
 ) {
     let dw = (area.right - area.left).max(1) as f32;
     let dh = (area.bottom - area.top).max(1) as f32;
-    let sw = bw as f32;
-    let sh = bh as f32;
-    let scale = (dw / sw).max(dh / sh);
-    let vis_w = dw / scale;
-    let vis_h = dh / scale;
-    let x_frac = 0.50;
-    let y_frac = 0.45;
-    let sx = ((sw - vis_w).max(0.0)) * x_frac;
-    let sy = ((sh - vis_h).max(0.0)) * y_frac;
-    let src = D2D_RECT_F {
-        left: sx,
-        top: sy,
-        right: (sx + vis_w).min(sw),
-        bottom: (sy + vis_h).min(sh),
-    };
-    let dest = D2D_RECT_F {
-        left: area.left as f32,
-        top: area.top as f32,
-        right: area.right as f32,
-        bottom: area.bottom as f32,
-    };
-    d2d.draw_bgra_bitmap_cropped(key, bw, bh, bgra, src, dest, 1.0);
+    let sw = bw.max(1) as f32;
+    let sh = bh.max(1) as f32;
+    match fit {
+        WallpaperFit::Stretch => {
+            let src = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: sw,
+                bottom: sh,
+            };
+            let dest = D2D_RECT_F {
+                left: area.left as f32,
+                top: area.top as f32,
+                right: area.right as f32,
+                bottom: area.bottom as f32,
+            };
+            d2d.draw_bgra_bitmap_cropped(key, bw, bh, bgra, src, dest, 1.0);
+        }
+        WallpaperFit::Fit => {
+            let scale = (dw / sw).min(dh / sh);
+            let rw = sw * scale;
+            let rh = sh * scale;
+            let dx = area.left as f32 + (dw - rw) * 0.5;
+            let dy = area.top as f32 + (dh - rh) * 0.5;
+            let src = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: sw,
+                bottom: sh,
+            };
+            let dest = D2D_RECT_F {
+                left: dx,
+                top: dy,
+                right: dx + rw,
+                bottom: dy + rh,
+            };
+            d2d.draw_bgra_bitmap_cropped(key, bw, bh, bgra, src, dest, 1.0);
+        }
+        WallpaperFit::Center => {
+            let vis_w = dw.min(sw);
+            let vis_h = dh.min(sh);
+            let sx = ((sw - vis_w) * 0.5).max(0.0);
+            let sy = ((sh - vis_h) * 0.5).max(0.0);
+            let dx = area.left as f32 + ((dw - vis_w) * 0.5).max(0.0);
+            let dy = area.top as f32 + ((dh - vis_h) * 0.5).max(0.0);
+            let src = D2D_RECT_F {
+                left: sx,
+                top: sy,
+                right: (sx + vis_w).min(sw),
+                bottom: (sy + vis_h).min(sh),
+            };
+            let dest = D2D_RECT_F {
+                left: dx,
+                top: dy,
+                right: dx + vis_w,
+                bottom: dy + vis_h,
+            };
+            d2d.draw_bgra_bitmap_cropped(key, bw, bh, bgra, src, dest, 1.0);
+        }
+        WallpaperFit::Fill => {
+            let scale = (dw / sw).max(dh / sh);
+            let vis_w = dw / scale;
+            let vis_h = dh / scale;
+            let sx = ((sw - vis_w).max(0.0)) * 0.50;
+            let sy = ((sh - vis_h).max(0.0)) * 0.45;
+            let src = D2D_RECT_F {
+                left: sx,
+                top: sy,
+                right: (sx + vis_w).min(sw),
+                bottom: (sy + vis_h).min(sh),
+            };
+            let dest = D2D_RECT_F {
+                left: area.left as f32,
+                top: area.top as f32,
+                right: area.right as f32,
+                bottom: area.bottom as f32,
+            };
+            d2d.draw_bgra_bitmap_cropped(key, bw, bh, bgra, src, dest, 1.0);
+        }
+    }
+}
+
+fn contextual_greeting() -> &'static str {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    if st.wHour < 12 {
+        "Good morning"
+    } else if st.wHour < 17 {
+        "Good afternoon"
+    } else {
+        "Good evening"
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1392,23 +1578,34 @@ pub unsafe fn paint_new_tab_d2d(
     };
     let hover_t = motion.ntp_hover_t.value_at(now);
 
-    // 1. Background (Solid graphite or full-bleed Champagne / custom wallpaper)
-    d2d.fill_rect(
-        layout.area,
-        cfg.background_rgb
-            .filter(|_| !is_private)
-            .map(rgb_to_colorref)
-            .unwrap_or(palette.window_bg),
-        1.0,
-    );
+    // 1. Background (Solid, NewTabStyle gradient, or full-bleed Champagne / custom wallpaper)
+    if cfg.background_rgb.is_some() {
+        d2d.fill_rect(
+            layout.area,
+            cfg.background_rgb
+                .filter(|_| !is_private)
+                .map(rgb_to_colorref)
+                .unwrap_or(palette.window_bg),
+            1.0,
+        );
+    } else if !is_private && cfg.style != crate::core::theme::NewTabStyle::Default {
+        let (top_c, bot_c) = palette.ntp_gradient(cfg.style);
+        d2d.fill_linear_gradient_rect(layout.area, top_c, bot_c);
+    } else {
+        d2d.fill_rect(layout.area, palette.window_bg, 1.0);
+    }
 
     let mut has_wallpaper = false;
     if !is_private {
-        if let Some((key, bgra, bw, bh)) =
-            wallpapers.get_or_load_bgra_with_blur(cfg.wallpaper_path.as_deref(), cfg.wallpaper_blur)
-        {
+        if let Some((key, bgra, bw, bh)) = wallpapers.get_or_load_bgra_adjusted(
+            cfg.wallpaper_path.as_deref(),
+            cfg.wallpaper_blur,
+            layout.wallpaper_brightness,
+            layout.wallpaper_contrast,
+            layout.wallpaper_saturation,
+        ) {
             has_wallpaper = true;
-            draw_cover_wallpaper(d2d, key, bgra, bw, bh, layout.area);
+            draw_wallpaper_fitted(d2d, key, bgra, bw, bh, layout.area, layout.wallpaper_fit);
             if tight {
                 d2d.fill_rect(layout.area, rgb_to_colorref(0x0D0D0F), 0.48);
             }
@@ -1500,7 +1697,7 @@ pub unsafe fn paint_new_tab_d2d(
         }
     }
 
-    // 3. Large Veloce Wordmark
+    // 3. Large Veloce Wordmark + optional contextual greeting
     if cfg.show_brand || is_private {
         let dy = (wm_dy * dpi_s).round();
         let dest = D2D_RECT_F {
@@ -1510,6 +1707,23 @@ pub unsafe fn paint_new_tab_d2d(
             bottom: layout.wordmark_rect.bottom as f32 + dy,
         };
         d2d.draw_brand_wordmark_cropped(dest, wm_alpha);
+    }
+    if layout.show_greeting && !is_private {
+        let greet_r = RECT {
+            left: layout.search_box.left,
+            top: layout.search_box.top - scale_px(26, dpi),
+            right: layout.search_box.right,
+            bottom: layout.search_box.top - scale_px(4, dpi),
+        };
+        d2d.draw_text_sized(
+            contextual_greeting(),
+            greet_r,
+            muted,
+            wm_alpha,
+            14.0 * layout.spec_scale * dpi_s,
+            false,
+            TextAlign::Center,
+        );
     }
 
     // 4. Capsule Google Search Bar
@@ -1521,7 +1735,12 @@ pub unsafe fn paint_new_tab_d2d(
         right: layout.search_box.right,
         bottom: layout.search_box.bottom + s_dy,
     };
-    let sb_rad = (sb.bottom - sb.top) as f32 * 0.5;
+    let sb_rad = match layout.omnibox_style {
+        OmniboxStylePreset::Capsule => (sb.bottom - sb.top) as f32 * 0.5,
+        OmniboxStylePreset::Rounded => 14.0 * dpi_s,
+        OmniboxStylePreset::Classic => 8.0 * dpi_s,
+        OmniboxStylePreset::Compact => 10.0 * dpi_s,
+    };
     d2d.fill_rounded_rect(sb, sb_rad, palette.input_bg, sb_alpha);
     d2d.stroke_rounded_rect(
         sb,
@@ -1587,24 +1806,30 @@ pub unsafe fn paint_new_tab_d2d(
             right: ir.right,
             bottom: ir.bottom + dy - lift,
         };
-        let c_rad = (icon_r.right - icon_r.left) as f32 * 0.5;
-        d2d.fill_rounded_rect(
-            icon_r,
-            c_rad,
-            rgb_to_colorref(0xFFFFFF),
-            (if is_hov { 0.14 } else { 0.09 }) * sc_alpha,
-        );
-        d2d.stroke_rounded_rect(
-            icon_r,
-            c_rad,
-            if is_hov {
-                champagne
-            } else {
-                rgb_to_colorref(0xFFFFFF)
-            },
-            (if is_hov { 0.65 } else { 0.12 }) * sc_alpha,
-            1.0,
-        );
+        let c_rad = match layout.shortcut_shape {
+            ShortcutShape::Circle => (icon_r.right - icon_r.left) as f32 * 0.5,
+            ShortcutShape::RoundedSquare => 14.0 * dpi_s * layout.spec_scale,
+            ShortcutShape::Minimal => 10.0 * dpi_s * layout.spec_scale,
+        };
+        if layout.shortcut_shape != ShortcutShape::Minimal || is_hov {
+            d2d.fill_rounded_rect(
+                icon_r,
+                c_rad,
+                rgb_to_colorref(0xFFFFFF),
+                (if is_hov { 0.14 } else { 0.09 }) * sc_alpha,
+            );
+            d2d.stroke_rounded_rect(
+                icon_r,
+                c_rad,
+                if is_hov {
+                    champagne
+                } else {
+                    rgb_to_colorref(0xFFFFFF)
+                },
+                (if is_hov { 0.65 } else { 0.12 }) * sc_alpha,
+                1.0,
+            );
+        }
 
         let fav_sz = scale_px((27.0 * layout.spec_scale) as i32, dpi);
         let fav_r = RECT {
